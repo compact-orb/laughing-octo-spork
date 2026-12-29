@@ -8,7 +8,6 @@ import hashlib
 import http.client
 import json
 import socket
-import ssl
 import time
 import urllib.parse
 from typing import Any
@@ -18,6 +17,11 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
 from ..config import BrokerError, GcpSaConfig
+from ..http_transport import (
+    connect_with_read_timeout,
+    open_connection,
+    scrub_transport_error,
+)
 from ..scrub import SecretScrubber
 
 GCP_COMPUTE_SCOPE = "https://www.googleapis.com/auth/compute"
@@ -82,10 +86,6 @@ def mint_token(
     """Mint a fresh 1-hour Compute Engine OAuth2 access token."""
     assertion = build_jwt_assertion(cfg)
     target_url = token_uri_override or cfg.token_uri
-    parsed = urllib.parse.urlparse(target_url)
-    host = parsed.hostname or ""
-    port = parsed.port
-    path = parsed.path or "/"
     body = urllib.parse.urlencode(
         {
             "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
@@ -93,21 +93,11 @@ def mint_token(
         }
     ).encode("utf-8")
 
-    if parsed.scheme == "https":
-        ctx = ssl.create_default_context()
-        conn: http.client.HTTPConnection = http.client.HTTPSConnection(
-            host, port or 443, timeout=CONNECT_TIMEOUT_S, context=ctx
-        )
-    elif parsed.scheme == "http":
-        conn = http.client.HTTPConnection(
-            host, port or 80, timeout=CONNECT_TIMEOUT_S
-        )
-    else:
-        raise BrokerError("auth_error", f"unsupported scheme: {parsed.scheme}")
+    conn, path = open_connection(
+        target_url, CONNECT_TIMEOUT_S, scheme_error_class="auth_error"
+    )
     try:
-        conn.connect()
-        if conn.sock is not None:
-            conn.sock.settimeout(READ_TIMEOUT_S)
+        connect_with_read_timeout(conn, READ_TIMEOUT_S)
         conn.request(
             "POST",
             path,
@@ -116,11 +106,13 @@ def mint_token(
         )
         resp = conn.getresponse()
         raw = resp.read()
-    except (socket.timeout, TimeoutError) as exc:
-        raise BrokerError("upstream_timeout", f"GCP token timeout: {exc}")
-    except (OSError, http.client.HTTPException) as exc:
-        msg = scrubber.scrub_text(str(exc))
-        raise BrokerError("upstream_error", f"GCP token error: {msg}")
+    except (
+        socket.timeout,
+        TimeoutError,
+        OSError,
+        http.client.HTTPException,
+    ) as exc:
+        raise scrub_transport_error(exc, scrubber, "GCP token ") from exc
     finally:
         conn.close()
 
@@ -130,21 +122,49 @@ def mint_token(
         )
         if resp.status in (400, 401):
             raise BrokerError(
-                "auth_error", f"GCP token rejected: {msg}", resp.status
+                "auth_error",
+                f"GCP token rejected (HTTP {resp.status}; check gcp_sa.json "
+                f"key and host clock skew): {msg}",
+                resp.status,
             )
         if resp.status == 403:
-            raise BrokerError("policy_rejected", msg, resp.status)
-        raise BrokerError("upstream_error", msg, resp.status)
+            raise BrokerError(
+                "policy_rejected",
+                f"GCP token forbidden (HTTP 403; check service account IAM "
+                f"roles and API enablement): {msg}",
+                resp.status,
+            )
+        raise BrokerError(
+            "upstream_error",
+            f"GCP token endpoint HTTP {resp.status}: {msg}",
+            resp.status,
+        )
 
     try:
         data = json.loads(raw.decode("utf-8"))
-    except json.JSONDecodeError as exc:
-        raise BrokerError("upstream_error", f"bad GCP token JSON: {exc}")
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise BrokerError(
+            "upstream_error", f"bad GCP token JSON: {exc}"
+        ) from exc
+    if not isinstance(data, dict):
+        raise BrokerError(
+            "upstream_error", "GCP token response must be a JSON object"
+        )
     token = data.get("access_token")
     if not isinstance(token, str) or not token:
         raise BrokerError("upstream_error", "GCP response missing access_token")
     scrubber.register_secret(token)
-    expires_in = int(data.get("expires_in", 3600))
+    raw_exp = data.get("expires_in", 3600)
+    if isinstance(raw_exp, bool):
+        raise BrokerError(
+            "upstream_error", "GCP response has invalid expires_in"
+        )
+    try:
+        expires_in = int(raw_exp)
+    except (TypeError, ValueError) as exc:
+        raise BrokerError(
+            "upstream_error", "GCP response has invalid expires_in"
+        ) from exc
     expires_at = (
         dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=expires_in)
     ).strftime("%Y-%m-%dT%H:%M:%SZ")

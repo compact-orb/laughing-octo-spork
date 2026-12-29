@@ -7,12 +7,12 @@ import hashlib
 import hmac
 import http.client
 import socket
-import ssl
 import urllib.parse
 import xml.etree.ElementTree as ET
 from typing import Any
 
 from ..config import BrokerError, BunnyS3Config
+from ..http_transport import open_host_connection, scrub_transport_error
 from ..scrub import SecretScrubber
 
 EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
@@ -75,6 +75,16 @@ def _canonical_query(params: dict[str, str]) -> str:
     return "&".join(f"{k}={v}" for k, v in pairs)
 
 
+_XML_ERROR_HINTS = {
+    "NoSuchBucket": "check bunny_s3.json bucket and region",
+    "AccessDenied": "check bunny_s3.json access_key_id and permissions",
+    "SignatureDoesNotMatch": (
+        "check bunny_s3.json secret_access_key and host clock"
+    ),
+    "SlowDown": "retry with backoff",
+}
+
+
 def _parse_xml_error(raw: bytes, status: int) -> BrokerError:
     code = ""
     message = ""
@@ -85,7 +95,13 @@ def _parse_xml_error(raw: bytes, status: int) -> BrokerError:
     except ET.ParseError:
         pass
     err_class = _XML_ERROR_MAP.get(code, "upstream_error")
-    detail = f"{code}: {message}" if code else f"S3 HTTP {status}"
+    hint = _XML_ERROR_HINTS.get(code)
+    if code:
+        detail = f"S3 HTTP {status} {code}: {message}"
+        if hint:
+            detail = f"{detail} ({hint})"
+    else:
+        detail = f"S3 HTTP {status}"
     return BrokerError(err_class, detail, status)
 
 
@@ -104,7 +120,9 @@ def presign(
     if isinstance(expires_seconds, bool) or not isinstance(
         expires_seconds, int
     ):
-        raise BrokerError("policy_rejected", "expires_seconds must be int")
+        raise BrokerError(
+            "policy_rejected", "expires_seconds must be an integer"
+        )
     if not (1 <= expires_seconds <= MAX_PRESIGN_EXPIRES):
         raise BrokerError(
             "policy_rejected",
@@ -229,13 +247,7 @@ def list_objects(
     )
     target = f"{canon_uri}?{canon_qs}"
 
-    if scheme == "https":
-        ctx = ssl.create_default_context()
-        conn: http.client.HTTPConnection = http.client.HTTPSConnection(
-            conn_host, conn_port, timeout=30, context=ctx
-        )
-    else:
-        conn = http.client.HTTPConnection(conn_host, conn_port, timeout=30)
+    conn = open_host_connection(scheme, conn_host, conn_port, 30)
     try:
         conn.request(
             "GET",
@@ -249,11 +261,13 @@ def list_objects(
         )
         resp = conn.getresponse()
         raw = resp.read()
-    except (socket.timeout, TimeoutError) as exc:
-        raise BrokerError("upstream_timeout", f"S3 list timeout: {exc}")
-    except (OSError, http.client.HTTPException) as exc:
-        msg = scrubber.scrub_text(str(exc))
-        raise BrokerError("upstream_error", f"S3 list error: {msg}")
+    except (
+        socket.timeout,
+        TimeoutError,
+        OSError,
+        http.client.HTTPException,
+    ) as exc:
+        raise scrub_transport_error(exc, scrubber, "S3 list ") from exc
     finally:
         conn.close()
 
@@ -263,7 +277,9 @@ def list_objects(
     try:
         root = ET.fromstring(raw)
     except ET.ParseError as exc:
-        raise BrokerError("upstream_error", f"bad S3 XML response: {exc}")
+        raise BrokerError(
+            "upstream_error", f"bad S3 XML response: {exc}"
+        ) from exc
 
     objects: list[dict[str, Any]] = []
     next_tok: str | None = None
@@ -276,7 +292,13 @@ def list_objects(
                 if stag == "Key":
                     item["key"] = sub.text or ""
                 elif stag == "Size":
-                    item["size"] = int(sub.text or "0")
+                    try:
+                        item["size"] = int(sub.text or "0")
+                    except ValueError as exc:
+                        raise BrokerError(
+                            "upstream_error",
+                            f"bad S3 XML Size value: {sub.text!r}",
+                        ) from exc
                 elif stag == "ETag":
                     item["etag"] = (sub.text or "").strip('"')
                 elif stag == "LastModified":

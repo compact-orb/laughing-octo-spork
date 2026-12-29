@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import math
 import selectors
 import socket
 import ssl
@@ -15,154 +16,39 @@ import urllib.request
 from typing import Any, Callable
 
 from .config import BrokerError, ColabAdcConfig
+from .http_transport import (
+    ChunkedDecoder,
+    map_http_error,
+    open_connection,
+    scrub_transport_error,
+)
 from .scrub import SecretScrubber
+from .sse import (
+    OUTPUT_CAP_BYTES,
+    SseFrameBuffer,
+    parse_sse_events as _parse_sse_events,
+    process_sse_frame as _process_sse_frame,
+    truncate_execute_code_message,
+    truncate_text,
+)
+
+__all__ = [
+    "COLAB_MCP_URL",
+    "OAUTH_TOKEN_URL",
+    "OUTPUT_CAP_BYTES",
+    "TOKEN_SKEW_S",
+    "UPSTREAM_TIMEOUT_S",
+    "UpstreamColabClient",
+    "map_http_error",
+    "truncate_execute_code_message",
+    "truncate_text",
+]
 
 COLAB_MCP_URL = "https://colaboratory.googleapis.com/mcp"
 OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token"
-OUTPUT_CAP_BYTES = 65536
 UPSTREAM_TIMEOUT_S = 660
 TOKEN_SKEW_S = 300.0
-_EXECUTE_TEXT_FIELDS = ("stdout", "stderr", "result")
-
-
-def _truncate_utf8_bytes(raw: bytes, length: int) -> str:
-    return raw[:length].decode("utf-8", errors="replace")
-
-
-def truncate_text(text: str, cap: int = OUTPUT_CAP_BYTES) -> tuple[str, bool]:
-    """Truncate UTF-8 text to head + marker + tail within cap bytes."""
-    raw = text.encode("utf-8")
-    if len(raw) <= cap:
-        return text, False
-    omitted = len(raw) - cap
-    marker = f"\n...[truncated {omitted} bytes]...\n"
-    marker_b = marker.encode("utf-8")
-    if len(marker_b) >= cap:
-        return marker[:cap], True
-    remain = cap - len(marker_b)
-    head_len = remain // 2
-    tail_len = remain - head_len
-    head = raw[:head_len].decode("utf-8", errors="replace")
-    tail = raw[-tail_len:].decode("utf-8", errors="replace") if tail_len else ""
-    # Recompute exact omitted byte count for head/tail boundary accuracy.
-    actual_omitted = max(0, len(raw) - head_len - tail_len)
-    marker = f"\n...[truncated {actual_omitted} bytes]...\n"
-    result = head + marker + tail
-    while len(result.encode("utf-8")) > cap and tail_len > 0:
-        tail_len = max(0, tail_len - 16)
-        tail = (
-            raw[-tail_len:].decode("utf-8", errors="replace")
-            if tail_len
-            else ""
-        )
-        result = head + marker + tail
-    return result, True
-
-
-def truncate_execute_code_message(
-    msg: dict[str, Any], cap: int = OUTPUT_CAP_BYTES
-) -> tuple[dict[str, Any], bool]:
-    """Truncate execute_code stdout/stderr/result in structured & text views."""
-    res = msg.get("result")
-    if not isinstance(res, dict):
-        return msg, False
-    changed = False
-    out = dict(msg)
-    out_res = dict(res)
-
-    sc = res.get("structuredContent")
-    if isinstance(sc, dict):
-        new_sc = dict(sc)
-        for field in _EXECUTE_TEXT_FIELDS:
-            val = sc.get(field)
-            if isinstance(val, str):
-                trunc, did = truncate_text(val, cap)
-                if did:
-                    new_sc[field] = trunc
-                    changed = True
-        if changed:
-            out_res["structuredContent"] = new_sc
-
-    content = res.get("content")
-    if isinstance(content, list):
-        new_content: list[Any] = []
-        for item in content:
-            if not (isinstance(item, dict) and item.get("type") == "text"):
-                new_content.append(item)
-                continue
-            txt = item.get("text")
-            if not isinstance(txt, str):
-                new_content.append(item)
-                continue
-            new_item = dict(item)
-            try:
-                parsed = json.loads(txt)
-            except json.JSONDecodeError:
-                trunc, did = truncate_text(txt, cap)
-                if did:
-                    new_item["text"] = trunc
-                    changed = True
-                new_content.append(new_item)
-                continue
-            if isinstance(parsed, dict):
-                item_changed = False
-                for field in _EXECUTE_TEXT_FIELDS:
-                    val = parsed.get(field)
-                    if isinstance(val, str):
-                        trunc, did = truncate_text(val, cap)
-                        if did:
-                            parsed[field] = trunc
-                            item_changed = True
-                            changed = True
-                if item_changed:
-                    new_item["text"] = json.dumps(parsed, ensure_ascii=False)
-            new_content.append(new_item)
-        out_res["content"] = new_content
-
-    if changed:
-        out["result"] = out_res
-        return out, True
-    return msg, False
-
-
-def map_http_error(status: int, message: str) -> BrokerError:
-    """Map upstream HTTP status codes to structured BrokerError classes."""
-    if status == 401:
-        return BrokerError("token_expired", message, status)
-    if status == 403:
-        return BrokerError("policy_rejected", message, status)
-    if status == 404:
-        return BrokerError("runtime_not_found", message, status)
-    if status == 429:
-        return BrokerError("quota_exceeded", message, status)
-    if status == 504:
-        return BrokerError("upstream_timeout", message, status)
-    return BrokerError("upstream_error", message, status)
-
-
-def _open_conn(
-    url: str, timeout: float
-) -> tuple[http.client.HTTPConnection, str]:
-    parsed = urllib.parse.urlparse(url)
-    host = parsed.hostname or ""
-    port = parsed.port
-    path = parsed.path or "/"
-    if parsed.query:
-        path = f"{path}?{parsed.query}"
-    if parsed.scheme == "https":
-        ctx = ssl.create_default_context()
-        return (
-            http.client.HTTPSConnection(
-                host, port or 443, timeout=timeout, context=ctx
-            ),
-            path,
-        )
-    if parsed.scheme == "http":
-        return (
-            http.client.HTTPConnection(host, port or 80, timeout=timeout),
-            path,
-        )
-    raise BrokerError("upstream_error", f"unsupported scheme: {parsed.scheme}")
+MAX_TOKEN_RESPONSE_BYTES = 65536
 
 
 def _client_disconnected(client_sock: socket.socket) -> bool:
@@ -189,30 +75,137 @@ def _response_socket(
     return sock if isinstance(sock, socket.socket) else None
 
 
-def _fp_has_buffered(
-    resp: http.client.HTTPResponse, up_sock: socket.socket | None
-) -> bool:
+def _tls_has_pending(up_sock: socket.socket | None) -> bool:
     if up_sock is None:
         return False
     pending = getattr(up_sock, "pending", None)
-    if pending is not None:
-        try:
-            if pending() > 0:
-                return True
-        except OSError:
-            return False
+    if pending is None:
+        return False
+    try:
+        return bool(pending() > 0)
+    except OSError:
+        return False
+
+
+def _drain_fp_nonblocking(resp: http.client.HTTPResponse) -> bytes:
+    """Drain any bytes already buffered in resp.fp without blocking."""
     fp = resp.fp
+    if fp is None:
+        return b""
     peek = getattr(fp, "peek", None)
     if peek is None:
-        return False
-    orig = up_sock.gettimeout()
-    up_sock.setblocking(False)
+        return b""
     try:
-        return bool(peek(1))
+        buffered = peek(1)
     except (BlockingIOError, ssl.SSLWantReadError, OSError):
+        return b""
+    if not buffered:
+        return b""
+    return bytes(fp.read(len(buffered)))
+
+
+def _read_nonblocking_sock(
+    up_sock: socket.socket,
+) -> tuple[bytes | None, bool]:
+    """Read once from a non-blocking socket.
+
+    Returns (data_or_None_if_would_block, eof).
+    """
+    try:
+        chunk = up_sock.recv(4096)
+    except (BlockingIOError, ssl.SSLWantReadError):
+        return None, False
+    if not chunk:
+        return b"", True
+    return chunk, False
+
+
+class _SseBodyReader:
+    """Decodes raw HTTP response body bytes (chunked or length-delimited)."""
+
+    def __init__(self, resp: http.client.HTTPResponse) -> None:
+        self._chunked = ChunkedDecoder() if resp.chunked else None
+        self._remaining: int | None = (
+            None if resp.chunked else resp.length
+        )
+
+    @property
+    def finished(self) -> bool:
+        if self._chunked is not None:
+            return self._chunked.finished
+        return self._remaining is not None and self._remaining <= 0
+
+    def feed(self, raw: bytes) -> bytes:
+        if not raw or self.finished:
+            return b""
+        if self._chunked is not None:
+            return self._chunked.feed(raw)
+        if self._remaining is not None:
+            raw = raw[: self._remaining]
+            self._remaining -= len(raw)
+        return raw
+
+    def finish(self) -> None:
+        if self._chunked is not None:
+            self._chunked.finish()
+
+
+class _SseFrameEmitter:
+    """Buffers decoded SSE bytes, truncates frames, and invokes callbacks."""
+
+    def __init__(
+        self,
+        resp_hdrs: dict[str, str],
+        is_execute_code: bool,
+        on_sse_start: Callable[[dict[str, str]], None] | None,
+        on_sse_event: Callable[[bytes], None],
+    ) -> None:
+        self._resp_hdrs = resp_hdrs
+        self._is_execute_code = is_execute_code
+        self._on_sse_start = on_sse_start
+        self._on_sse_event = on_sse_event
+        self._frame_buf = SseFrameBuffer()
+        self._last_msg: dict[str, Any] | None = None
+        self._any_truncated = False
+        self._started = False
+
+    def _emit(self, frame: bytes) -> bool:
+        out_frame, msg, did_trunc = _process_sse_frame(
+            frame, self._is_execute_code
+        )
+        if msg is not None:
+            self._last_msg = msg
+        if did_trunc:
+            self._any_truncated = True
+        try:
+            if not self._started and self._on_sse_start is not None:
+                self._on_sse_start(self._resp_hdrs)
+                self._started = True
+            self._on_sse_event(out_frame + b"\n\n")
+        except OSError:
+            return True
         return False
-    finally:
-        up_sock.settimeout(orig)
+
+    def feed(self, decoded: bytes) -> bool:
+        for frame in self._frame_buf.feed(decoded):
+            if self._emit(frame):
+                return True
+        return False
+
+    def flush(self) -> bool:
+        tail = self._frame_buf.flush()
+        return self._emit(tail) if tail is not None else False
+
+    def result(
+        self, status: int, dropped: bool
+    ) -> tuple[int, dict[str, str], dict[str, Any] | None, bool, bool]:
+        return (
+            status,
+            self._resp_hdrs,
+            self._last_msg,
+            self._any_truncated,
+            dropped,
+        )
 
 
 class UpstreamColabClient:
@@ -258,18 +251,49 @@ class UpstreamColabClient:
             )
             try:
                 with urllib.request.urlopen(req, timeout=30) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
+                    raw = resp.read(MAX_TOKEN_RESPONSE_BYTES)
+                data = json.loads(raw.decode("utf-8"))
             except (
-                urllib.error.HTTPError, urllib.error.URLError, OSError
+                urllib.error.HTTPError,
+                urllib.error.URLError,
+                OSError,
             ) as exc:
                 msg = self._scrubber.scrub_text(str(exc))
-                raise BrokerError("auth_error", f"ADC refresh failed: {msg}")
-            except json.JSONDecodeError as exc:
-                raise BrokerError("auth_error", f"bad token JSON: {exc}")
+                raise BrokerError(
+                    "auth_error",
+                    f"ADC refresh failed (re-authenticate colab_adc.json): "
+                    f"{msg}",
+                ) from exc
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise BrokerError(
+                    "auth_error",
+                    f"bad ADC token JSON (re-authenticate colab_adc.json): "
+                    f"{exc}",
+                ) from exc
+            if not isinstance(data, dict):
+                raise BrokerError(
+                    "auth_error",
+                    "ADC token response must be a JSON object "
+                    "(re-authenticate colab_adc.json)",
+                )
             token = data.get("access_token")
             expires_in = data.get("expires_in", 3600)
             if not isinstance(token, str) or not token:
-                raise BrokerError("auth_error", "ADC response missing token")
+                raise BrokerError(
+                    "auth_error",
+                    "ADC response missing access_token "
+                    "(re-authenticate colab_adc.json)",
+                )
+            if (
+                isinstance(expires_in, bool)
+                or not isinstance(expires_in, (int, float))
+                or not math.isfinite(expires_in)
+            ):
+                raise BrokerError(
+                    "auth_error",
+                    "ADC response has invalid expires_in "
+                    "(re-authenticate colab_adc.json)",
+                )
             self._scrubber.register_secret(token)
             self._access_token = token
             self._expires_at = self._clock() + float(expires_in)
@@ -283,6 +307,8 @@ class UpstreamColabClient:
         client_sock: socket.socket | None = None,
         on_sse_event: Callable[[bytes], None] | None = None,
         is_execute_code: bool = False,
+        on_sse_start: Callable[[dict[str, str]], None] | None = None,
+        shutdown_event: threading.Event | None = None,
     ) -> tuple[int, dict[str, str], dict[str, Any] | None, bool, bool]:
         """Forward a JSON-RPC request upstream.
 
@@ -290,7 +316,7 @@ class UpstreamColabClient:
         client_disconnected).
         """
         token = self.get_access_token()
-        conn, path = _open_conn(self._mcp_url, self._timeout_s)
+        conn, path = open_connection(self._mcp_url, self._timeout_s)
         hdrs = {
             "Accept": "application/json, text/event-stream",
             "Authorization": f"Bearer {token}",
@@ -316,30 +342,104 @@ class UpstreamColabClient:
 
             if "text/event-stream" in ctype and on_sse_event is not None:
                 return self._relay_sse(
-                    conn, resp, resp_hdrs, client_sock, on_sse_event,
+                    conn,
+                    resp,
+                    resp_hdrs,
+                    client_sock,
+                    on_sse_event,
                     is_execute_code,
+                    on_sse_start,
+                    shutdown_event,
                 )
 
             raw = resp.read()
             if "text/event-stream" in ctype:
                 events = _parse_sse_events(raw)
-                parsed_obj = events[-1] if events else {}
+                parsed_obj: Any = events[-1] if events else {}
             else:
                 text = raw.decode("utf-8", errors="replace").strip()
-                parsed_obj = json.loads(text) if text else {}
+                try:
+                    parsed_obj = json.loads(text) if text else {}
+                except json.JSONDecodeError as exc:
+                    raise BrokerError(
+                        "upstream_error",
+                        f"invalid Colab MCP JSON response: {exc}",
+                    ) from exc
             truncated = False
             if is_execute_code and isinstance(parsed_obj, dict):
                 parsed_obj, truncated = truncate_execute_code_message(
                     parsed_obj
                 )
             return resp.status, resp_hdrs, parsed_obj, truncated, False
-        except (socket.timeout, TimeoutError) as exc:
-            raise BrokerError("upstream_timeout", str(exc)) from exc
-        except (OSError, http.client.HTTPException) as exc:
-            msg = self._scrubber.scrub_text(str(exc))
-            raise BrokerError("upstream_error", msg) from exc
+        except (
+            socket.timeout,
+            TimeoutError,
+            OSError,
+            http.client.HTTPException,
+        ) as exc:
+            raise scrub_transport_error(
+                exc, self._scrubber, "Colab MCP "
+            ) from exc
         finally:
             conn.close()
+
+    def _wait_sse_ready(
+        self,
+        sel: selectors.BaseSelector,
+        client_sock: socket.socket | None,
+        deadline: float,
+        shutdown_event: threading.Event | None,
+    ) -> tuple[bool, bool]:
+        """Wait for upstream readability or client disconnect.
+
+        Returns (up_ready, client_disconnected).
+        """
+        timeout = min(0.2, max(0.0, deadline - self._clock()))
+        ready = sel.select(timeout=timeout)
+        if shutdown_event is not None and shutdown_event.is_set():
+            raise BrokerError("server_shutdown", "broker shutting down")
+        up_ready = False
+        for key, _ in ready:
+            if key.data == "client":
+                if (
+                    client_sock is not None
+                    and _client_disconnected(client_sock)
+                ):
+                    return False, True
+            elif key.data == "up":
+                up_ready = True
+        return up_ready, False
+
+    def _read_sse_step(
+        self,
+        resp: http.client.HTTPResponse,
+        up_sock: socket.socket | None,
+        sel: selectors.BaseSelector,
+        client_sock: socket.socket | None,
+        deadline: float,
+        shutdown_event: threading.Event | None,
+    ) -> tuple[bytes | None, bool, bool]:
+        """Read next raw SSE bytes.
+
+        Returns (raw_bytes_or_None_to_retry, eof, client_disconnected).
+        """
+        if up_sock is None:
+            chunk = (
+                resp.read1(4096)
+                if hasattr(resp, "read1")
+                else resp.read(4096)
+            )
+            return chunk, (not chunk), False
+        if not _tls_has_pending(up_sock):
+            up_ready, dropped = self._wait_sse_ready(
+                sel, client_sock, deadline, shutdown_event
+            )
+            if dropped:
+                return None, False, True
+            if not up_ready:
+                return None, False, False
+        raw_chunk, eof = _read_nonblocking_sock(up_sock)
+        return raw_chunk, eof, False
 
     def _relay_sse(
         self,
@@ -349,99 +449,74 @@ class UpstreamColabClient:
         client_sock: socket.socket | None,
         on_sse_event: Callable[[bytes], None],
         is_execute_code: bool,
+        on_sse_start: Callable[[dict[str, str]], None] | None = None,
+        shutdown_event: threading.Event | None = None,
     ) -> tuple[int, dict[str, str], dict[str, Any] | None, bool, bool]:
         up_sock = _response_socket(conn, resp)
-        if up_sock is not None:
-            up_sock.settimeout(self._timeout_s)
-        buf = b""
-        last_msg: dict[str, Any] | None = None
-        any_truncated = False
+        emitter = _SseFrameEmitter(
+            resp_hdrs, is_execute_code, on_sse_start, on_sse_event
+        )
+        body_reader = _SseBodyReader(resp)
         sel = selectors.DefaultSelector()
         try:
+            if (
+                client_sock is not None
+                and _client_disconnected(client_sock)
+            ):
+                return emitter.result(resp.status, dropped=True)
             if up_sock is not None:
+                up_sock.setblocking(False)
                 sel.register(up_sock, selectors.EVENT_READ, "up")
+                initial = _drain_fp_nonblocking(resp)
+                if initial and emitter.feed(body_reader.feed(initial)):
+                    return emitter.result(resp.status, dropped=True)
             if client_sock is not None:
                 sel.register(client_sock, selectors.EVENT_READ, "client")
 
             deadline = self._clock() + self._timeout_s
-            while True:
-                if self._clock() >= deadline:
-                    raise BrokerError(
-                        "upstream_timeout", "SSE relay deadline exceeded"
-                    )
+            while not body_reader.finished:
+                self._check_sse_limits(deadline, shutdown_event)
                 if (
                     client_sock is not None
                     and _client_disconnected(client_sock)
                 ):
-                    return (
-                        resp.status, resp_hdrs, last_msg, any_truncated, True
-                    )
-                need_select = not _fp_has_buffered(resp, up_sock)
-                if need_select and sel.get_map():
-                    ready = sel.select(timeout=1.0)
-                    up_ready = False
-                    for key, _ in ready:
-                        if key.data == "client":
-                            if (
-                                client_sock is not None
-                                and _client_disconnected(client_sock)
-                            ):
-                                return (
-                                    resp.status,
-                                    resp_hdrs,
-                                    last_msg,
-                                    any_truncated,
-                                    True,
-                                )
-                        elif key.data == "up":
-                            up_ready = True
-                    if not up_ready:
-                        continue
-                chunk = (
-                    resp.read1(4096)
-                    if hasattr(resp, "read1")
-                    else resp.read(4096)
+                    return emitter.result(resp.status, dropped=True)
+                raw_chunk, eof, dropped = self._read_sse_step(
+                    resp, up_sock, sel, client_sock, deadline, shutdown_event
                 )
-                if not chunk:
+                if dropped:
+                    return emitter.result(resp.status, dropped=True)
+                if raw_chunk is None:
+                    continue
+                if eof:
                     break
-                buf += chunk.replace(b"\r\n", b"\n")
-                while b"\n\n" in buf:
-                    frame, buf = buf.split(b"\n\n", 1)
-                    out_frame, msg, did_trunc = _process_sse_frame(
-                        frame, is_execute_code
-                    )
-                    if msg is not None:
-                        last_msg = msg
-                    if did_trunc:
-                        any_truncated = True
-                    try:
-                        on_sse_event(out_frame + b"\n\n")
-                    except OSError:
-                        return (
-                            resp.status,
-                            resp_hdrs,
-                            last_msg,
-                            any_truncated,
-                            True,
-                        )
-            if buf.strip():
-                out_frame, msg, did_trunc = _process_sse_frame(
-                    buf, is_execute_code
+                decoded = (
+                    body_reader.feed(raw_chunk)
+                    if up_sock is not None
+                    else raw_chunk
                 )
-                if msg is not None:
-                    last_msg = msg
-                if did_trunc:
-                    any_truncated = True
-                try:
-                    on_sse_event(out_frame + b"\n\n")
-                except OSError:
-                    return (
-                        resp.status, resp_hdrs, last_msg, any_truncated, True
-                    )
-            return resp.status, resp_hdrs, last_msg, any_truncated, False
+                if emitter.feed(decoded):
+                    return emitter.result(resp.status, dropped=True)
+
+            if up_sock is not None:
+                body_reader.finish()
+            if emitter.flush():
+                return emitter.result(resp.status, dropped=True)
+            return emitter.result(resp.status, dropped=False)
         finally:
             sel.close()
             resp.close()
+
+    def _check_sse_limits(
+        self, deadline: float, shutdown_event: threading.Event | None
+    ) -> None:
+        if shutdown_event is not None and shutdown_event.is_set():
+            raise BrokerError("server_shutdown", "broker shutting down")
+        if self._clock() >= deadline:
+            raise BrokerError(
+                "upstream_timeout",
+                f"SSE relay deadline exceeded ({self._timeout_s:g}s)",
+            )
 
     def get_runtime_connection_info(
         self, runtime_id: str, request_id: str
@@ -458,11 +533,17 @@ class UpstreamColabClient:
         }
         _, _, body, _, _ = self.forward_jsonrpc(payload, request_id)
         if not isinstance(body, dict):
-            raise BrokerError("upstream_error", "invalid get_runtime response")
+            raise BrokerError(
+                "upstream_error",
+                f"invalid get_runtime response for runtime '{runtime_id}'",
+            )
         res = body.get("result")
         if not isinstance(res, dict) or res.get("isError"):
             msg = self._scrubber.scrub_text(json.dumps(res)[:300])
-            raise BrokerError("runtime_not_found", msg)
+            raise BrokerError(
+                "runtime_not_found",
+                f"get_runtime failed for '{runtime_id}': {msg}",
+            )
         info: dict[str, Any] | None = None
         sc = res.get("structuredContent")
         if isinstance(sc, dict):
@@ -479,64 +560,18 @@ class UpstreamColabClient:
                         continue
         conn_info = (info or {}).get("connectionInfo")
         if not isinstance(conn_info, dict):
-            raise BrokerError("upstream_error", "missing connectionInfo")
+            raise BrokerError(
+                "upstream_error",
+                f"missing connectionInfo for runtime '{runtime_id}'",
+            )
         url = conn_info.get("url")
         token = conn_info.get("token")
         if not (
             isinstance(url, str) and url and isinstance(token, str) and token
         ):
-            raise BrokerError("upstream_error", "incomplete connectionInfo")
+            raise BrokerError(
+                "upstream_error",
+                f"incomplete connectionInfo for runtime '{runtime_id}'",
+            )
         self._scrubber.register_secret(token)
         return url, token
-
-
-def _parse_sse_events(raw: bytes) -> list[dict[str, Any]]:
-    text = raw.decode("utf-8", errors="replace").replace("\r\n", "\n")
-    events: list[dict[str, Any]] = []
-    data_lines: list[str] = []
-    for line in text.split("\n") + [""]:
-        if line.startswith("data:"):
-            data_lines.append(line[5:].lstrip())
-        elif line == "" and data_lines:
-            joined = "\n".join(data_lines).strip()
-            data_lines = []
-            if joined:
-                try:
-                    parsed = json.loads(joined)
-                    if isinstance(parsed, dict):
-                        events.append(parsed)
-                except json.JSONDecodeError:
-                    continue
-    return events
-
-
-def _process_sse_frame(
-    frame: bytes, is_execute_code: bool
-) -> tuple[bytes, dict[str, Any] | None, bool]:
-    text = frame.decode("utf-8", errors="replace")
-    lines = text.split("\n")
-    other_lines: list[str] = []
-    data_lines: list[str] = []
-    for line in lines:
-        if line.startswith("data:"):
-            data_lines.append(line[5:].lstrip())
-        else:
-            other_lines.append(line)
-    if not data_lines:
-        return frame, None, False
-    payload_str = "\n".join(data_lines).strip()
-    try:
-        parsed = json.loads(payload_str)
-    except json.JSONDecodeError:
-        return frame, None, False
-    if not isinstance(parsed, dict):
-        return frame, None, False
-    did_trunc = False
-    if is_execute_code and "result" in parsed:
-        parsed, did_trunc = truncate_execute_code_message(parsed)
-        if did_trunc:
-            rebuilt = other_lines + [
-                f"data: {json.dumps(parsed, ensure_ascii=False)}"
-            ]
-            return "\n".join(rebuilt).encode("utf-8"), parsed, True
-    return frame, parsed, False

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import socket
 import unittest
+from unittest import mock
 
 from colab_mcp import contents_api
 from colab_mcp.config import BrokerError
@@ -77,3 +79,39 @@ class TestContentsApi(unittest.TestCase):
                 self.assertEqual(ctx.exception.error_class, cls)
                 self.assertNotIn("ghs_leakme", ctx.exception.message)
                 self.assertNotIn("proxy-secret-xyz", ctx.exception.message)
+                if code == 401:
+                    self.assertIn("proxy token expired", ctx.exception.message)
+                elif code == 404:
+                    self.assertIn("not found", ctx.exception.message)
+
+    def test_timeout_scrubbing_and_unsupported_scheme(self) -> None:
+        sc = SecretScrubber()
+        sc.register_secret("super-secret-proxy-tok")
+        with self.assertRaises(BrokerError) as s_ctx:
+            contents_api.ensure_dir(
+                "ftp://example.invalid", "ptok", "content/.colab-broker", sc
+            )
+        self.assertEqual(s_ctx.exception.error_class, "upstream_error")
+
+        fake_conn = mock.MagicMock()
+        fake_conn.sock = mock.MagicMock()
+        fake_conn.getresponse.side_effect = socket.timeout(
+            "timed out with super-secret-proxy-tok"
+        )
+        with mock.patch(
+            "colab_mcp.contents_api.open_host_connection",
+            return_value=fake_conn,
+        ):
+            with self.assertRaises(BrokerError) as t_ctx:
+                contents_api.ensure_dir(
+                    "http://127.0.0.1:9999",
+                    "super-secret-proxy-tok",
+                    "content/.colab-broker",
+                    sc,
+                )
+        self.assertEqual(t_ctx.exception.error_class, "upstream_timeout")
+        self.assertNotIn("super-secret-proxy-tok", t_ctx.exception.message)
+        fake_conn.sock.settimeout.assert_called_once_with(
+            contents_api.READ_TIMEOUT_S
+        )
+        fake_conn.close.assert_called_once()

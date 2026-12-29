@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import http.server
 import json
 import threading
@@ -30,6 +31,12 @@ def make_rsa_keypair_pem() -> tuple[str, str]:
     return priv_pem, pub_pem
 
 
+@functools.lru_cache(maxsize=1)
+def cached_rsa_keypair_pem() -> tuple[str, str]:
+    """Return a process-cached 2048-bit RSA keypair for fast offline tests."""
+    return make_rsa_keypair_pem()
+
+
 class FakeUpstreamServer:
     """Loopback HTTP server bound to ephemeral port 0 for mocked tests."""
 
@@ -37,6 +44,7 @@ class FakeUpstreamServer:
         self._routes: dict[tuple[str, str], RouteHandler] = {}
         self.requests: list[tuple[str, str, dict[str, str], bytes]] = []
         self._lock = threading.Lock()
+        self.shutdown_event = threading.Event()
         self._server: http.server.ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -76,6 +84,7 @@ class FakeUpstreamServer:
 
     def __enter__(self) -> "FakeUpstreamServer":
         outer = self
+        self.shutdown_event.clear()
 
         class _Handler(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -110,14 +119,18 @@ class FakeUpstreamServer:
         self._server = http.server.ThreadingHTTPServer(
             ("127.0.0.1", 0), _Handler
         )
-        self._server.daemon_threads = True
+        self._server.daemon_threads = False
+        self._server.block_on_close = True
         self._thread = threading.Thread(
-            target=self._server.serve_forever, daemon=True
+            target=self._server.serve_forever,
+            kwargs={"poll_interval": 0.01},
+            daemon=True,
         )
         self._thread.start()
         return self
 
     def __exit__(self, *_: object) -> None:
+        self.shutdown_event.set()
         if self._server is not None:
             self._server.shutdown()
             self._server.server_close()

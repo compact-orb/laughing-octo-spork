@@ -5,10 +5,14 @@ from __future__ import annotations
 import http.client
 import json
 import socket
-import ssl
 import urllib.parse
 
-from .config import BrokerError
+from .http_transport import (
+    connect_with_read_timeout,
+    map_http_error,
+    open_host_connection,
+    scrub_transport_error,
+)
 from .scrub import SecretScrubber
 
 # Verified in Phase 0 (2026-12-29): Contents API root is '/' while runtime cwd
@@ -29,7 +33,6 @@ def _put_json(
     scrubber.register_secret(proxy_token)
     parsed = urllib.parse.urlparse(base_url)
     host = parsed.hostname or ""
-    port = parsed.port
     prefix = parsed.path.rstrip("/")
     encoded_path = "/".join(
         urllib.parse.quote(seg, safe="-_.~")
@@ -38,23 +41,15 @@ def _put_json(
     target = f"{prefix}/api/contents/{encoded_path}"
     body = json.dumps(payload).encode("utf-8")
 
-    if parsed.scheme == "https":
-        ctx = ssl.create_default_context()
-        conn: http.client.HTTPConnection = http.client.HTTPSConnection(
-            host, port or 443, timeout=CONNECT_TIMEOUT_S, context=ctx
-        )
-    elif parsed.scheme == "http":
-        conn = http.client.HTTPConnection(
-            host, port or 80, timeout=CONNECT_TIMEOUT_S
-        )
-    else:
-        raise BrokerError(
-            "upstream_error", f"unsupported runtime scheme: {parsed.scheme}"
-        )
+    conn = open_host_connection(
+        parsed.scheme,
+        host,
+        parsed.port,
+        CONNECT_TIMEOUT_S,
+        scheme_label="runtime scheme",
+    )
     try:
-        conn.connect()
-        if conn.sock is not None:
-            conn.sock.settimeout(READ_TIMEOUT_S)
+        connect_with_read_timeout(conn, READ_TIMEOUT_S)
         conn.request(
             "PUT",
             target,
@@ -67,11 +62,15 @@ def _put_json(
         resp = conn.getresponse()
         resp.read(1024)
         return resp.status
-    except (socket.timeout, TimeoutError) as exc:
-        raise BrokerError("upstream_timeout", f"Contents API timeout: {exc}")
-    except (OSError, http.client.HTTPException) as exc:
-        msg = scrubber.scrub_text(str(exc))
-        raise BrokerError("upstream_error", f"Contents API error: {msg}")
+    except (
+        socket.timeout,
+        TimeoutError,
+        OSError,
+        http.client.HTTPException,
+    ) as exc:
+        raise scrub_transport_error(
+            exc, scrubber, "Contents API "
+        ) from exc
     finally:
         conn.close()
 
@@ -80,12 +79,26 @@ def _check_status(status: int, ok_statuses: tuple[int, ...], op: str) -> None:
     if status in ok_statuses:
         return
     if status == 401:
-        raise BrokerError("token_expired", f"Contents {op} HTTP 401", 401)
-    if status == 403:
-        raise BrokerError("policy_rejected", f"Contents {op} HTTP 403", 403)
-    if status == 404:
-        raise BrokerError("runtime_not_found", f"Contents {op} HTTP 404", 404)
-    raise BrokerError("upstream_error", f"Contents {op} HTTP {status}", status)
+        msg = (
+            f"Contents {op} HTTP 401: runtime proxy token expired; "
+            "retry to refresh connectionInfo"
+        )
+    elif status == 403:
+        msg = (
+            f"Contents {op} HTTP 403: runtime rejected write; "
+            "verify runtime permissions"
+        )
+    elif status == 404:
+        msg = (
+            f"Contents {op} HTTP 404: runtime or parent path not found; "
+            "verify runtime is active"
+        )
+    else:
+        msg = (
+            f"Contents {op} HTTP {status}: "
+            "unexpected Jupyter Contents API response"
+        )
+    raise map_http_error(status, msg)
 
 
 def ensure_dir(

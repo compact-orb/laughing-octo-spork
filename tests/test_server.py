@@ -1,12 +1,17 @@
-"""Unit tests for colab_mcp.server."""
+"""Unit tests for colab_mcp.server, dispatch, and tools."""
 
 from __future__ import annotations
 
 import http.client
+import http.server
+import io
 import json
 import os
+import signal
+import socket
 import tempfile
 import threading
+import time
 import unittest
 from typing import Any
 from unittest import mock
@@ -16,32 +21,51 @@ from colab_mcp.config import (
     AppConfig,
     BunnyS3Config,
     ColabAdcConfig,
+    ConfigError,
+    GcpSaConfig,
     GitHubAppConfig,
 )
+from colab_mcp.providers import github
 from colab_mcp.scrub import SecretScrubber
 from colab_mcp.server import (
+    CUSTOM_TOOLS,
+    MAX_POST_BODY_BYTES,
     BoundedThreadingHTTPServer,
     BrokerApp,
     McpRequestHandler,
+    ProviderAdapters,
     RateLimiter,
+    _validate_tool_schema,
+    main,
+    resolve_address_family,
 )
 from colab_mcp.upstream_colab import UpstreamColabClient
-from tests.helpers import FakeUpstreamServer, make_rsa_keypair_pem
+from tests.helpers import FakeUpstreamServer, cached_rsa_keypair_pem
 
 
 def _cfg(
     state_dir: str,
     with_bunny: bool = False,
     with_github: bool = False,
+    with_gcp: bool = False,
 ) -> AppConfig:
-    priv, _ = make_rsa_keypair_pem()
+    priv = cached_rsa_keypair_pem()[0] if (with_github or with_gcp) else ""
     return AppConfig(
         host="127.0.0.1",
         port=0,
         credentials_dir=state_dir,
         state_dir=state_dir,
         colab_adc=ColabAdcConfig("cid", "csec", "rtok", "qp"),
-        gcp_sa=None,
+        gcp_sa=(
+            GcpSaConfig(
+                "sandbox-1",
+                "sa@sandbox-1.iam.gserviceaccount.com",
+                priv,
+                "https://oauth2.googleapis.com/token",
+            )
+            if with_gcp
+            else None
+        ),
         github_app=(
             GitHubAppConfig("1", "2", priv) if with_github else None
         ),
@@ -56,10 +80,12 @@ def _http_req(
     method: str,
     path: str,
     body: bytes | None = None,
+    host: str = "127.0.0.1",
+    headers: dict[str, str] | None = None,
 ) -> tuple[int, dict[str, str], str]:
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
-    hdrs: dict[str, str] = {}
-    if body is not None:
+    conn = http.client.HTTPConnection(host, port, timeout=10)
+    hdrs: dict[str, str] = dict(headers or {})
+    if body is not None and "Content-Type" not in hdrs:
         hdrs["Content-Type"] = "application/json"
     try:
         conn.request(method, path, body=body, headers=hdrs)
@@ -78,15 +104,113 @@ class TestServer(unittest.TestCase):
         self._tmp.cleanup()
 
     def _start_server(
-        self, app: BrokerApp
+        self,
+        app: BrokerApp,
+        host: str = "127.0.0.1",
+        max_pending: int = 16,
+        shutdown_grace_s: float = 5.0,
     ) -> tuple[BoundedThreadingHTTPServer, threading.Thread, int]:
         srv = BoundedThreadingHTTPServer(
-            ("127.0.0.1", 0), McpRequestHandler, app
+            (host, 0),
+            McpRequestHandler,
+            app,
+            max_pending=max_pending,
+            shutdown_grace_s=shutdown_grace_s,
         )
         port = srv.server_address[1]
-        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th = threading.Thread(
+            target=srv.serve_forever,
+            kwargs={"poll_interval": 0.01},
+            daemon=True,
+        )
         th.start()
         return srv, th, int(port)
+
+    def test_custom_tool_schemas_and_validation(self) -> None:
+        by_name = {t["name"]: t for t in CUSTOM_TOOLS}
+        self.assertEqual(
+            set(by_name),
+            {
+                "inject_gcp_token",
+                "inject_github_token",
+                "s3_list",
+                "s3_presign",
+                "read_audit_log",
+            },
+        )
+        prop_count = 0
+        for tool in CUSTOM_TOOLS:
+            self.assertTrue(tool["description"].strip())
+            props = tool["inputSchema"]["properties"]
+            for pname, pspec in props.items():
+                prop_count += 1
+                self.assertTrue(
+                    isinstance(pspec.get("description"), str)
+                    and pspec["description"].strip(),
+                    f"missing description on {tool['name']}.{pname}",
+                )
+        self.assertEqual(prop_count, 16)
+        self.assertEqual(
+            by_name["s3_list"]["inputSchema"]["properties"]["prefix"][
+                "default"
+            ],
+            "",
+        )
+        self.assertEqual(
+            by_name["s3_list"]["inputSchema"]["properties"]["limit"][
+                "default"
+            ],
+            50,
+        )
+        self.assertEqual(
+            by_name["s3_presign"]["inputSchema"]["properties"][
+                "expires_seconds"
+            ]["default"],
+            900,
+        )
+        self.assertEqual(
+            by_name["read_audit_log"]["inputSchema"]["properties"]["limit"][
+                "default"
+            ],
+            50,
+        )
+        self.assertEqual(
+            by_name["inject_github_token"]["inputSchema"]["properties"][
+                "permissions"
+            ]["default"],
+            github.DEFAULT_PERMISSIONS,
+        )
+
+        # Direct schema validator checks (type, enum, extra, min/max).
+        self.assertIsNotNone(_validate_tool_schema("s3_list", "not-dict"))
+        self.assertIsNotNone(_validate_tool_schema("s3_list", {"extra": 1}))
+        self.assertIsNotNone(_validate_tool_schema("s3_list", {"limit": True}))
+        self.assertIsNotNone(_validate_tool_schema("s3_list", {"limit": 0}))
+        self.assertIsNotNone(_validate_tool_schema("s3_list", {"limit": 101}))
+        self.assertIsNotNone(
+            _validate_tool_schema(
+                "s3_presign",
+                {"key": "a", "method": "DELETE"},
+            )
+        )
+        self.assertIsNotNone(
+            _validate_tool_schema(
+                "s3_presign",
+                {"key": "a", "method": "GET", "expires_seconds": 3601},
+            )
+        )
+        self.assertIsNotNone(
+            _validate_tool_schema(
+                "inject_github_token",
+                {"runtime_id": "r1", "repositories": [123]},
+            )
+        )
+        self.assertIsNone(
+            _validate_tool_schema(
+                "s3_presign",
+                {"key": "a", "method": "GET", "expires_seconds": 60},
+            )
+        )
 
     def test_http_endpoints_and_jsonrpc_errors(self) -> None:
         app = BrokerApp(_cfg(self._tmp.name))
@@ -108,15 +232,15 @@ class TestServer(unittest.TestCase):
             st, _, raw = _http_req(port, "POST", "/mcp", b"{bad")
             self.assertEqual(json.loads(raw)["error"]["code"], -32700)
 
-            st, _, _ = _http_req(
-                port,
-                "POST",
-                "/mcp",
-                json.dumps(
-                    {"jsonrpc": "2.0", "method": "notifications/initialized"}
-                ).encode("utf-8"),
-            )
-            self.assertEqual(st, 202)
+            for notif in (
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "method": "notifications/cancelled"},
+                {"jsonrpc": "2.0", "method": "custom/notice"},
+            ):
+                st, _, _ = _http_req(
+                    port, "POST", "/mcp", json.dumps(notif).encode("utf-8")
+                )
+                self.assertEqual(st, 202)
 
             st, _, raw = _http_req(
                 port,
@@ -151,11 +275,570 @@ class TestServer(unittest.TestCase):
             )
             err = json.loads(raw)["result"]["structuredContent"]
             self.assertEqual(err["error_class"], "auth_error")
+            self.assertIn("bunny_s3.json", err["message"])
+            self.assertNotIn(self._tmp.name, err["message"])
         finally:
             srv.shutdown()
             srv.server_close()
             th.join(timeout=5)
             app.audit.close()
+
+    def test_dispatch_jsonrpc_lifecycle_and_tools_list(self) -> None:
+        with FakeUpstreamServer() as up:
+            up.add_json_route("POST", "/token", 200, {"access_token": "ya29.t"})
+            up.add_json_route(
+                "POST",
+                "/mcp",
+                200,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "result": {"tools": [{"name": "create_runtime"}]},
+                },
+                extra_headers={"Mcp-Session-Id": "sess-list-1"},
+            )
+            sc = SecretScrubber()
+            cfg = _cfg(self._tmp.name)
+            upstream = UpstreamColabClient(
+                cfg.colab_adc,
+                sc,
+                mcp_url=f"{up.url}/mcp",
+                token_url=f"{up.url}/token",
+            )
+            app = BrokerApp(cfg, scrubber=sc, upstream=upstream)
+            try:
+                st, body, _ = app.dispatch_jsonrpc(
+                    {"jsonrpc": "2.0", "id": 1, "method": "initialize"},
+                    "r-init",
+                )
+                self.assertEqual(st, 200)
+                assert body is not None
+                self.assertEqual(
+                    body["result"]["serverInfo"]["name"], "colab-mcp"
+                )
+
+                st, body, _ = app.dispatch_jsonrpc(
+                    {"jsonrpc": "2.0", "id": 2, "method": "ping"}, "r-ping"
+                )
+                self.assertEqual(st, 200)
+                assert body is not None
+                self.assertEqual(body["result"], {})
+
+                st, body, hdrs = app.dispatch_jsonrpc(
+                    {"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
+                    "r-list",
+                )
+                self.assertEqual(st, 200)
+                self.assertEqual(hdrs.get("Mcp-Session-Id"), "sess-list-1")
+                assert body is not None
+                names = [t["name"] for t in body["result"]["tools"]]
+                self.assertIn("create_runtime", names)
+                self.assertIn("inject_gcp_token", names)
+
+                # Unknown method lists supported methods.
+                st, body, _ = app.dispatch_jsonrpc(
+                    {"jsonrpc": "2.0", "id": 4, "method": "bogus/op"}, "r-unk"
+                )
+                assert body is not None
+                self.assertEqual(body["error"]["code"], -32601)
+                self.assertIn("tools/call", body["error"]["message"])
+
+                # Full control lane on tools/list returns JSON-RPC error -32603.
+                for _ in range(4):
+                    app.control_sem.acquire(blocking=False)
+                try:
+                    st, body, _ = app.dispatch_jsonrpc(
+                        {"jsonrpc": "2.0", "id": 5, "method": "tools/list"},
+                        "r-full",
+                    )
+                    assert body is not None
+                    self.assertIn("error", body)
+                    self.assertEqual(body["error"]["code"], -32603)
+                finally:
+                    for _ in range(4):
+                        app.control_sem.release()
+
+                # Upstream BrokerError on tools/list returns -32603.
+                up.add_json_route("POST", "/mcp", 500, {"err": "boom"})
+                st, body, _ = app.dispatch_jsonrpc(
+                    {"jsonrpc": "2.0", "id": 6, "method": "tools/list"},
+                    "r-err",
+                )
+                assert body is not None
+                self.assertEqual(body["error"]["code"], -32603)
+            finally:
+                app.audit.close()
+
+    def test_execute_code_oneof_target_and_precheck_audit_pairing(self) -> None:
+        app = BrokerApp(_cfg(self._tmp.name))
+        try:
+            resp, _ = app.handle_tool_call(
+                1,
+                "execute_code",
+                {"session": "s1", "runtime": "r1", "code": "1+1"},
+                "req-oneof",
+                None,
+                10,
+            )
+            assert resp is not None
+            err = resp["result"]["structuredContent"]
+            self.assertEqual(err["error_class"], "policy_rejected")
+            # Pre-preflight rejection must write zero audit records.
+            self.assertEqual(app.audit.query(limit=10)["entries"], [])
+        finally:
+            app.audit.close()
+
+    def test_token_injection_and_s3_list_end_to_end(self) -> None:
+        with FakeUpstreamServer() as up:
+            up.add_json_route("POST", "/token", 200, {"access_token": "ya29.a"})
+            up.add_json_route(
+                "POST",
+                "/gcp-token",
+                200,
+                {"access_token": "ya29.RAW-GCP-SECRET", "expires_in": 3600},
+            )
+            up.add_json_route(
+                "POST",
+                "/app/installations/2/access_tokens",
+                201,
+                {
+                    "token": "ghs_RAW-GH-SECRET",
+                    "expires_at": "2026-12-29T10:00:00Z",
+                    "permissions": github.DEFAULT_PERMISSIONS,
+                },
+            )
+            up.add_json_route(
+                "POST",
+                "/mcp",
+                200,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {
+                        "structuredContent": {
+                            "connectionInfo": {
+                                "url": up.url,
+                                "token": "rt-proxy-tok",
+                            }
+                        }
+                    },
+                },
+            )
+            up.add_json_route(
+                "PUT", "/api/contents/content/.colab-broker", 201, {}
+            )
+            up.add_json_route(
+                "PUT", "/api/contents/content/.colab-broker/gcp-token", 201, {}
+            )
+            up.add_json_route(
+                "PUT",
+                "/api/contents/content/.colab-broker/github-token",
+                201,
+                {},
+            )
+
+            def _s3_xml(
+                req: http.server.BaseHTTPRequestHandler, _raw: bytes
+            ) -> None:
+                xml = (
+                    b"<ListBucketResult><Contents><Key>k1</Key>"
+                    b"<Size>5</Size></Contents></ListBucketResult>"
+                )
+                req.send_response(200)
+                req.send_header("Content-Type", "application/xml")
+                req.send_header("Content-Length", str(len(xml)))
+                req.end_headers()
+                req.wfile.write(xml)
+
+            up.add_route("GET", "/bkt", _s3_xml)
+            sc = SecretScrubber()
+            cfg = _cfg(
+                self._tmp.name, with_bunny=True, with_github=True, with_gcp=True
+            )
+            upstream = UpstreamColabClient(
+                cfg.colab_adc,
+                sc,
+                mcp_url=f"{up.url}/mcp",
+                token_url=f"{up.url}/token",
+            )
+            app = BrokerApp(
+                cfg,
+                scrubber=sc,
+                upstream=upstream,
+                gcp_token_uri_override=f"{up.url}/gcp-token",
+                github_api_base=up.url,
+                s3_endpoint_override=up.url,
+            )
+            try:
+                r_gcp, _ = app.handle_tool_call(
+                    1,
+                    "inject_gcp_token",
+                    {"runtime_id": "runtimes/1"},
+                    "req-gcp",
+                    None,
+                    10,
+                )
+                assert r_gcp is not None
+                p_gcp = r_gcp["result"]["structuredContent"]
+                self.assertFalse(p_gcp["mode_verified"])
+                self.assertNotIn("ya29.RAW-GCP-SECRET", json.dumps(r_gcp))
+
+                r_gh, _ = app.handle_tool_call(
+                    2,
+                    "inject_github_token",
+                    {"runtime_id": "runtimes/1"},
+                    "req-gh",
+                    None,
+                    10,
+                )
+                assert r_gh is not None
+                p_gh = r_gh["result"]["structuredContent"]
+                self.assertFalse(p_gh["mode_verified"])
+                self.assertNotIn("ghs_RAW-GH-SECRET", json.dumps(r_gh))
+
+                r_s3, _ = app.handle_tool_call(
+                    3, "s3_list", {"prefix": "k"}, "req-s3", None, 10
+                )
+                assert r_s3 is not None
+                self.assertEqual(
+                    r_s3["result"]["structuredContent"]["objects"][0]["key"],
+                    "k1",
+                )
+
+                with open(
+                    os.path.join(self._tmp.name, "audit.jsonl"),
+                    encoding="utf-8",
+                ) as fh:
+                    audit_text = fh.read()
+                self.assertNotIn("ya29.RAW-GCP-SECRET", audit_text)
+                self.assertNotIn("ghs_RAW-GH-SECRET", audit_text)
+            finally:
+                app.audit.close()
+
+    def test_unexpected_exception_and_scrubbed_handle_error(self) -> None:
+        sc = SecretScrubber()
+        sc.register_secret("top-secret-val")
+        cfg = _cfg(self._tmp.name, with_bunny=True)
+
+        def _boom(*_a: Any, **_kw: Any) -> dict[str, Any]:
+            raise RuntimeError("crash with top-secret-val")
+
+        app = BrokerApp(
+            cfg,
+            scrubber=sc,
+            providers=ProviderAdapters(s3_list_objects=_boom),
+        )
+        try:
+            resp, _ = app.handle_tool_call(
+                1, "s3_list", {}, "req-boom", None, 10
+            )
+            assert resp is not None
+            err = resp["result"]["structuredContent"]
+            self.assertEqual(err["error_class"], "internal_error")
+            self.assertNotIn("top-secret-val", err["message"])
+            entries = app.audit.query(request_id="req-boom", limit=10)[
+                "entries"
+            ]
+            phases = {e["phase"] for e in entries}
+            self.assertEqual(phases, {"started", "completed"})
+
+            srv = BoundedThreadingHTTPServer(
+                ("127.0.0.1", 0), McpRequestHandler, app
+            )
+            try:
+                buf = io.StringIO()
+                with mock.patch("sys.stderr", buf):
+                    try:
+                        raise RuntimeError("leak top-secret-val")
+                    except RuntimeError:
+                        srv.handle_error(mock.MagicMock(), ("127.0.0.1", 1))
+                out = buf.getvalue()
+                self.assertIn("colab-mcp request error:", out)
+                self.assertNotIn("top-secret-val", out)
+            finally:
+                srv.server_close()
+        finally:
+            app.audit.close()
+
+    def test_sse_live_streaming_midstream_error_and_early_disconnect(
+        self,
+    ) -> None:
+        with FakeUpstreamServer() as up:
+            up.add_json_route("POST", "/token", 200, {"access_token": "ya29.t"})
+
+            def _midstream_stall(
+                req: http.server.BaseHTTPRequestHandler, _raw: bytes
+            ) -> None:
+                req.send_response(200)
+                req.send_header("Content-Type", "text/event-stream")
+                req.send_header("Transfer-Encoding", "chunked")
+                req.send_header("Mcp-Session-Id", "sess-sse-99")
+                req.send_header("Connection", "close")
+                req.end_headers()
+                ev = b'data: {"jsonrpc":"2.0","method":"progress"}\n\n'
+                req.wfile.write(
+                    f"{len(ev):x}\r\n".encode("ascii") + ev + b"\r\n"
+                )
+                req.wfile.flush()
+                up.shutdown_event.wait(timeout=5.0)
+
+            up.add_route("POST", "/mcp", _midstream_stall)
+            sc = SecretScrubber()
+            cfg = _cfg(self._tmp.name)
+            upstream = UpstreamColabClient(
+                cfg.colab_adc,
+                sc,
+                mcp_url=f"{up.url}/mcp",
+                token_url=f"{up.url}/token",
+                timeout_s=0.15,
+            )
+            app = BrokerApp(cfg, scrubber=sc, upstream=upstream)
+            srv, th, port = self._start_server(app)
+            try:
+                body = json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 42,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "execute_code",
+                            "arguments": {"code": "1+1"},
+                        },
+                    }
+                ).encode("utf-8")
+                st, hdrs, raw = _http_req(port, "POST", "/mcp", body)
+                self.assertEqual(st, 200)
+                self.assertEqual(hdrs.get("mcp-session-id"), "sess-sse-99")
+                self.assertIn("text/event-stream", hdrs.get("content-type", ""))
+                self.assertIn("upstream_timeout", raw)
+
+                # Early disconnect before first SSE frame returns (None, hdrs).
+                c_local, c_remote = socket.socketpair()
+                try:
+                    c_remote.close()
+                    res_opt, _ = app.handle_tool_call(
+                        43,
+                        "execute_code",
+                        {"code": "1+1"},
+                        "req-early",
+                        None,
+                        10,
+                        client_sock=c_local,
+                        on_sse_start=lambda _: None,
+                        on_sse_event=lambda _: None,
+                    )
+                    self.assertIsNone(res_opt)
+                finally:
+                    c_local.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                th.join(timeout=5)
+                app.audit.close()
+
+    def test_cooperative_shutdown_drain_and_queue_cap(self) -> None:
+        stream_entered = threading.Event()
+        with FakeUpstreamServer() as up:
+            up.add_json_route("POST", "/token", 200, {"access_token": "ya29.t"})
+
+            def _idle_sse(
+                req: http.server.BaseHTTPRequestHandler, _raw: bytes
+            ) -> None:
+                req.send_response(200)
+                req.send_header("Content-Type", "text/event-stream")
+                req.send_header("Transfer-Encoding", "chunked")
+                req.send_header("Connection", "close")
+                req.end_headers()
+                req.wfile.flush()
+                stream_entered.set()
+                up.shutdown_event.wait(timeout=5.0)
+
+            up.add_route("POST", "/mcp", _idle_sse)
+            sc = SecretScrubber()
+            cfg = _cfg(self._tmp.name)
+            upstream = UpstreamColabClient(
+                cfg.colab_adc,
+                sc,
+                mcp_url=f"{up.url}/mcp",
+                token_url=f"{up.url}/token",
+                timeout_s=30.0,
+            )
+            app = BrokerApp(cfg, scrubber=sc, upstream=upstream)
+            srv, th, port = self._start_server(app, shutdown_grace_s=3.0)
+            req_done = threading.Event()
+
+            def _call() -> None:
+                try:
+                    _http_req(
+                        port,
+                        "POST",
+                        "/mcp",
+                        json.dumps(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": 9,
+                                "method": "tools/call",
+                                "params": {
+                                    "name": "execute_code",
+                                    "arguments": {"code": "sleep"},
+                                },
+                            }
+                        ).encode("utf-8"),
+                        headers={"X-Request-ID": "req-sd-e2e"},
+                    )
+                except OSError:
+                    pass
+                finally:
+                    req_done.set()
+
+            client_th = threading.Thread(target=_call)
+            client_th.start()
+            try:
+                self.assertTrue(stream_entered.wait(timeout=3.0))
+                t0 = time.monotonic()
+                srv.shutdown()
+                srv.server_close()
+                elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 2.0)
+                client_th.join(timeout=3.0)
+                entries = app.audit.query(request_id="req-sd-e2e", limit=10)[
+                    "entries"
+                ]
+                completed = [e for e in entries if e["phase"] == "completed"]
+                self.assertEqual(len(completed), 1)
+                self.assertEqual(completed[0]["error_class"], "server_shutdown")
+            finally:
+                srv.server_close()
+                th.join(timeout=5)
+                client_th.join(timeout=5)
+                app.audit.close()
+
+    def test_ipv6_address_family_and_loopback_bind(self) -> None:
+        self.assertEqual(resolve_address_family("", 8003), socket.AF_INET)
+        self.assertEqual(
+            resolve_address_family("127.0.0.1", 8003), socket.AF_INET
+        )
+        self.assertEqual(resolve_address_family("::1", 8003), socket.AF_INET6)
+
+        if not socket.has_ipv6:
+            self.skipTest("IPv6 not supported")
+        app = BrokerApp(_cfg(self._tmp.name))
+        try:
+            try:
+                srv, th, port = self._start_server(app, host="::1")
+            except OSError as exc:
+                self.skipTest(f"IPv6 loopback unavailable: {exc}")
+            try:
+                self.assertEqual(srv.address_family, socket.AF_INET6)
+                st, _, raw = _http_req(port, "GET", "/healthz", host="::1")
+                self.assertEqual(st, 200)
+                self.assertTrue(json.loads(raw)["ok"])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                th.join(timeout=5)
+        finally:
+            app.audit.close()
+
+    def test_http_post_body_cap_and_chunked_post(self) -> None:
+        app = BrokerApp(_cfg(self._tmp.name))
+        srv, th, port = self._start_server(app)
+        try:
+            # Oversized Content-Length -> HTTP 413
+            sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+            try:
+                req_hdr = (
+                    f"POST /mcp HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{port}\r\n"
+                    f"Content-Length: {MAX_POST_BODY_BYTES + 1}\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode("ascii")
+                sock.sendall(req_hdr)
+                resp_raw = sock.recv(4096)
+                self.assertIn(b"413", resp_raw.split(b"\r\n", 1)[0])
+            finally:
+                sock.close()
+
+            # Chunked POST body -> HTTP 200
+            payload = json.dumps(
+                {"jsonrpc": "2.0", "id": 77, "method": "ping"}
+            ).encode("utf-8")
+            chunked_req = (
+                f"POST /mcp HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{port}\r\n"
+                f"Transfer-Encoding: chunked\r\n"
+                f"Connection: close\r\n\r\n"
+                f"{len(payload):x}\r\n"
+            ).encode("ascii") + payload + b"\r\n0\r\n\r\n"
+            sock2 = socket.create_connection(("127.0.0.1", port), timeout=5)
+            try:
+                sock2.sendall(chunked_req)
+                chunks: list[bytes] = []
+                while True:
+                    d = sock2.recv(4096)
+                    if not d:
+                        break
+                    chunks.append(d)
+                full = b"".join(chunks)
+                self.assertIn(b"200", full.split(b"\r\n", 1)[0])
+                body = json.loads(full.split(b"\r\n\r\n", 1)[1].decode("utf-8"))
+                self.assertEqual(body["id"], 77)
+            finally:
+                sock2.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=5)
+            app.audit.close()
+
+    def test_main_exit_codes_and_signal_shutdown(self) -> None:
+        buf = io.StringIO()
+        with (
+            mock.patch(
+                "colab_mcp.server.load_config",
+                side_effect=ConfigError("bad cfg"),
+            ),
+            mock.patch("sys.stderr", buf),
+        ):
+            self.assertEqual(main(), 1)
+        self.assertIn("colab-mcp config error:", buf.getvalue())
+
+        cfg = _cfg(self._tmp.name)
+        buf2 = io.StringIO()
+        with (
+            mock.patch("colab_mcp.server.load_config", return_value=cfg),
+            mock.patch(
+                "colab_mcp.server.BoundedThreadingHTTPServer",
+                side_effect=OSError("address in use"),
+            ),
+            mock.patch("sys.stderr", buf2),
+        ):
+            self.assertEqual(main(), 1)
+        self.assertIn("127.0.0.1:0", buf2.getvalue())
+
+        handlers: dict[int, Any] = {}
+
+        def _capture_sig(signum: int, fn: Any) -> None:
+            handlers[signum] = fn
+
+        def _trigger_sig() -> None:
+            deadline = time.monotonic() + 2.0
+            while (
+                signal.SIGTERM not in handlers and time.monotonic() < deadline
+            ):
+                time.sleep(0.01)
+            if signal.SIGTERM in handlers:
+                handlers[signal.SIGTERM](signal.SIGTERM, None)
+
+        th = threading.Thread(target=_trigger_sig, daemon=True)
+        th.start()
+        with (
+            mock.patch("colab_mcp.server.load_config", return_value=cfg),
+            mock.patch("signal.signal", side_effect=_capture_sig),
+        ):
+            rc = main()
+        th.join(timeout=2)
+        self.assertEqual(rc, 0)
 
     def test_healthz_503_when_audit_dir_missing(self) -> None:
         missing = os.path.join(self._tmp.name, "does-not-exist")
@@ -204,6 +887,8 @@ class TestServer(unittest.TestCase):
             )
             app = BrokerApp(cfg, scrubber=sc, upstream=upstream)
             srv, th, port = self._start_server(app)
+            t1: threading.Thread | None = None
+            t2: threading.Thread | None = None
             try:
                 def _run_exec(i: int) -> None:
                     app.handle_tool_call(
@@ -217,7 +902,6 @@ class TestServer(unittest.TestCase):
                 t2.start()
                 self.assertTrue(entered.wait(timeout=5))
 
-                # 3rd execute_code fails fast with quota_exceeded.
                 resp3, _ = app.handle_tool_call(
                     3, "execute_code", {"code": "pass"}, "exec-3", None, 10
                 )
@@ -226,7 +910,6 @@ class TestServer(unittest.TestCase):
                     resp3["result"]["structuredContent"]["error_class"],
                     "quota_exceeded",
                 )
-                # /healthz, read_audit_log, and delete_runtime stay responsive.
                 st, _, _ = _http_req(port, "GET", "/healthz")
                 self.assertEqual(st, 200)
                 resp_log, _ = app.handle_tool_call(
@@ -240,12 +923,12 @@ class TestServer(unittest.TestCase):
                 )
                 assert resp_del is not None
                 self.assertFalse(resp_del["result"].get("isError", False))
-
-                release.set()
-                t1.join(timeout=5)
-                t2.join(timeout=5)
             finally:
                 release.set()
+                if t1 is not None:
+                    t1.join(timeout=5)
+                if t2 is not None:
+                    t2.join(timeout=5)
                 srv.shutdown()
                 srv.server_close()
                 th.join(timeout=5)
@@ -279,10 +962,11 @@ class TestServer(unittest.TestCase):
                         "p-1", None, 10,
                     )
                     assert r_presign is not None
+                    sc_err = r_presign["result"]["structuredContent"]
                     self.assertEqual(
-                        r_presign["result"]["structuredContent"]["error_class"],
-                        "audit_write_failed",
+                        sc_err["error_class"], "audit_write_failed"
                     )
+                    self.assertIn("s3_presign", sc_err["message"])
                     r_del, _ = app.handle_tool_call(
                         2, "delete_runtime", {"name": "runtimes/x"},
                         "d-1", None, 10,
@@ -294,6 +978,8 @@ class TestServer(unittest.TestCase):
 
     def test_combined_rate_limit_and_post_call_degraded(self) -> None:
         rl = RateLimiter(limits={"token_inject": 2}, window_s=60.0)
+        self.assertEqual(rl.limit_for("token_inject"), 2)
+        self.assertEqual(rl.window_s, 60.0)
         self.assertTrue(rl.allow("token_inject"))
         self.assertTrue(rl.allow("token_inject"))
         self.assertFalse(rl.allow("token_inject"))

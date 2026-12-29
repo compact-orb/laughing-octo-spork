@@ -129,12 +129,17 @@ class TestScrubAndAudit(unittest.TestCase):
     def test_invalid_cursor_and_corrupt_line_degraded(self) -> None:
         audit = AuditLogger(self._tmp.name, self.scrubber)
         try:
-            with self.assertRaises(InvalidCursorError):
+            with self.assertRaises(InvalidCursorError) as c_ctx:
                 audit.query(cursor="!!!not-base64!!!")
+            self.assertIn("next_cursor", str(c_ctx.exception))
             with self.assertRaises(InvalidCursorError):
                 audit.query(limit=201)
-            with self.assertRaises(InvalidCursorError):
+            with self.assertRaises(InvalidCursorError) as t_ctx:
                 audit.query(since="not-a-date")
+            self.assertIn("2026-12-29T00:00:00Z", str(t_ctx.exception))
+            with self.assertRaises(InvalidCursorError) as tz_ctx:
+                audit.query(until="2026-12-29T00:00:00")
+            self.assertIn("2026-12-29T00:00:00Z", str(tz_ctx.exception))
             audit.write_event(
                 {
                     "request_id": "ok-1",
