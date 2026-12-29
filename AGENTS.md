@@ -10,26 +10,39 @@ logs.
 ## Source Map
 
 - `src/colab_mcp/config.py`: Env and `/etc/colab-mcp` credential loader with
-  startup validation (`ConfigError`, `BrokerError`).
+  startup validation across all providers (`ConfigError`, `BrokerError`).
 - `src/colab_mcp/scrub.py`: Mutex-guarded exact-value TTL scrubber (64 total
   entries across raw + URL-encoded forms, up to 32 distinct secrets when both
   differ, 90m TTL) plus regex backstops.
 - `src/colab_mcp/audit.py`: `RotatingFileHandler` (`5x10 MiB`, bare
   `%(message)s`), `schema_version: 1`, 8 KiB cap, 64 KiB backward chunked scan
-  with 4 MiB budget and `[ts, request_id, phase]` cursor.
+  with 4 MiB budget and positioned opaque cursor.
+- `src/colab_mcp/http_transport.py`: Shared stdlib HTTP/HTTPS connection
+  helpers, cached TLS context, `ChunkedDecoder`, bounded reads, and HTTP error
+  mapping.
+- `src/colab_mcp/sse.py`: Socket-free `SseFrameBuffer`, SSE parsing/scrubbing,
+  and 64 KiB UTF-8 head/tail `execute_code` output truncation.
 - `src/colab_mcp/upstream_colab.py`: `http.client` adapter for Colab MCP with
-  ADC refresh, `X-Goog-User-Project`, `selectors` SSE relay, and 64 KiB output
-  truncation.
+  coalesced ADC refresh, connection pooling, `X-Goog-User-Project`, `selectors`
+  SSE relay, and 2xx scrubbing.
 - `src/colab_mcp/contents_api.py`: Jupyter Contents API PUT adapter targeting
-  `content/.colab-broker/...` (`SUPPORTS_POSIX_MODE = False`).
+  `content/.colab-broker/...` (`SUPPORTS_POSIX_MODE = False`) with keep-alive
+  reuse.
+- `src/colab_mcp/providers/_common.py`: Cached RSA PEM loader, RS256 JWT
+  signer, token fingerprinting, and shared provider HTTP/JSON helpers.
 - `src/colab_mcp/providers/gcp.py`: RS256 JWT mint for sandbox Compute Engine.
 - `src/colab_mcp/providers/github.py`: RS256 JWT mint for GitHub App with
   strict allowlist `{contents, pull_requests, workflows, metadata}`.
 - `src/colab_mcp/providers/bunny_s3.py`: Path-style `AWS4-HMAC-SHA256` signer
   and `ListObjectsV2` parser.
-- `src/colab_mcp/server.py`: `BoundedThreadingHTTPServer` (`max_workers=8`),
-  `Connection: close`, non-blocking lanes, rate limits, two-phase audit writes,
-  and `/healthz`.
+- `src/colab_mcp/tools.py`: Declarative custom tool registry (`ToolSpec`),
+  JSON Schema validation, prechecks, handlers, and audit summaries.
+- `src/colab_mcp/dispatch.py`: Transport-independent `BrokerApp`, JSON-RPC 2.0
+  dispatch, `RateLimiter`, non-blocking lanes, two-phase audit writes, and
+  `/healthz`.
+- `src/colab_mcp/server.py`: `BoundedThreadingHTTPServer` (`max_workers=8`,
+  `max_pending=16`), `McpRequestHandler` (`Connection: close`, chunked/capped
+  POST), signal shutdown, and re-export layer.
 
 ## Conventions
 
@@ -49,9 +62,9 @@ logs.
 - `colab_adc.json` must carry `quota_project_id`; every upstream Colab MCP call
   must send `X-Goog-User-Project: <quota_project_id>` or `create_runtime` fails
   with HTTP `403`.
-- Upstream Colab MCP enforces the `execute_code` `oneof target` constraint
-  (`session` or `runtime`, never both); the broker validates schemas only for
-  `CUSTOM_TOOL_MAP` tools and forwards `execute_code` arguments verbatim.
+- The broker locally rejects `execute_code` calls passing both `session` and
+  `runtime` with `policy_rejected` before forwarding single-target calls
+  upstream; full JSON Schema validation applies to `CUSTOM_TOOL_MAP` tools.
 - Contents API root is `/` while runtime `cwd` is `/content`, and PUT creates
   mode `0o644`. Always write under `content/.colab-broker/...` and keep
   `SUPPORTS_POSIX_MODE = False` until runtime mode handling exists.

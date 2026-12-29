@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import gc
 import http.client
 import http.server
 import json
 import selectors
 import socket
 import ssl
+import sys
 import threading
 import time
 import unittest
@@ -472,17 +474,7 @@ class TestUpstreamColab(unittest.TestCase):
                 b'{"access_token": "ya29.x", "expires_in": true}',
                 b'{"access_token": "ya29.x", "expires_in": "bad"}',
             ):
-                def _raw(
-                    req: http.server.BaseHTTPRequestHandler,
-                    _b: bytes,
-                    payload: bytes = bad_tok,
-                ) -> None:
-                    req.send_response(200)
-                    req.send_header("Content-Length", str(len(payload)))
-                    req.end_headers()
-                    req.wfile.write(payload)
-
-                srv.add_route("POST", "/token", _raw)
+                srv.add_raw_route("POST", "/token", 200, bad_tok)
                 c = UpstreamColabClient(
                     _adc(),
                     scrubber,
@@ -496,18 +488,13 @@ class TestUpstreamColab(unittest.TestCase):
             srv.add_json_route(
                 "POST", "/token", 200, {"access_token": "ya29.good"}
             )
-
-            def _html(
-                req: http.server.BaseHTTPRequestHandler, _b: bytes
-            ) -> None:
-                body = b"<html>proxy error</html>"
-                req.send_response(200)
-                req.send_header("Content-Type", "application/json")
-                req.send_header("Content-Length", str(len(body)))
-                req.end_headers()
-                req.wfile.write(body)
-
-            srv.add_route("POST", "/mcp", _html)
+            srv.add_raw_route(
+                "POST",
+                "/mcp",
+                200,
+                b"<html>proxy error</html>",
+                "application/json",
+            )
             c2 = UpstreamColabClient(
                 _adc(),
                 scrubber,
@@ -860,7 +847,7 @@ class TestUpstreamColab(unittest.TestCase):
         client_ports: list[int] = []
         mode = ["keepalive"]
 
-        with FakeUpstreamServer() as srv:
+        with FakeUpstreamServer(keep_alive=True) as srv:
             srv.add_json_route(
                 "POST", "/token", 200, {"access_token": "ya29.pool"}
             )
@@ -1421,3 +1408,83 @@ class TestUpstreamColab(unittest.TestCase):
             out, did = truncate_execute_code_message(payload)
             self.assertFalse(did)
             self.assertEqual(out["result"]["content"][0]["text"], small_val)
+
+    def test_upstream_401_empty_body_includes_adc_hint(self) -> None:
+        scrubber = SecretScrubber()
+        with FakeUpstreamServer() as srv:
+            srv.add_json_route(
+                "POST", "/token", 200, {"access_token": "ya29.good"}
+            )
+            srv.add_raw_route("POST", "/mcp", 401, b"")
+            client = UpstreamColabClient(
+                _adc(),
+                scrubber,
+                mcp_url=f"{srv.url}/mcp",
+                token_url=f"{srv.url}/token",
+            )
+            try:
+                with self.assertRaises(BrokerError) as ctx:
+                    client.forward_jsonrpc(
+                        {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                        request_id="req-401-empty",
+                    )
+                self.assertEqual(ctx.exception.error_class, "token_expired")
+                self.assertIn("colab_adc.json", ctx.exception.message)
+                self.assertEqual(
+                    ctx.exception.message,
+                    "HTTP 401 (check colab_adc.json)",
+                )
+            finally:
+                client.close()
+
+    def test_concurrent_token_500_emits_no_resource_warning(self) -> None:
+        scrubber = SecretScrubber()
+        unraisable: list[Any] = []
+        orig_hook = sys.unraisablehook
+
+        def _capture_unraisable(args: Any) -> None:
+            unraisable.append(args)
+
+        with FakeUpstreamServer() as srv:
+            srv.add_raw_route(
+                "POST", "/token", 500, b'{"error": "server_error"}'
+            )
+            client = UpstreamColabClient(
+                _adc(),
+                scrubber,
+                mcp_url=f"{srv.url}/mcp",
+                token_url=f"{srv.url}/token",
+            )
+            sys.unraisablehook = _capture_unraisable
+            try:
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always", ResourceWarning)
+                    errors: list[str] = []
+
+                    def _worker() -> None:
+                        try:
+                            client.get_access_token()
+                        except BrokerError as exc:
+                            errors.append(exc.error_class)
+
+                    threads = [
+                        threading.Thread(target=_worker) for _ in range(8)
+                    ]
+                    for th in threads:
+                        th.start()
+                    for th in threads:
+                        th.join(timeout=5.0)
+                    client.close()
+                    gc.collect()
+
+                self.assertEqual(len(errors), 8)
+                self.assertTrue(all(e == "auth_error" for e in errors))
+                res_warns = [
+                    w for w in caught
+                    if issubclass(w.category, ResourceWarning)
+                ]
+                self.assertEqual(res_warns, [])
+                self.assertEqual(unraisable, [])
+            finally:
+                sys.unraisablehook = orig_hook
+

@@ -137,7 +137,11 @@ def _parse_xml_error(
             err_class = "upstream_error"
     hint = _XML_ERROR_HINTS.get(code)
     if code:
-        detail = f"S3 HTTP {status} {code}: {message}"
+        detail = (
+            f"S3 HTTP {status} {code}: {message}"
+            if message
+            else f"S3 HTTP {status} {code}"
+        )
         if hint:
             detail = f"{detail} ({hint})"
     else:

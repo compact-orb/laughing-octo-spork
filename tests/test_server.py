@@ -183,6 +183,19 @@ class TestServer(unittest.TestCase):
             ]["default"],
             github.DEFAULT_PERMISSIONS,
         )
+        for tool_name in ("inject_gcp_token", "inject_github_token"):
+            rt_desc = by_name[tool_name]["inputSchema"]["properties"][
+                "runtime_id"
+            ]["description"]
+            self.assertIn("runtimes/{id}", rt_desc)
+            self.assertIn("list_runtimes", rt_desc)
+            self.assertIn("get_runtime", rt_desc)
+            self.assertIn("create_runtime", rt_desc)
+        repos_desc = by_name["inject_github_token"]["inputSchema"][
+            "properties"
+        ]["repositories"]["description"]
+        self.assertIn("bare repository names", repos_desc)
+        self.assertIn("owner/", repos_desc)
 
         # Direct schema validator checks (type, enum, extra, min/max).
         self.assertIsNotNone(_validate_tool_schema("s3_list", "not-dict"))
@@ -440,20 +453,11 @@ class TestServer(unittest.TestCase):
                 {},
             )
 
-            def _s3_xml(
-                req: http.server.BaseHTTPRequestHandler, _raw: bytes
-            ) -> None:
-                xml = (
-                    b"<ListBucketResult><Contents><Key>k1</Key>"
-                    b"<Size>5</Size></Contents></ListBucketResult>"
-                )
-                req.send_response(200)
-                req.send_header("Content-Type", "application/xml")
-                req.send_header("Content-Length", str(len(xml)))
-                req.end_headers()
-                req.wfile.write(xml)
-
-            up.add_route("GET", "/bkt", _s3_xml)
+            xml_ok = (
+                b"<ListBucketResult><Contents><Key>k1</Key>"
+                b"<Size>5</Size></Contents></ListBucketResult>"
+            )
+            up.add_raw_route("GET", "/bkt", 200, xml_ok, "application/xml")
             sc = SecretScrubber()
             cfg = _cfg(
                 self._tmp.name, with_bunny=True, with_github=True, with_gcp=True
@@ -1515,3 +1519,200 @@ class TestServer(unittest.TestCase):
                     proc.stderr.close()
                 if req_th is not None:
                     req_th.join(timeout=2.0)
+
+    def test_http_framing_unknown_routes_and_extra_headers(self) -> None:
+        def _raw_http(port: int, payload: bytes) -> tuple[int, dict[str, Any]]:
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+                s.sendall(payload)
+                s.shutdown(socket.SHUT_WR)
+                buf = bytearray()
+                while True:
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+            head, _, body = bytes(buf).partition(b"\r\n\r\n")
+            status_code = int(head.split(b"\r\n", 1)[0].split()[1])
+            parsed: dict[str, Any] = (
+                json.loads(body.decode("utf-8")) if body else {}
+            )
+            return status_code, parsed
+
+        with FakeUpstreamServer() as up:
+            up.add_json_route(
+                "POST", "/token", 200, {"access_token": "ya29.hdr"}
+            )
+            up.add_json_route(
+                "POST",
+                "/mcp",
+                200,
+                {"jsonrpc": "2.0", "id": 1, "result": {"tools": []}},
+                extra_headers={"Mcp-Session-Id": "sess-extra-1"},
+            )
+            sc = SecretScrubber()
+            cfg = _cfg(self._tmp.name)
+            upstream = UpstreamColabClient(
+                cfg.colab_adc,
+                sc,
+                mcp_url=f"{up.url}/mcp",
+                token_url=f"{up.url}/token",
+            )
+            app = BrokerApp(cfg, scrubber=sc, upstream=upstream)
+            srv, th, port = self._start_server(app)
+            try:
+                # Unknown routes -> 404 for GET, DELETE, POST.
+                for method in ("GET", "DELETE", "POST"):
+                    st, _, _ = _http_req(
+                        port,
+                        method,
+                        "/nope",
+                        b"{}" if method == "POST" else None,
+                    )
+                    self.assertEqual(st, 404)
+
+                # Missing Content-Length and non-numeric Content-Length -> 400.
+                st_miss, j_miss = _raw_http(
+                    port,
+                    b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+                )
+                self.assertEqual(st_miss, 400)
+                self.assertEqual(j_miss["error"]["code"], -32700)
+
+                st_nan, j_nan = _raw_http(
+                    port,
+                    b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                    b"Content-Length: abc\r\n\r\n",
+                )
+                self.assertEqual(st_nan, 400)
+                self.assertEqual(j_nan["error"]["code"], -32700)
+
+                # Chunked EOF -> 400 -32700.
+                st_eof, j_eof = _raw_http(
+                    port,
+                    b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                    b"Transfer-Encoding: chunked\r\n\r\n5\r\nhi",
+                )
+                self.assertEqual(st_eof, 400)
+                self.assertEqual(j_eof["error"]["code"], -32700)
+
+                # Malformed chunked framing -> 400 -32700.
+                st_mal, j_mal = _raw_http(
+                    port,
+                    b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                    b"Transfer-Encoding: chunked\r\n\r\nZZ\r\n\r\n",
+                )
+                self.assertEqual(st_mal, 400)
+                self.assertEqual(j_mal["error"]["code"], -32700)
+
+                # Oversized chunked body -> 413 -32700.
+                with mock.patch("colab_mcp.server.MAX_POST_BODY_BYTES", 16):
+                    st_big, j_big = _raw_http(
+                        port,
+                        b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                        b"Transfer-Encoding: chunked\r\n\r\n"
+                        b"11\r\n" + (b"a" * 17) + b"\r\n0\r\n\r\n",
+                    )
+                self.assertEqual(st_big, 413)
+                self.assertEqual(j_big["error"]["code"], -32700)
+
+                # _send_json extra_headers forwarding (Mcp-Session-Id).
+                st_ok, hdrs_ok, _ = _http_req(
+                    port,
+                    "POST",
+                    "/mcp",
+                    json.dumps(
+                        {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+                    ).encode("utf-8"),
+                )
+                self.assertEqual(st_ok, 200)
+                self.assertEqual(hdrs_ok.get("mcp-session-id"), "sess-extra-1")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                th.join(timeout=2.0)
+                app.audit.close()
+                app.upstream.close()
+
+    def test_bounded_server_queue_cap_and_close_drains_queued(self) -> None:
+        entered = threading.Event()
+        release = threading.Event()
+
+        class _SlowHandler(McpRequestHandler):
+            def do_GET(self) -> None:
+                entered.set()
+                release.wait(timeout=5.0)
+                self._send_json(200, {"ok": True})
+
+        app = BrokerApp(_cfg(self._tmp.name))
+        srv = BoundedThreadingHTTPServer(
+            ("127.0.0.1", 0),
+            _SlowHandler,
+            app,
+            max_workers=1,
+            max_pending=2,
+            shutdown_grace_s=1.0,
+        )
+        port = int(srv.server_address[1])
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            # 1) Active request occupies the sole worker.
+            s1 = socket.create_connection(("127.0.0.1", port), timeout=5)
+            s1.sendall(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            self.assertTrue(entered.wait(timeout=3.0))
+
+            # 2) Second request sits in the pending queue (max_pending=2).
+            s2 = socket.create_connection(("127.0.0.1", port), timeout=5)
+            s2.sendall(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            deadline = time.monotonic() + 2.0
+            while srv._queue.qsize() < 1 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(srv._queue.qsize(), 1)
+
+            # 3) Third request exceeds max_pending=2 and is dropped immediately.
+            s3 = socket.create_connection(("127.0.0.1", port), timeout=5)
+            s3.settimeout(2.0)
+            try:
+                s3.sendall(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                data3 = s3.recv(1024)
+                self.assertEqual(data3, b"")
+            except (ConnectionResetError, BrokenPipeError):
+                pass
+            finally:
+                s3.close()
+
+            # 4) Closing server drains queued s2 before waiting on active s1.
+            def _release_later() -> None:
+                time.sleep(0.1)
+                release.set()
+
+            release_th = threading.Thread(target=_release_later, daemon=True)
+            release_th.start()
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=3.0)
+            release_th.join(timeout=2.0)
+            self.assertTrue(srv.drained)
+
+            # Queued request s2 was closed without receiving a 200 response.
+            s2.settimeout(1.0)
+            try:
+                self.assertEqual(s2.recv(1024), b"")
+            except (ConnectionResetError, BrokenPipeError):
+                pass
+            finally:
+                s2.close()
+            s1.close()
+
+            # 5) process_request after closing rejects immediately.
+            a_sock, b_sock = socket.socketpair()
+            try:
+                srv.process_request(a_sock, ("127.0.0.1", 0))
+                self.assertEqual(a_sock.fileno(), -1)
+            finally:
+                b_sock.close()
+        finally:
+            release.set()
+            app.audit.close()
+            app.upstream.close()
+
