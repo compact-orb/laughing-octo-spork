@@ -9,6 +9,8 @@ import json
 import os
 import signal
 import socket
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -1093,3 +1095,297 @@ class TestServer(unittest.TestCase):
             self.assertIn("https://sg-s3.storage.bunnycdn.com/", payload["url"])
         finally:
             audit.close()
+
+    def test_tools_list_propagates_upstream_jsonrpc_errors(self) -> None:
+        with FakeUpstreamServer() as up:
+            up.add_json_route("POST", "/token", 200, {"access_token": "ya29.t"})
+            sc = SecretScrubber()
+            sc.register_secret("top-secret-list-tok")
+            cfg = _cfg(self._tmp.name)
+            upstream = UpstreamColabClient(
+                cfg.colab_adc,
+                sc,
+                mcp_url=f"{up.url}/mcp",
+                token_url=f"{up.url}/token",
+            )
+            app = BrokerApp(cfg, scrubber=sc, upstream=upstream)
+            try:
+                up.add_json_route(
+                    "POST",
+                    "/mcp",
+                    200,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 10,
+                        "error": {
+                            "code": -32001,
+                            "message": "bad token top-secret-list-tok",
+                            "data": {"detail": "top-secret-list-tok"},
+                        },
+                    },
+                    extra_headers={"Mcp-Session-Id": "sess-err-1"},
+                )
+                st, body, hdrs = app.dispatch_jsonrpc(
+                    {"jsonrpc": "2.0", "id": 10, "method": "tools/list"},
+                    "r-err-dict",
+                )
+                self.assertEqual(st, 200)
+                self.assertEqual(hdrs.get("Mcp-Session-Id"), "sess-err-1")
+                assert body is not None
+                self.assertNotIn("result", body)
+                self.assertEqual(body["id"], 10)
+                self.assertEqual(body["error"]["code"], -32001)
+                self.assertNotIn(
+                    "top-secret-list-tok", json.dumps(body["error"])
+                )
+                self.assertIn("[REDACTED]", body["error"]["message"])
+                self.assertEqual(
+                    body["error"]["data"]["detail"], "[REDACTED]"
+                )
+
+                # Non-dict error is normalized via _jsonrpc_error (-32603).
+                up.add_json_route(
+                    "POST",
+                    "/mcp",
+                    200,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 11,
+                        "error": "raw failure top-secret-list-tok",
+                    },
+                    extra_headers={"Mcp-Session-Id": "sess-err-2"},
+                )
+                st2, body2, hdrs2 = app.dispatch_jsonrpc(
+                    {"jsonrpc": "2.0", "id": 11, "method": "tools/list"},
+                    "r-err-str",
+                )
+                self.assertEqual(st2, 200)
+                self.assertEqual(hdrs2.get("Mcp-Session-Id"), "sess-err-2")
+                assert body2 is not None
+                self.assertEqual(body2["error"]["code"], -32603)
+                self.assertNotIn(
+                    "top-secret-list-tok", body2["error"]["message"]
+                )
+            finally:
+                upstream.close()
+                app.audit.close()
+
+    def test_shutdown_aborts_stalled_non_sse_upstream_and_is_idempotent(
+        self,
+    ) -> None:
+        entered = threading.Event()
+        with FakeUpstreamServer() as up:
+            up.add_json_route("POST", "/token", 200, {"access_token": "ya29.t"})
+
+            def _hang(
+                _req: http.server.BaseHTTPRequestHandler, _raw: bytes
+            ) -> None:
+                entered.set()
+                up.shutdown_event.wait(timeout=10.0)
+
+            up.add_route("POST", "/mcp", _hang)
+            sc = SecretScrubber()
+            cfg = _cfg(self._tmp.name)
+            upstream = UpstreamColabClient(
+                cfg.colab_adc,
+                sc,
+                mcp_url=f"{up.url}/mcp",
+                token_url=f"{up.url}/token",
+                timeout_s=30.0,
+            )
+            app = BrokerApp(cfg, scrubber=sc, upstream=upstream)
+            srv, th, port = self._start_server(app, shutdown_grace_s=0.15)
+            req_done = threading.Event()
+
+            def _call() -> None:
+                try:
+                    _http_req(
+                        port,
+                        "POST",
+                        "/mcp",
+                        json.dumps(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": 99,
+                                "method": "tools/call",
+                                "params": {
+                                    "name": "list_runtimes",
+                                    "arguments": {},
+                                },
+                            }
+                        ).encode("utf-8"),
+                    )
+                except (OSError, http.client.HTTPException):
+                    pass
+                finally:
+                    req_done.set()
+
+            client_th = threading.Thread(target=_call)
+            client_th.start()
+            try:
+                self.assertTrue(entered.wait(timeout=3.0))
+                t0 = time.monotonic()
+                srv.shutdown()
+                srv.server_close()
+                srv.server_close()  # idempotent second call
+                elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 2.0)
+                self.assertTrue(srv.drained)
+                self.assertTrue(req_done.wait(timeout=2.0))
+            finally:
+                srv.server_close()
+                upstream.close()
+                th.join(timeout=5)
+                client_th.join(timeout=5)
+                app.audit.close()
+
+    def test_main_skips_audit_close_when_not_drained(self) -> None:
+        cfg = _cfg(self._tmp.name)
+        fake_srv = mock.MagicMock()
+        fake_srv.drained = False
+        fake_app = mock.MagicMock()
+        with (
+            mock.patch("colab_mcp.server.load_config", return_value=cfg),
+            mock.patch("colab_mcp.server.BrokerApp", return_value=fake_app),
+            mock.patch(
+                "colab_mcp.server.BoundedThreadingHTTPServer",
+                return_value=fake_srv,
+            ),
+            mock.patch("signal.signal"),
+        ):
+            rc = main()
+        self.assertEqual(rc, 0)
+        fake_srv.server_close.assert_called_once()
+        fake_app.upstream.close.assert_called_once()
+        fake_app.audit.close.assert_not_called()
+
+    def test_subprocess_sigterm_exits_promptly_with_hanging_non_sse_call(
+        self,
+    ) -> None:
+        entered = threading.Event()
+        with FakeUpstreamServer() as up:
+            up.add_json_route("POST", "/token", 200, {"access_token": "ya29.t"})
+
+            def _hang(
+                _req: http.server.BaseHTTPRequestHandler, _raw: bytes
+            ) -> None:
+                entered.set()
+                up.shutdown_event.wait(timeout=15.0)
+
+            up.add_route("POST", "/mcp", _hang)
+
+            creds_dir = os.path.join(self._tmp.name, "creds")
+            state_dir = os.path.join(self._tmp.name, "state")
+            os.makedirs(creds_dir, mode=0o700, exist_ok=True)
+            os.makedirs(state_dir, mode=0o700, exist_ok=True)
+            adc_path = os.path.join(creds_dir, "colab_adc.json")
+            with open(adc_path, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "type": "authorized_user",
+                        "client_id": "cid",
+                        "client_secret": "csec",
+                        "refresh_token": "rtok",
+                        "quota_project_id": "qp",
+                    },
+                    fh,
+                )
+            os.chmod(adc_path, 0o600)
+
+            # Find a free loopback port.
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                probe.bind(("127.0.0.1", 0))
+                port = probe.getsockname()[1]
+
+            script = (
+                "import sys\n"
+                "import colab_mcp.server as s\n"
+                "import colab_mcp.upstream_colab as u\n"
+                "orig_cls = s.BoundedThreadingHTTPServer\n"
+                "class _FastSrv(orig_cls):\n"
+                "    def __init__(self, *a, **kw):\n"
+                "        kw.setdefault('shutdown_grace_s', 0.25)\n"
+                "        super().__init__(*a, **kw)\n"
+                "s.BoundedThreadingHTTPServer = _FastSrv\n"
+                "orig_up = u.UpstreamColabClient\n"
+                "class _FastUp(orig_up):\n"
+                "    def __init__(self, adc, scrubber, *a, **kw):\n"
+                f"        kw['mcp_url'] = {f'{up.url}/mcp'!r}\n"
+                f"        kw['token_url'] = {f'{up.url}/token'!r}\n"
+                "        super().__init__(adc, scrubber, *a, **kw)\n"
+                "import colab_mcp.dispatch as d\n"
+                "d.UpstreamColabClient = _FastUp\n"
+                "sys.exit(s.main())\n"
+            )
+            env = dict(os.environ)
+            env["COLAB_MCP_HOST"] = "127.0.0.1"
+            env["COLAB_MCP_PORT"] = str(port)
+            env["COLAB_MCP_CREDENTIALS_DIR"] = creds_dir
+            env["COLAB_MCP_STATE_DIR"] = state_dir
+            src_dir = os.path.abspath(
+                os.path.join(os.path.dirname(__file__), "..", "src")
+            )
+            env["PYTHONPATH"] = src_dir
+
+            proc = subprocess.Popen(
+                [sys.executable, "-c", script],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            req_th: threading.Thread | None = None
+            try:
+                # Wait for /healthz to come up.
+                deadline = time.monotonic() + 5.0
+                ready = False
+                while time.monotonic() < deadline:
+                    try:
+                        st, _, _ = _http_req(port, "GET", "/healthz")
+                        if st == 200:
+                            ready = True
+                            break
+                    except OSError:
+                        time.sleep(0.05)
+                self.assertTrue(ready, "subprocess server did not start")
+
+                def _send_hang() -> None:
+                    try:
+                        _http_req(
+                            port,
+                            "POST",
+                            "/mcp",
+                            json.dumps(
+                                {
+                                    "jsonrpc": "2.0",
+                                    "id": 1,
+                                    "method": "tools/call",
+                                    "params": {
+                                        "name": "list_runtimes",
+                                        "arguments": {},
+                                    },
+                                }
+                            ).encode("utf-8"),
+                        )
+                    except (OSError, http.client.HTTPException):
+                        pass
+
+                req_th = threading.Thread(target=_send_hang, daemon=True)
+                req_th.start()
+                self.assertTrue(entered.wait(timeout=5.0))
+
+                t0 = time.monotonic()
+                proc.send_signal(signal.SIGTERM)
+                rc = proc.wait(timeout=3.0)
+                elapsed = time.monotonic() - t0
+                self.assertEqual(rc, 0)
+                self.assertLess(elapsed, 2.5)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+                if proc.stdout is not None:
+                    proc.stdout.close()
+                if proc.stderr is not None:
+                    proc.stderr.close()
+                if req_th is not None:
+                    req_th.join(timeout=2.0)

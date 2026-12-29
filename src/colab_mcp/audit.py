@@ -522,6 +522,7 @@ class AuditLogger:
         self._ever_write_failed = False
         self._last_ts: dt.datetime | None = None
         self._last_ts_seeded = False
+        self._closed = False
         self._handler: _StrictRotatingHandler | None = None
 
     @property
@@ -553,6 +554,7 @@ class AuditLogger:
 
     def close(self) -> None:
         with self._lock:
+            self._closed = True
             self._close_handler_locked()
 
     def is_writable(self) -> bool:
@@ -613,6 +615,8 @@ class AuditLogger:
         scrubbed = self._scrubber.scrub_obj(enriched)
 
         with self._lock:
+            if self._closed:
+                raise AuditWriteError("audit logger is closed")
             if not self._last_ts_seeded:
                 self._seed_last_ts_locked()
             candidate_ts: dt.datetime | None = None

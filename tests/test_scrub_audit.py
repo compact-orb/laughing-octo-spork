@@ -788,3 +788,28 @@ class TestScrubAndAudit(unittest.TestCase):
             )
         finally:
             audit.close()
+
+    def test_write_event_after_close_raises_and_keeps_handler_none(
+        self,
+    ) -> None:
+        audit = AuditLogger(self._tmp.name, self.scrubber)
+        audit.write_event(
+            {
+                "request_id": "before-close",
+                "tool": "s3_list",
+                "phase": "completed",
+                "status": "ok",
+            }
+        )
+        audit.close()
+        self.assertIsNone(audit._handler)
+        with self.assertRaises(AuditWriteError):
+            audit.write_event(
+                {
+                    "request_id": "after-close",
+                    "tool": "s3_list",
+                    "phase": "completed",
+                    "status": "ok",
+                }
+            )
+        self.assertIsNone(audit._handler)
