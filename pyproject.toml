@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "colab-mcp"
+version = "0.1.0"
+description = "Single-user Google Colab MCP broker with scoped token minting"
+requires-python = ">=3.11"
+license = {text = "Unlicense"}
+dependencies = ["cryptography"]
+
+[project.optional-dependencies]
+dev = ["flake8", "mypy"]
+
+[project.scripts]
+colab-mcp = "colab_mcp.server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.mypy]
+strict = true
+python_version = "3.11"
+mypy_path = "src"
+packages = ["colab_mcp"]

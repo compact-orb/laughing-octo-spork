@@ -1,0 +1,228 @@
+"""Environment and credential loading with startup validation."""
+
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass
+from typing import Any, Mapping
+
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.serialization import load_pem_private_key
+
+
+class ConfigError(Exception):
+    """Raised when required configuration or credentials are invalid."""
+
+
+class BrokerError(Exception):
+    """Structured error mapped to MCP isError payloads."""
+
+    def __init__(
+        self,
+        error_class: str,
+        message: str,
+        http_status: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.error_class = error_class
+        self.message = message
+        self.http_status = http_status
+
+
+@dataclass(frozen=True)
+class ColabAdcConfig:
+    client_id: str
+    client_secret: str
+    refresh_token: str
+    quota_project_id: str
+
+
+@dataclass(frozen=True)
+class GcpSaConfig:
+    project_id: str
+    client_email: str
+    private_key_pem: str
+    token_uri: str
+
+
+@dataclass(frozen=True)
+class GitHubAppConfig:
+    app_id: str
+    installation_id: str
+    private_key_pem: str
+
+
+@dataclass(frozen=True)
+class BunnyS3Config:
+    region: str
+    bucket: str
+    access_key_id: str
+    secret_access_key: str
+
+
+@dataclass(frozen=True)
+class AppConfig:
+    host: str
+    port: int
+    credentials_dir: str
+    state_dir: str
+    colab_adc: ColabAdcConfig
+    gcp_sa: GcpSaConfig | None
+    github_app: GitHubAppConfig | None
+    bunny_s3: BunnyS3Config | None
+
+
+def _read_json(path: str) -> dict[str, Any]:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ConfigError(f"failed reading {os.path.basename(path)}: {exc}")
+    if not isinstance(data, dict):
+        raise ConfigError(f"{os.path.basename(path)} must be a JSON object")
+    return data
+
+
+def _req_str(data: Mapping[str, Any], key: str, fname: str) -> str:
+    val = data.get(key)
+    if not isinstance(val, str) or not val.strip():
+        raise ConfigError(f"{fname}: '{key}' must be a non-empty string")
+    return val.strip()
+
+
+def _req_digits(data: Mapping[str, Any], key: str, fname: str) -> str:
+    val = data.get(key)
+    if isinstance(val, bool):
+        raise ConfigError(f"{fname}: '{key}' must be numeric")
+    if isinstance(val, int) and val > 0:
+        return str(val)
+    if isinstance(val, str) and val.strip().isdigit() and int(val) > 0:
+        return val.strip()
+    raise ConfigError(f"{fname}: '{key}' must be a positive integer or digits")
+
+
+def _validate_rsa_pem(pem_text: str, label: str) -> None:
+    try:
+        key = load_pem_private_key(pem_text.encode("utf-8"), password=None)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(f"{label}: invalid private key PEM: {exc}")
+    if not isinstance(key, rsa.RSAPrivateKey):
+        raise ConfigError(f"{label}: private key must be RSA")
+
+
+def _load_colab_adc(path: str) -> ColabAdcConfig:
+    fname = os.path.basename(path)
+    if not os.path.isfile(path):
+        raise ConfigError(f"missing required credential file: {fname}")
+    data = _read_json(path)
+    if data.get("type") != "authorized_user":
+        raise ConfigError(f"{fname}: 'type' must be 'authorized_user'")
+    return ColabAdcConfig(
+        client_id=_req_str(data, "client_id", fname),
+        client_secret=_req_str(data, "client_secret", fname),
+        refresh_token=_req_str(data, "refresh_token", fname),
+        quota_project_id=_req_str(data, "quota_project_id", fname),
+    )
+
+
+def _load_gcp_sa(path: str) -> GcpSaConfig | None:
+    if not os.path.exists(path):
+        return None
+    fname = os.path.basename(path)
+    data = _read_json(path)
+    if data.get("type") != "service_account":
+        raise ConfigError(f"{fname}: 'type' must be 'service_account'")
+    token_uri = _req_str(data, "token_uri", fname)
+    if not token_uri.startswith("https://"):
+        raise ConfigError(f"{fname}: 'token_uri' must use https://")
+    pem = _req_str(data, "private_key", fname)
+    _validate_rsa_pem(pem, fname)
+    return GcpSaConfig(
+        project_id=_req_str(data, "project_id", fname),
+        client_email=_req_str(data, "client_email", fname),
+        private_key_pem=pem,
+        token_uri=token_uri,
+    )
+
+
+def _load_github_app(json_path: str, pem_path: str) -> GitHubAppConfig | None:
+    has_json = os.path.exists(json_path)
+    has_pem = os.path.exists(pem_path)
+    if not has_json and not has_pem:
+        return None
+    if has_json != has_pem:
+        raise ConfigError(
+            "github_app.json and github_app.pem must both exist or both omit"
+        )
+    fname = os.path.basename(json_path)
+    data = _read_json(json_path)
+    try:
+        with open(pem_path, encoding="utf-8") as fh:
+            pem = fh.read()
+    except OSError as exc:
+        raise ConfigError(f"failed reading github_app.pem: {exc}")
+    _validate_rsa_pem(pem, "github_app.pem")
+    return GitHubAppConfig(
+        app_id=_req_digits(data, "app_id", fname),
+        installation_id=_req_digits(data, "installation_id", fname),
+        private_key_pem=pem,
+    )
+
+
+def _load_bunny_s3(path: str) -> BunnyS3Config | None:
+    if not os.path.exists(path):
+        return None
+    fname = os.path.basename(path)
+    data = _read_json(path)
+    return BunnyS3Config(
+        region=_req_str(data, "region", fname),
+        bucket=_req_str(data, "bucket", fname),
+        access_key_id=_req_str(data, "access_key_id", fname),
+        secret_access_key=_req_str(data, "secret_access_key", fname),
+    )
+
+
+def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
+    """Load and validate broker configuration from environment variables."""
+    environ = os.environ if env is None else env
+    host = environ.get("COLAB_MCP_HOST", "127.0.0.1").strip() or "127.0.0.1"
+    raw_port = environ.get("COLAB_MCP_PORT", "8003").strip()
+    try:
+        port = int(raw_port)
+    except ValueError as exc:
+        raise ConfigError(f"invalid COLAB_MCP_PORT: {raw_port}") from exc
+    if not (1 <= port <= 65535):
+        raise ConfigError(f"COLAB_MCP_PORT out of range: {port}")
+
+    creds_dir = environ.get("COLAB_MCP_CREDENTIALS_DIR", "").strip()
+    if not creds_dir:
+        sys_creds = environ.get("CREDENTIALS_DIRECTORY", "").strip()
+        if sys_creds:
+            creds_dir = os.path.join(sys_creds, "colab-mcp")
+    if not creds_dir:
+        raise ConfigError(
+            "COLAB_MCP_CREDENTIALS_DIR or CREDENTIALS_DIRECTORY must be set"
+        )
+
+    state_dir = environ.get("COLAB_MCP_STATE_DIR", "").strip()
+    if not state_dir:
+        state_dir = environ.get("STATE_DIRECTORY", "").strip()
+    if not state_dir:
+        raise ConfigError(
+            "COLAB_MCP_STATE_DIR or STATE_DIRECTORY must be set"
+        )
+
+    return AppConfig(
+        host=host,
+        port=port,
+        credentials_dir=creds_dir,
+        state_dir=state_dir,
+        colab_adc=_load_colab_adc(os.path.join(creds_dir, "colab_adc.json")),
+        gcp_sa=_load_gcp_sa(os.path.join(creds_dir, "gcp_sa.json")),
+        github_app=_load_github_app(
+            os.path.join(creds_dir, "github_app.json"),
+            os.path.join(creds_dir, "github_app.pem"),
+        ),
+        bunny_s3=_load_bunny_s3(os.path.join(creds_dir, "bunny_s3.json")),
+    )

@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Run lint checks and offline unit tests for laughing-octo-spork.
+
+set -euo pipefail
+
+MODE="all"
+if [[ $# -gt 1 ]]; then
+    echo "Usage: $0 [--lint-only|--tests-only]" >&2
+    exit 2
+fi
+if [[ $# -eq 1 ]]; then
+    case "$1" in
+        --lint-only) MODE="lint" ;;
+        --tests-only) MODE="tests" ;;
+        *)
+            echo "Usage: $0 [--lint-only|--tests-only]" >&2
+            exit 2
+            ;;
+    esac
+fi
+
+require_cmd() {
+    if ! command -v "$1" >/dev/null 2>&1; then
+        echo "ERROR: required tool '$1' is not installed" >&2
+        exit 1
+    fi
+}
+
+check_line_length() {
+    awk '
+        length($0) > 80 {
+            printf "ERROR: %s:%d exceeds 80 columns (%d)\n",
+                FILENAME, FNR, length($0) > "/dev/stderr"
+            failed = 1
+        }
+        END { exit failed }
+    ' "$@"
+}
+
+run_lint() {
+    local -a py_files=()
+    mapfile -t py_files < <(find src tests -type f -name '*.py' | sort)
+    bash -n lint.sh
+    check_line_length lint.sh "${py_files[@]}"
+    require_cmd shellcheck
+    shellcheck lint.sh
+    require_cmd flake8
+    flake8 --max-line-length=80 src tests
+    require_cmd mypy
+    mypy --strict src
+}
+
+run_tests() {
+    PYTHONPATH=src python3 -m unittest discover \
+        -s tests \
+        -p "test_*.py" \
+        -v
+}
+
+case "${MODE}" in
+    lint) run_lint ;;
+    tests) run_tests ;;
+    all)
+        run_lint
+        run_tests
+        ;;
+esac

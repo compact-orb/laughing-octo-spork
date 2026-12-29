@@ -1,0 +1,141 @@
+"""Unit tests for colab_mcp.config."""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+
+from colab_mcp.config import ConfigError, load_config
+from tests.helpers import make_rsa_keypair_pem, write_json
+
+
+def _valid_adc() -> dict[str, str]:
+    return {
+        "type": "authorized_user",
+        "client_id": "cid-123",
+        "client_secret": "csec-123",
+        "refresh_token": "rtok-123",
+        "quota_project_id": "proj-1",
+    }
+
+
+class TestConfig(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.creds = os.path.join(self._tmp.name, "creds")
+        self.state = os.path.join(self._tmp.name, "state")
+        os.makedirs(self.creds)
+        os.makedirs(self.state)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _env(self, **extra: str) -> dict[str, str]:
+        env = {
+            "COLAB_MCP_CREDENTIALS_DIR": self.creds,
+            "COLAB_MCP_STATE_DIR": self.state,
+        }
+        env.update(extra)
+        return env
+
+    def test_missing_env_dirs_fails(self) -> None:
+        with self.assertRaises(ConfigError):
+            load_config({})
+        with self.assertRaises(ConfigError):
+            load_config({"COLAB_MCP_CREDENTIALS_DIR": self.creds})
+
+    def test_missing_required_adc_fails(self) -> None:
+        with self.assertRaises(ConfigError):
+            load_config(self._env())
+
+    def test_missing_quota_project_fails(self) -> None:
+        adc = _valid_adc()
+        del adc["quota_project_id"]
+        write_json(os.path.join(self.creds, "colab_adc.json"), adc)
+        with self.assertRaises(ConfigError):
+            load_config(self._env())
+
+    def test_optional_providers_unconfigured(self) -> None:
+        write_json(os.path.join(self.creds, "colab_adc.json"), _valid_adc())
+        cfg = load_config(self._env())
+        self.assertEqual(cfg.port, 8003)
+        self.assertIsNone(cfg.gcp_sa)
+        self.assertIsNone(cfg.github_app)
+        self.assertIsNone(cfg.bunny_s3)
+
+    def test_systemd_env_fallbacks(self) -> None:
+        sub = os.path.join(self.creds, "colab-mcp")
+        os.makedirs(sub)
+        write_json(os.path.join(sub, "colab_adc.json"), _valid_adc())
+        cfg = load_config(
+            {
+                "CREDENTIALS_DIRECTORY": self.creds,
+                "STATE_DIRECTORY": self.state,
+            }
+        )
+        self.assertEqual(cfg.credentials_dir, sub)
+        self.assertEqual(cfg.state_dir, self.state)
+
+    def test_unpaired_github_app_fails(self) -> None:
+        write_json(os.path.join(self.creds, "colab_adc.json"), _valid_adc())
+        write_json(
+            os.path.join(self.creds, "github_app.json"),
+            {"app_id": "123", "installation_id": 456},
+        )
+        with self.assertRaises(ConfigError):
+            load_config(self._env())
+
+    def test_invalid_port_and_malformed_pem(self) -> None:
+        write_json(os.path.join(self.creds, "colab_adc.json"), _valid_adc())
+        with self.assertRaises(ConfigError):
+            load_config(self._env(COLAB_MCP_PORT="70000"))
+        with self.assertRaises(ConfigError):
+            load_config(self._env(COLAB_MCP_PORT="abc"))
+        write_json(
+            os.path.join(self.creds, "gcp_sa.json"),
+            {
+                "type": "service_account",
+                "project_id": "p",
+                "client_email": "a@b.iam.gserviceaccount.com",
+                "private_key": "not-a-pem",
+                "token_uri": "https://oauth2.googleapis.com/token",
+            },
+        )
+        with self.assertRaises(ConfigError):
+            load_config(self._env())
+
+    def test_valid_full_config(self) -> None:
+        priv_pem, _ = make_rsa_keypair_pem()
+        write_json(os.path.join(self.creds, "colab_adc.json"), _valid_adc())
+        write_json(
+            os.path.join(self.creds, "gcp_sa.json"),
+            {
+                "type": "service_account",
+                "project_id": "sandbox-p",
+                "client_email": "sa@sandbox-p.iam.gserviceaccount.com",
+                "private_key": priv_pem,
+                "token_uri": "https://oauth2.googleapis.com/token",
+            },
+        )
+        write_json(
+            os.path.join(self.creds, "github_app.json"),
+            {"app_id": 11, "installation_id": "22"},
+        )
+        with open(
+            os.path.join(self.creds, "github_app.pem"), "w", encoding="utf-8"
+        ) as fh:
+            fh.write(priv_pem)
+        write_json(
+            os.path.join(self.creds, "bunny_s3.json"),
+            {
+                "region": "sg",
+                "bucket": "zone-1",
+                "access_key_id": "ak",
+                "secret_access_key": "sk",
+            },
+        )
+        cfg = load_config(self._env())
+        self.assertIsNotNone(cfg.gcp_sa)
+        self.assertIsNotNone(cfg.github_app)
+        self.assertIsNotNone(cfg.bunny_s3)

@@ -1,0 +1,78 @@
+# EGM Blueprint: colab-mcp
+
+Authoritative design spec:
+[docs/designs/colab-broker-mcp.md](docs/designs/colab-broker-mcp.md).
+Decision record and brainstorm brief:
+[concepts_brief.md](concepts_brief.md).
+
+## Architecture
+
+```text
+gemini.google.com
+  -> NGINX (proxy_buffering off, 660s timeouts, X-Request-ID)
+  -> mcp-auth-proxy@colab-mcp (127.0.0.1:8004 -> 127.0.0.1:8003)
+  -> colab-mcp (127.0.0.1:8003, DynamicUser, LoadCredential)
+       |-- https://colaboratory.googleapis.com/mcp (10 passthrough tools)
+       |-- Colab Contents API (content/.colab-broker/{gcp,github}-token)
+       |-- oauth2.googleapis.com (1h Compute Engine token mint)
+       |-- api.github.com (1h GitHub App installation token mint)
+       |-- https://{region}-s3.storage.bunnycdn.com (SigV4 presign + list)
+       `-- /var/lib/colab-mcp/audit.jsonl (append-only, 5x10 MiB)
+```
+
+`mail-mcp` stays untouched on legacy `mcp-auth-proxy.service` (`8002` ->
+`8001`).
+
+## Trust Boundaries
+
+- Host (`oci-instance-1`, Gentoo): holds long-lived keys in `/etc/colab-mcp/`
+  (`root:root`, `0700` dir, `0600` files) passed via systemd
+  `LoadCredential=colab-mcp:/etc/colab-mcp`.
+- Colab runtime (untrusted): receives only 1-hour scoped tokens written via
+  Contents API (`0o644`) and short-lived presigned S3 URLs. No `rclone`, no
+  Drive FUSE, no Vaultwarden keys, no S3 secret keys.
+- `gemini.google.com` client: authenticated by `mcp-auth-proxy@colab-mcp`; sees
+  metadata summaries and `read_audit_log`, never raw credentials.
+
+## Credential Contract
+
+| File | Required | Validation |
+| --- | --- | --- |
+| `colab_adc.json` | Yes | `authorized_user`, `client_id`, `client_secret`, `refresh_token`, `quota_project_id` |
+| `gcp_sa.json` | No | `service_account`, HTTPS `token_uri`, RSA `private_key`, `project_id`, `client_email` |
+| `github_app.json` + `.pem` | No (pair) | Digits `app_id`/`installation_id`, parseable RSA PEM |
+| `bunny_s3.json` | No | `region`, `bucket`, `access_key_id`, `secret_access_key` |
+
+Missing optional files mark that provider `unconfigured` in `/healthz` and
+return `auth_error` when called.
+
+## MCP Wire Contract
+
+- Streamable HTTP (`POST /mcp`), JSON-RPC `2.0`, protocol `2025-03-26`.
+- `GET /mcp` returns `405` (`Allow: POST, DELETE`); `DELETE /mcp` returns `204`;
+  notifications return `202`.
+- `GET /healthz` returns `200` when Colab ADC and audit log are ready, else
+  `503`.
+- Custom tools (`additionalProperties: false`): `inject_gcp_token`,
+  `inject_github_token`, `s3_list`, `s3_presign`, `read_audit_log`.
+- Non-blocking lanes: `EXECUTE_CONCURRENCY = 2`, `CONTROL_CONCURRENCY = 4`;
+  `/healthz`, `read_audit_log`, and `delete_runtime` bypass lanes.
+- Sliding 60s rate limits: `create_runtime` `4/min`, combined `inject_*`
+  `10/min`, `s3_presign` `30/min`.
+- `execute_code` streams SSE via `selectors.DefaultSelector`, closes upstream on
+  client disconnect, and truncates final text output to 64 KiB head/tail.
+
+## Two-Phase Audit & Scrubbing
+
+- Records use `"schema_version": 1`, microsecond UTC `ts`, `phase`
+  (`"started"`/`"completed"`), and `status` (`"pending"`/`"ok"`/`"error"`).
+- Pre-flight `started` writes fail closed for `create_runtime`,
+  `create_session`, `execute_code`, `inject_gcp_token`, `inject_github_token`,
+  and `s3_presign`; teardown and read-only calls degrade to `stderr`.
+- Post-call write failure returns the result with `"audit_degraded": true`.
+- `SecretScrubber` holds up to 64 values for 90 minutes (raw and URL-encoded)
+  plus regex backstops for Google/GitHub/Bearer/SigV4/Colab tokens and PEM
+  blocks.
+- Records cap at 8 KiB by truncating `summary` strings and setting
+  `"truncated": true`. `read_audit_log` scans backward in 64 KiB chunks up to
+  4 MiB across rotated files with a base64 `[ts, request_id, phase]` cursor.
