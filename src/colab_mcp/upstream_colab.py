@@ -515,7 +515,7 @@ class UpstreamColabClient:
                     self._refresh_flight = None
             flight.event.set()
 
-    def forward_jsonrpc(
+    def forward_jsonrpc(  # noqa: C901
         self,
         payload: dict[str, Any],
         request_id: str,

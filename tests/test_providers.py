@@ -654,3 +654,42 @@ class TestProviders(unittest.TestCase):
                 )
             self.assertEqual(ctx.exception.error_class, "upstream_error")
             self.assertIn("128", ctx.exception.message)
+
+    def test_shared_http_status_classifier_and_scrub_error_body(self) -> None:
+        from colab_mcp.http_transport import (
+            classify_http_status,
+            map_http_error,
+            scrub_error_body,
+        )
+
+        self.assertEqual(classify_http_status(401), "token_expired")
+        self.assertEqual(
+            classify_http_status(401, overrides={401: "auth_error"}),
+            "auth_error",
+        )
+        self.assertEqual(classify_http_status(403), "policy_rejected")
+        self.assertEqual(classify_http_status(404), "runtime_not_found")
+        self.assertEqual(classify_http_status(429), "quota_exceeded")
+        self.assertEqual(classify_http_status(504), "upstream_timeout")
+        self.assertEqual(classify_http_status(502), "upstream_error")
+
+        err = map_http_error(401, "bad auth", overrides={401: "auth_error"})
+        self.assertEqual(err.error_class, "auth_error")
+        self.assertEqual(err.http_status, 401)
+        self.assertEqual(err.message, "bad auth")
+
+        # Secret scrubbing happens before 300-character truncation.
+        self.scrubber.register_secret("super-secret-value")
+        raw = ("super-secret-value " + ("z" * 400)).encode("utf-8")
+        scrubbed = scrub_error_body(raw, self.scrubber)
+        self.assertEqual(len(scrubbed), 300)
+        self.assertNotIn("super-secret-value", scrubbed)
+        self.assertTrue(scrubbed.startswith("[REDACTED] "))
+
+        # Non-XML 401/403/404 in Bunny S3 still fall back to upstream_error.
+        for status in (401, 403, 404):
+            s3_err = bunny_s3._parse_xml_error(
+                b"<html>error</html>", status, self.scrubber
+            )
+            self.assertEqual(s3_err.error_class, "upstream_error")
+            self.assertEqual(s3_err.message, f"S3 HTTP {status}")
