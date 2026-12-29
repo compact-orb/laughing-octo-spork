@@ -75,6 +75,25 @@ def _send_put(
     return resp.status, reusable
 
 
+def _reconnect_and_put(
+    conn: http.client.HTTPConnection,
+    parsed: urllib.parse.ParseResult,
+    target: str,
+    proxy_token: str,
+    payload: dict[str, str],
+) -> tuple[http.client.HTTPConnection, int, bool]:
+    conn.close()
+    new_conn = _open_connected(parsed)
+    try:
+        status, next_reusable = _send_put(
+            new_conn, target, proxy_token, payload
+        )
+    except Exception:
+        new_conn.close()
+        raise
+    return new_conn, status, next_reusable
+
+
 def _put_on_conn(
     conn: http.client.HTTPConnection,
     reusable: bool,
@@ -84,10 +103,7 @@ def _put_on_conn(
     payload: dict[str, str],
 ) -> tuple[http.client.HTTPConnection, int, bool]:
     if not reusable:
-        conn.close()
-        conn = _open_connected(parsed)
-        status, next_reusable = _send_put(conn, target, proxy_token, payload)
-        return conn, status, next_reusable
+        return _reconnect_and_put(conn, parsed, target, proxy_token, payload)
     try:
         status, next_reusable = _send_put(conn, target, proxy_token, payload)
         return conn, status, next_reusable
@@ -96,10 +112,7 @@ def _put_on_conn(
         ConnectionResetError,
         BrokenPipeError,
     ):
-        conn.close()
-        conn = _open_connected(parsed)
-        status, next_reusable = _send_put(conn, target, proxy_token, payload)
-        return conn, status, next_reusable
+        return _reconnect_and_put(conn, parsed, target, proxy_token, payload)
 
 
 def _put_json(

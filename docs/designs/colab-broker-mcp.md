@@ -304,9 +304,13 @@ server code because `mail-mcp` is an upstream Rust binary (`axum`/`rmcp`).
         for a semaphore, at least 2 of the 8 workers remain free for unblocked
         `GET /healthz`, `read_audit_log`, and `delete_runtime`.
     *   During SSE relay (`http.client`, TLS verification enabled),
-        `selectors.DefaultSelector` registers `selectors.EVENT_READ` only on
-        both the upstream socket and the downstream client socket, checking
-        client disconnects with `MSG_PEEK == b""`. A dropped client closes the
+        `selectors.DefaultSelector` starts with `selectors.EVENT_READ` on both
+        the upstream socket and the downstream client socket, checking client
+        disconnects with `MSG_PEEK == b""`. Readable non-EOF client sockets are
+        unregistered from the selector to prevent busy-spins, and `up_sock`
+        temporarily switches to `selectors.EVENT_WRITE` on
+        `ssl.SSLWantWriteError` during TLS renegotiation before restoring
+        `selectors.EVENT_READ` once writable. A dropped client closes the
         upstream socket and releases the lane slot immediately even during
         silent 600s runs; Colab keeps executing and remains reattachable via
         `executionId`.

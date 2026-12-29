@@ -28,6 +28,7 @@ from .dispatch import (
     _mcp_tool_ok,
 )
 from .http_transport import ChunkedDecoder
+from .providers._common import close_provider_pool
 from .tools import (
     CUSTOM_TOOLS,
     CUSTOM_TOOL_MAP,
@@ -488,6 +489,7 @@ def main() -> int:
     finally:
         server.server_close()
         app.upstream.close()
+        close_provider_pool()
         if server.drained:
             app.audit.close()
     return 0

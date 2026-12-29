@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import atexit
+import concurrent.futures
+import threading
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -127,18 +130,94 @@ def _precheck_s3_presign(cfg: AppConfig, args: dict[str, Any]) -> None:
     bunny_s3.validate_key(str(args.get("key", "")))
 
 
+# Bounded to match CONTROL_CONCURRENCY = 4 so peak threads stay well below
+# systemd TasksMax=32.
+_TOKEN_INJECT_MAX_WORKERS = 4
+_TOKEN_INJECT_LOCK = threading.Lock()
+_TOKEN_INJECT_EXECUTOR: concurrent.futures.ThreadPoolExecutor | None = None
+
+
+def _get_token_inject_executor() -> concurrent.futures.ThreadPoolExecutor:
+    global _TOKEN_INJECT_EXECUTOR
+    with _TOKEN_INJECT_LOCK:
+        if _TOKEN_INJECT_EXECUTOR is None:
+            _TOKEN_INJECT_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+                max_workers=_TOKEN_INJECT_MAX_WORKERS,
+                thread_name_prefix="token-inject",
+            )
+        return _TOKEN_INJECT_EXECUTOR
+
+
+def _close_token_inject_executor() -> None:
+    global _TOKEN_INJECT_EXECUTOR
+    with _TOKEN_INJECT_LOCK:
+        executor = _TOKEN_INJECT_EXECUTOR
+        _TOKEN_INJECT_EXECUTOR = None
+    if executor is not None:
+        executor.shutdown(wait=True)
+
+
+atexit.register(_close_token_inject_executor)
+
+
+def _fetch_runtime_and_mint_token(
+    ctx: ToolContext,
+    runtime_id: str,
+    request_id: str,
+    mint_fn: Callable[[], dict[str, Any]],
+) -> tuple[str, str, dict[str, Any]]:
+    """Run runtime lookup and token minting concurrently with safe cleanup."""
+    executor = _get_token_inject_executor()
+    mint_future = executor.submit(mint_fn)
+
+    rt_result: tuple[str, str] | None = None
+    rt_exc: BaseException | None = None
+    try:
+        rt_result = ctx.upstream.get_runtime_connection_info(
+            runtime_id, request_id
+        )
+    except BaseException as exc:
+        rt_exc = exc
+
+    minted: dict[str, Any] | None = None
+    mint_exc: BaseException | None = None
+    try:
+        minted = mint_future.result()
+    except BaseException as exc:
+        mint_exc = exc
+
+    # Register any returned secrets even when the sibling call failed so
+    # error output and audit logs can never leak them.
+    if rt_result is not None and rt_result[1]:
+        ctx.scrubber.register_secret(rt_result[1])
+    if isinstance(minted, dict):
+        raw_tok = minted.get("token")
+        if isinstance(raw_tok, str) and raw_tok:
+            ctx.scrubber.register_secret(raw_tok)
+
+    if rt_exc is not None:
+        raise rt_exc
+    if mint_exc is not None:
+        raise mint_exc
+    assert rt_result is not None and minted is not None
+    return rt_result[0], rt_result[1], minted
+
+
 def _run_inject_gcp_token(
     ctx: ToolContext, args: dict[str, Any], request_id: str
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    assert ctx.config.gcp_sa is not None
+    gcp_sa = ctx.config.gcp_sa
+    assert gcp_sa is not None
     rt_id = str(args["runtime_id"])
-    rt_url, rt_tok = ctx.upstream.get_runtime_connection_info(
-        rt_id, request_id
-    )
-    minted = ctx.providers.mint_gcp_token(
-        ctx.config.gcp_sa,
-        ctx.scrubber,
-        token_uri_override=ctx.gcp_token_uri_override,
+    rt_url, rt_tok, minted = _fetch_runtime_and_mint_token(
+        ctx,
+        rt_id,
+        request_id,
+        lambda: ctx.providers.mint_gcp_token(
+            gcp_sa,
+            ctx.scrubber,
+            token_uri_override=ctx.gcp_token_uri_override,
+        ),
     )
     mode_ok = _write_runtime_token(ctx, rt_url, rt_tok, minted, "gcp-token")
     out = {
@@ -162,17 +241,20 @@ def _run_inject_gcp_token(
 def _run_inject_github_token(
     ctx: ToolContext, args: dict[str, Any], request_id: str
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    assert ctx.config.github_app is not None
+    github_app = ctx.config.github_app
+    assert github_app is not None
     rt_id = str(args["runtime_id"])
-    rt_url, rt_tok = ctx.upstream.get_runtime_connection_info(
-        rt_id, request_id
-    )
-    minted = ctx.providers.mint_github_token(
-        ctx.config.github_app,
-        ctx.scrubber,
-        repositories=args.get("repositories"),
-        permissions=args.get("permissions"),
-        api_base=ctx.github_api_base,
+    rt_url, rt_tok, minted = _fetch_runtime_and_mint_token(
+        ctx,
+        rt_id,
+        request_id,
+        lambda: ctx.providers.mint_github_token(
+            github_app,
+            ctx.scrubber,
+            repositories=args.get("repositories"),
+            permissions=args.get("permissions"),
+            api_base=ctx.github_api_base,
+        ),
     )
     mode_ok = _write_runtime_token(
         ctx, rt_url, rt_tok, minted, "github-token"

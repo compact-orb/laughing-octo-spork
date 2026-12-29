@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import atexit
 import base64
+import collections
 import functools
 import hashlib
 import http.client
 import json
 import socket
-from typing import Any
+import threading
+import time
+import urllib.parse
+from typing import Any, Callable
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
@@ -26,6 +31,18 @@ from ..scrub import SecretScrubber
 CONNECT_TIMEOUT_S = 15
 READ_TIMEOUT_S = 30
 MAX_PROVIDER_RESPONSE_BYTES = 1024 * 1024
+MAX_IDLE_PER_HOST = 4
+MAX_IDLE_HOSTS = 16
+IDLE_CONNECTION_TTL_S = 60.0
+
+_IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+_STALE_SOCKET_ERRORS = (
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    BrokenPipeError,
+    ConnectionResetError,
+)
+_HostKey = tuple[str, str, int]
 
 
 def b64url(raw: bytes) -> str:
@@ -98,6 +115,136 @@ def token_fingerprint(token: str) -> str:
     return f"sha256:{digest}"
 
 
+def _close_quietly(conn: http.client.HTTPConnection) -> None:
+    try:
+        conn.close()
+    except OSError:
+        pass
+
+
+def _parse_pool_target(url: str) -> tuple[_HostKey | None, str]:
+    parsed = urllib.parse.urlparse(url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+    if scheme in ("http", "https") and host:
+        port = parsed.port or (443 if scheme == "https" else 80)
+        return (scheme, host, port), path
+    return None, path
+
+
+class _HostConnectionPool:
+    """Thread-safe per-host idle HTTP/1.1 connection pool."""
+
+    def __init__(
+        self,
+        *,
+        max_per_host: int = MAX_IDLE_PER_HOST,
+        max_hosts: int = MAX_IDLE_HOSTS,
+        idle_ttl_s: float = IDLE_CONNECTION_TTL_S,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._max_per_host = max_per_host
+        self._max_hosts = max_hosts
+        self._idle_ttl_s = idle_ttl_s
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._hosts: collections.OrderedDict[
+            _HostKey,
+            collections.deque[tuple[http.client.HTTPConnection, float]],
+        ] = collections.OrderedDict()
+
+    def acquire(self, key: _HostKey) -> http.client.HTTPConnection | None:
+        """Pop the newest non-expired idle socket for key (LIFO)."""
+        now = self._clock()
+        expired: list[http.client.HTTPConnection] = []
+        conn: http.client.HTTPConnection | None = None
+        with self._lock:
+            dq = self._hosts.get(key)
+            if dq is not None:
+                while dq:
+                    cand, idle_since = dq.pop()
+                    if now - idle_since >= self._idle_ttl_s:
+                        expired.append(cand)
+                        continue
+                    conn = cand
+                    break
+                if not dq:
+                    del self._hosts[key]
+                else:
+                    self._hosts.move_to_end(key)
+        for old in expired:
+            _close_quietly(old)
+        return conn
+
+    def release(
+        self,
+        key: _HostKey,
+        conn: http.client.HTTPConnection,
+        reusable: bool,
+    ) -> None:
+        """Return a reusable socket to the pool or close it immediately."""
+        if not reusable:
+            _close_quietly(conn)
+            return
+        now = self._clock()
+        to_close: list[http.client.HTTPConnection] = []
+        with self._lock:
+            dq = self._hosts.get(key)
+            if dq is None:
+                dq = collections.deque()
+                self._hosts[key] = dq
+            while dq and now - dq[0][1] >= self._idle_ttl_s:
+                to_close.append(dq.popleft()[0])
+            while len(dq) >= self._max_per_host:
+                to_close.append(dq.popleft()[0])
+            dq.append((conn, now))
+            self._hosts.move_to_end(key)
+            while len(self._hosts) > self._max_hosts:
+                _, evicted = self._hosts.popitem(last=False)
+                to_close.extend(c for c, _ in evicted)
+        for old in to_close:
+            _close_quietly(old)
+
+    def close(self) -> None:
+        """Close and discard all idle pooled connections."""
+        with self._lock:
+            conns = [
+                conn
+                for dq in self._hosts.values()
+                for conn, _ in dq
+            ]
+            self._hosts.clear()
+        for conn in conns:
+            _close_quietly(conn)
+
+
+_PROVIDER_POOL = _HostConnectionPool()
+
+
+def close_provider_pool() -> None:
+    """Close all idle sockets in the shared provider connection pool."""
+    _PROVIDER_POOL.close()
+
+
+atexit.register(close_provider_pool)
+
+
+def _is_reusable_provider_resp(
+    conn: http.client.HTTPConnection,
+    resp: http.client.HTTPResponse,
+) -> bool:
+    raw_conn_hdr = resp.getheader("Connection")
+    conn_hdr = raw_conn_hdr.lower() if isinstance(raw_conn_hdr, str) else ""
+    return (
+        not bool(resp.will_close)
+        and "close" not in conn_hdr
+        and conn.sock is not None
+    )
+
+
 def http_request(
     method: str,
     url: str,
@@ -111,28 +258,67 @@ def http_request(
     read_timeout_s: float = READ_TIMEOUT_S,
     max_response_bytes: int = MAX_PROVIDER_RESPONSE_BYTES,
 ) -> tuple[int, bytes]:
-    """Send an HTTP/HTTPS request with split timeouts and scrubbed errors."""
-    conn, path = open_connection(
-        url, connect_timeout_s, scheme_error_class=scheme_error_class
-    )
-    try:
-        connect_with_read_timeout(conn, read_timeout_s)
-        conn.request(method, path, body=body, headers=headers)
-        resp = conn.getresponse()
-        return resp.status, read_bounded(
-            resp, max_response_bytes, error_prefix
+    """Send an HTTP/HTTPS request with pooling, timeouts, and scrubbing."""
+    pool_key, path = _parse_pool_target(url)
+    for attempt in range(2):
+        conn = (
+            _PROVIDER_POOL.acquire(pool_key)
+            if (pool_key is not None and attempt == 0)
+            else None
         )
-    except (
-        socket.timeout,
-        TimeoutError,
-        OSError,
-        http.client.HTTPException,
-    ) as exc:
-        raise scrub_transport_error(
-            exc, scrubber, f"{error_prefix} "
-        ) from exc
-    finally:
-        conn.close()
+        reused = conn is not None
+        if conn is None:
+            conn, path = open_connection(
+                url, connect_timeout_s, scheme_error_class=scheme_error_class
+            )
+        reusable = False
+        wrote_request = False
+        resp: http.client.HTTPResponse | None = None
+        try:
+            if reused:
+                if conn.sock is not None:
+                    conn.sock.settimeout(read_timeout_s)
+            else:
+                connect_with_read_timeout(conn, read_timeout_s)
+            conn.request(method, path, body=body, headers=headers)
+            wrote_request = True
+            resp = conn.getresponse()
+            data = read_bounded(resp, max_response_bytes, error_prefix)
+            reusable = (
+                pool_key is not None
+                and _is_reusable_provider_resp(conn, resp)
+            )
+            return resp.status, data
+        except (*_STALE_SOCKET_ERRORS, OSError) as exc:
+            can_retry = (
+                reused
+                and attempt == 0
+                and not isinstance(exc, (socket.timeout, TimeoutError))
+                and (
+                    not wrote_request
+                    or method.upper() in _IDEMPOTENT_METHODS
+                )
+            )
+            if can_retry:
+                continue
+            raise scrub_transport_error(
+                exc, scrubber, f"{error_prefix} "
+            ) from exc
+        except http.client.HTTPException as exc:
+            raise scrub_transport_error(
+                exc, scrubber, f"{error_prefix} "
+            ) from exc
+        finally:
+            if resp is not None:
+                try:
+                    resp.close()
+                except OSError:
+                    pass
+            if reusable and pool_key is not None:
+                _PROVIDER_POOL.release(pool_key, conn, True)
+            else:
+                _close_quietly(conn)
+    raise BrokerError("upstream_error", f"{error_prefix} request failed")
 
 
 def parse_json_object(raw: bytes, label: str) -> dict[str, Any]:
