@@ -284,6 +284,7 @@ class BrokerApp:
         self.s3_endpoint_override = s3_endpoint_override
 
     def healthz(self) -> tuple[int, dict[str, Any]]:
+        audit_degraded = self.audit.degraded
         audit_ok = self.audit.is_writable()
         colab_status = "configured" if self.config.colab_adc else "error"
         providers = {
@@ -296,11 +297,16 @@ class BrokerApp:
                 "configured" if self.config.bunny_s3 else "unconfigured"
             ),
         }
-        ok = (colab_status == "configured") and audit_ok
+        ok = (
+            (colab_status == "configured")
+            and audit_ok
+            and not audit_degraded
+        )
         body = {
             "ok": ok,
             "providers": providers,
             "audit_log_writable": audit_ok,
+            "audit_degraded": audit_degraded,
             "uptime_s": int(time.monotonic() - self.started_at),
         }
         return (200 if ok else 503), body
