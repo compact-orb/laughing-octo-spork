@@ -2,53 +2,53 @@
 
 from __future__ import annotations
 
-import base64
-import hashlib
-import http.client
 import json
-import socket
 import time
 from typing import Any
 
-from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric import padding, rsa
-from cryptography.hazmat.primitives.serialization import load_pem_private_key
-
 from ..config import BrokerError, GitHubAppConfig
-from ..http_transport import (
-    connect_with_read_timeout,
-    open_connection,
-    scrub_transport_error,
-)
 from ..scrub import SecretScrubber
+from ._common import (
+    CONNECT_TIMEOUT_S,
+    READ_TIMEOUT_S,
+    http_request,
+    parse_json_object,
+    sign_rs256_jwt,
+    token_fingerprint,
+)
 
 GITHUB_TOKEN_VM_PATH = "/content/.colab-broker/github-token"
 GITHUB_API_VERSION = "2022-11-28"
 USER_AGENT = "colab-mcp/0.1.0"
+# Strict four-key allowlist prevents minting admin, secrets, or actions tokens.
 ALLOWED_PERMISSIONS: dict[str, frozenset[str]] = {
     "metadata": frozenset({"read"}),
     "contents": frozenset({"read", "write"}),
     "pull_requests": frozenset({"read", "write"}),
     "workflows": frozenset({"read", "write"}),
 }
+# Owner decision: workflows:write is enabled by default (accepting feature-
+# branch Actions-secrets risk); tighten in GitHub App settings if undesired.
 DEFAULT_PERMISSIONS: dict[str, str] = {
     "contents": "write",
     "pull_requests": "write",
     "workflows": "write",
     "metadata": "read",
 }
-CONNECT_TIMEOUT_S = 15
-READ_TIMEOUT_S = 30
 
-
-def validate_config(cfg: GitHubAppConfig) -> None:
-    if not cfg.app_id.isdigit() or not cfg.installation_id.isdigit():
-        raise ValueError("app_id and installation_id must be numeric")
-    key = load_pem_private_key(
-        cfg.private_key_pem.encode("utf-8"), password=None
-    )
-    if not isinstance(key, rsa.RSAPrivateKey):
-        raise ValueError("github private key must be RSA")
+__all__ = [
+    "ALLOWED_PERMISSIONS",
+    "CONNECT_TIMEOUT_S",
+    "DEFAULT_PERMISSIONS",
+    "GITHUB_API_VERSION",
+    "GITHUB_TOKEN_VM_PATH",
+    "READ_TIMEOUT_S",
+    "USER_AGENT",
+    "build_app_jwt",
+    "build_setup_snippet",
+    "mint_token",
+    "validate_permissions",
+]
 
 
 def validate_permissions(
@@ -82,31 +82,21 @@ def validate_permissions(
     return validated
 
 
-def _b64u(raw: bytes) -> str:
-    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
-
-
-def build_app_jwt(cfg: GitHubAppConfig, now_s: int | None = None) -> str:
+def build_app_jwt(
+    cfg: GitHubAppConfig,
+    now_s: int | None = None,
+    scrubber: SecretScrubber | None = None,
+) -> str:
     now = int(time.time()) if now_s is None else now_s
-    header = _b64u(
-        json.dumps(
-            {"alg": "RS256", "typ": "JWT"}, separators=(",", ":")
-        ).encode("utf-8")
+    # Backdate iat by 60s for clock skew while staying within GitHub's 10m cap.
+    claims: dict[str, Any] = {
+        "iss": cfg.app_id,
+        "iat": now - 60,
+        "exp": now + 540,
+    }
+    return sign_rs256_jwt(
+        claims, cfg.private_key_pem, scrubber, key_label="github"
     )
-    claims = _b64u(
-        json.dumps(
-            {"iss": cfg.app_id, "iat": now - 60, "exp": now + 540},
-            separators=(",", ":"),
-        ).encode("utf-8")
-    )
-    signing_input = f"{header}.{claims}".encode("ascii")
-    key = load_pem_private_key(
-        cfg.private_key_pem.encode("utf-8"), password=None
-    )
-    if not isinstance(key, rsa.RSAPrivateKey):
-        raise BrokerError("auth_error", "github private key must be RSA")
-    sig = key.sign(signing_input, padding.PKCS1v15(), hashes.SHA256())
-    return f"{header}.{claims}.{_b64u(sig)}"
 
 
 def build_setup_snippet(path: str = GITHUB_TOKEN_VM_PATH) -> str:
@@ -118,14 +108,10 @@ def build_setup_snippet(path: str = GITHUB_TOKEN_VM_PATH) -> str:
     )
 
 
-def mint_token(
-    cfg: GitHubAppConfig,
-    scrubber: SecretScrubber,
-    repositories: list[str] | None = None,
-    permissions: dict[str, Any] | None = None,
-    api_base: str = "https://api.github.com",
-) -> dict[str, Any]:
-    """Mint a 1-hour GitHub App installation token."""
+def _build_request_body(
+    permissions: dict[str, Any] | None,
+    repositories: list[str] | None,
+) -> tuple[dict[str, str], dict[str, Any]]:
     perms = validate_permissions(permissions)
     req_body: dict[str, Any] = {"permissions": perms}
     if repositories is not None:
@@ -136,83 +122,49 @@ def mint_token(
                 "policy_rejected", "repositories must be non-empty strings"
             )
         req_body["repositories"] = [r.strip() for r in repositories]
+    return perms, req_body
 
-    jwt_tok = build_app_jwt(cfg)
-    scrubber.register_secret(jwt_tok)
-    url = (
-        f"{api_base.rstrip('/')}/app/installations/"
-        f"{cfg.installation_id}/access_tokens"
+def _check_token_error(
+    status: int, raw: bytes, scrubber: SecretScrubber
+) -> None:
+    if status < 400:
+        return
+    msg = scrubber.scrub_text(raw.decode("utf-8", errors="replace"))[:300]
+    if status == 401:
+        raise BrokerError(
+            "auth_error",
+            "GitHub App auth failed (HTTP 401; check github_app.json "
+            f"app_id and github_app.pem): {msg}",
+            401,
+        )
+    if status == 403:
+        raise BrokerError(
+            "policy_rejected",
+            "GitHub App permission denied (HTTP 403; check installation "
+            f"permissions): {msg}",
+            403,
+        )
+    if status == 404:
+        raise BrokerError(
+            "runtime_not_found",
+            "GitHub installation or repository not found (HTTP 404; "
+            f"check installation_id and repositories): {msg}",
+            404,
+        )
+    raise BrokerError(
+        "upstream_error",
+        f"GitHub token endpoint HTTP {status}: {msg}",
+        status,
     )
-    conn, path = open_connection(
-        url, CONNECT_TIMEOUT_S, scheme_error_class="auth_error"
-    )
-    try:
-        connect_with_read_timeout(conn, READ_TIMEOUT_S)
-        conn.request(
-            "POST",
-            path,
-            body=json.dumps(req_body).encode("utf-8"),
-            headers={
-                "Accept": "application/vnd.github+json",
-                "Authorization": f"Bearer {jwt_tok}",
-                "Content-Type": "application/json",
-                "User-Agent": USER_AGENT,
-                "X-GitHub-Api-Version": GITHUB_API_VERSION,
-            },
-        )
-        resp = conn.getresponse()
-        raw = resp.read()
-    except (
-        socket.timeout,
-        TimeoutError,
-        OSError,
-        http.client.HTTPException,
-    ) as exc:
-        raise scrub_transport_error(exc, scrubber, "GitHub token ") from exc
-    finally:
-        conn.close()
 
-    if resp.status >= 400:
-        msg = scrubber.scrub_text(
-            raw.decode("utf-8", errors="replace")[:300]
-        )
-        if resp.status == 401:
-            raise BrokerError(
-                "auth_error",
-                f"GitHub App auth failed (HTTP 401; check github_app.json "
-                f"app_id and github_app.pem): {msg}",
-                401,
-            )
-        if resp.status == 403:
-            raise BrokerError(
-                "policy_rejected",
-                f"GitHub App permission denied (HTTP 403; check installation "
-                f"permissions): {msg}",
-                403,
-            )
-        if resp.status == 404:
-            raise BrokerError(
-                "runtime_not_found",
-                f"GitHub installation or repository not found (HTTP 404; "
-                f"check installation_id and repositories): {msg}",
-                404,
-            )
-        raise BrokerError(
-            "upstream_error",
-            f"GitHub token endpoint HTTP {resp.status}: {msg}",
-            resp.status,
-        )
 
-    try:
-        data = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise BrokerError(
-            "upstream_error", f"bad GitHub token JSON: {exc}"
-        ) from exc
-    if not isinstance(data, dict):
-        raise BrokerError(
-            "upstream_error", "GitHub token response must be a JSON object"
-        )
+def _parse_token_response(
+    raw: bytes,
+    perms: dict[str, str],
+    repositories: list[str] | None,
+    scrubber: SecretScrubber,
+) -> dict[str, Any]:
+    data = parse_json_object(raw, "GitHub token")
     token = data.get("token")
     if not isinstance(token, str) or not token:
         raise BrokerError("upstream_error", "GitHub response missing token")
@@ -222,7 +174,6 @@ def mint_token(
             "upstream_error", "GitHub response has invalid repositories field"
         )
     scrubber.register_secret(token)
-    fp = hashlib.sha256(token.encode("utf-8")).hexdigest()[:12]
     eff_repos = [
         r.get("full_name") or r.get("name")
         for r in (raw_repos or [])
@@ -232,7 +183,40 @@ def mint_token(
         "token": token,
         "repositories": eff_repos if eff_repos else (repositories or "all"),
         "permissions": data.get("permissions") or perms,
-        "token_fingerprint": f"sha256:{fp}",
+        "token_fingerprint": token_fingerprint(token),
         "expires_at": data.get("expires_at"),
         "setup": build_setup_snippet(),
     }
+
+
+def mint_token(
+    cfg: GitHubAppConfig,
+    scrubber: SecretScrubber,
+    repositories: list[str] | None = None,
+    permissions: dict[str, Any] | None = None,
+    api_base: str = "https://api.github.com",
+) -> dict[str, Any]:
+    """Mint a 1-hour GitHub App installation token."""
+    perms, req_body = _build_request_body(permissions, repositories)
+    jwt_tok = build_app_jwt(cfg, scrubber=scrubber)
+    url = (
+        f"{api_base.rstrip('/')}/app/installations/"
+        f"{cfg.installation_id}/access_tokens"
+    )
+    status, raw = http_request(
+        "POST",
+        url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {jwt_tok}",
+            "Content-Type": "application/json",
+            "User-Agent": USER_AGENT,
+            "X-GitHub-Api-Version": GITHUB_API_VERSION,
+        },
+        scrubber=scrubber,
+        body=json.dumps(req_body).encode("utf-8"),
+        error_prefix="GitHub token",
+        scheme_error_class="auth_error",
+    )
+    _check_token_error(status, raw, scrubber)
+    return _parse_token_response(raw, perms, repositories, scrubber)

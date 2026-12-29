@@ -15,8 +15,9 @@ from .http_transport import (
 )
 from .scrub import SecretScrubber
 
-# Verified in Phase 0 (2026-12-29): Contents API root is '/' while runtime cwd
-# is '/content', and PUT creates files with mode 0o644.
+# Jupyter Contents API root is '/' while Colab runtime cwd is '/content', so
+# broker writes target content/.colab-broker/...; PUT creates files with mode
+# 0o644 and cannot set POSIX permissions, keeping SUPPORTS_POSIX_MODE False.
 SUPPORTS_POSIX_MODE = False
 CONTENT_PREFIX = "content/.colab-broker"
 CONNECT_TIMEOUT_S = 30

@@ -133,6 +133,7 @@ def _load_colab_adc(path: str) -> ColabAdcConfig:
         client_id=_req_str(data, "client_id", fname),
         client_secret=_req_str(data, "client_secret", fname),
         refresh_token=_req_str(data, "refresh_token", fname),
+        # Required by colaboratory.googleapis.com; omitting causes HTTP 403.
         quota_project_id=raw_qp.strip(),
     )
 
@@ -219,6 +220,7 @@ def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
     if not creds_dir:
         sys_creds = environ.get("CREDENTIALS_DIRECTORY", "").strip()
         if sys_creds:
+            # Matches systemd LoadCredential=colab-mcp:/etc/colab-mcp layout.
             creds_dir = os.path.join(sys_creds, "colab-mcp")
     if not creds_dir:
         raise ConfigError(

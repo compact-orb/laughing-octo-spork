@@ -49,6 +49,8 @@ class SecretScrubber:
         ttl_s: float = 5400.0,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        # 64-entry cap is shared by raw and URL-encoded forms; 90m TTL covers
+        # 1-hour tokens plus retry and audit-write tail.
         self._max_entries = max_entries
         self._ttl_s = ttl_s
         self._clock = clock
@@ -65,6 +67,7 @@ class SecretScrubber:
             self._entries.popitem(last=False)
 
     def register_secret(self, value: str) -> None:
+        # 6-char floor prevents redacting short common substrings in logs.
         if not value or len(value) < 6:
             return
         forms = [value]
@@ -84,6 +87,8 @@ class SecretScrubber:
         now = self._clock()
         with self._lock:
             self._evict_locked(now)
+            # Replace longest secrets first so shorter substrings cannot leave
+            # partial fragments of a longer secret unredacted.
             exact = sorted(self._entries.keys(), key=len, reverse=True)
         for secret in exact:
             if secret in out:

@@ -52,6 +52,7 @@ MAX_TOKEN_RESPONSE_BYTES = 65536
 
 
 def _client_disconnected(client_sock: socket.socket) -> bool:
+    # Non-destructive MSG_PEEK detects EOF without consuming stream bytes.
     orig = client_sock.gettimeout()
     client_sock.setblocking(False)
     try:
@@ -76,6 +77,7 @@ def _response_socket(
 
 
 def _tls_has_pending(up_sock: socket.socket | None) -> bool:
+    # selectors only sees OS socket readiness and misses bytes buffered in TLS.
     if up_sock is None:
         return False
     pending = getattr(up_sock, "pending", None)
@@ -218,7 +220,7 @@ class UpstreamColabClient:
         mcp_url: str = COLAB_MCP_URL,
         token_url: str = OAUTH_TOKEN_URL,
         timeout_s: float = UPSTREAM_TIMEOUT_S,
-        clock: Callable[[], float] = time.time,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._adc = adc
         self._scrubber = scrubber
@@ -227,77 +229,107 @@ class UpstreamColabClient:
         self._timeout_s = timeout_s
         self._clock = clock
         self._token_lock = threading.Lock()
+        self._refresh_event: threading.Event | None = None
         self._access_token: str = ""
         self._expires_at: float = 0.0
 
-    def get_access_token(self) -> str:
-        with self._token_lock:
-            now = self._clock()
-            if self._access_token and now < (self._expires_at - TOKEN_SKEW_S):
-                return self._access_token
-            body = urllib.parse.urlencode(
-                {
-                    "client_id": self._adc.client_id,
-                    "client_secret": self._adc.client_secret,
-                    "grant_type": "refresh_token",
-                    "refresh_token": self._adc.refresh_token,
-                }
-            ).encode("utf-8")
-            req = urllib.request.Request(
-                self._token_url,
-                data=body,
-                headers={"Content-Type": "application/x-www-form-urlencoded"},
-                method="POST",
+    def _fetch_access_token(self) -> tuple[str, float]:
+        body = urllib.parse.urlencode(
+            {
+                "client_id": self._adc.client_id,
+                "client_secret": self._adc.client_secret,
+                "grant_type": "refresh_token",
+                "refresh_token": self._adc.refresh_token,
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            self._token_url,
+            data=body,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                raw = resp.read(MAX_TOKEN_RESPONSE_BYTES)
+            data = json.loads(raw.decode("utf-8"))
+        except (
+            urllib.error.HTTPError,
+            urllib.error.URLError,
+            OSError,
+        ) as exc:
+            msg = self._scrubber.scrub_text(str(exc))
+            raise BrokerError(
+                "auth_error",
+                f"ADC refresh failed (re-authenticate colab_adc.json): {msg}",
+            ) from exc
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise BrokerError(
+                "auth_error",
+                f"bad ADC token JSON (re-authenticate colab_adc.json): {exc}",
+            ) from exc
+        if not isinstance(data, dict):
+            raise BrokerError(
+                "auth_error",
+                "ADC token response must be a JSON object "
+                "(re-authenticate colab_adc.json)",
             )
+        token = data.get("access_token")
+        raw_expires = data.get("expires_in", 3600)
+        if not isinstance(token, str) or not token:
+            raise BrokerError(
+                "auth_error",
+                "ADC response missing access_token "
+                "(re-authenticate colab_adc.json)",
+            )
+        if (
+            isinstance(raw_expires, bool)
+            or not isinstance(raw_expires, (int, float))
+            or not math.isfinite(raw_expires)
+        ):
+            raise BrokerError(
+                "auth_error",
+                "ADC response has invalid expires_in "
+                "(re-authenticate colab_adc.json)",
+            )
+        return token, float(raw_expires)
+
+    def _invalidate_access_token(self, failed_token: str) -> None:
+        with self._token_lock:
+            if self._access_token == failed_token:
+                self._access_token = ""
+                self._expires_at = 0.0
+
+    def get_access_token(self) -> str:
+        while True:
+            with self._token_lock:
+                now = self._clock()
+                if (
+                    self._access_token
+                    and now < (self._expires_at - TOKEN_SKEW_S)
+                ):
+                    return self._access_token
+                if self._refresh_event is not None:
+                    wait_event = self._refresh_event
+                    is_leader = False
+                else:
+                    wait_event = threading.Event()
+                    self._refresh_event = wait_event
+                    is_leader = True
+            if not is_leader:
+                wait_event.wait()
+                continue
             try:
-                with urllib.request.urlopen(req, timeout=30) as resp:
-                    raw = resp.read(MAX_TOKEN_RESPONSE_BYTES)
-                data = json.loads(raw.decode("utf-8"))
-            except (
-                urllib.error.HTTPError,
-                urllib.error.URLError,
-                OSError,
-            ) as exc:
-                msg = self._scrubber.scrub_text(str(exc))
-                raise BrokerError(
-                    "auth_error",
-                    f"ADC refresh failed (re-authenticate colab_adc.json): "
-                    f"{msg}",
-                ) from exc
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                raise BrokerError(
-                    "auth_error",
-                    f"bad ADC token JSON (re-authenticate colab_adc.json): "
-                    f"{exc}",
-                ) from exc
-            if not isinstance(data, dict):
-                raise BrokerError(
-                    "auth_error",
-                    "ADC token response must be a JSON object "
-                    "(re-authenticate colab_adc.json)",
-                )
-            token = data.get("access_token")
-            expires_in = data.get("expires_in", 3600)
-            if not isinstance(token, str) or not token:
-                raise BrokerError(
-                    "auth_error",
-                    "ADC response missing access_token "
-                    "(re-authenticate colab_adc.json)",
-                )
-            if (
-                isinstance(expires_in, bool)
-                or not isinstance(expires_in, (int, float))
-                or not math.isfinite(expires_in)
-            ):
-                raise BrokerError(
-                    "auth_error",
-                    "ADC response has invalid expires_in "
-                    "(re-authenticate colab_adc.json)",
-                )
-            self._scrubber.register_secret(token)
-            self._access_token = token
-            self._expires_at = self._clock() + float(expires_in)
-            return token
+                token, expires_in = self._fetch_access_token()
+                self._scrubber.register_secret(token)
+                with self._token_lock:
+                    self._access_token = token
+                    self._expires_at = self._clock() + expires_in
+                return token
+            finally:
+                with self._token_lock:
+                    if self._refresh_event is wait_event:
+                        self._refresh_event = None
+                wait_event.set()
 
     def forward_jsonrpc(
         self,
@@ -315,73 +347,85 @@ class UpstreamColabClient:
         Returns (status, resp_headers, json_body_or_None, truncated,
         client_disconnected).
         """
-        token = self.get_access_token()
-        conn, path = open_connection(self._mcp_url, self._timeout_s)
-        hdrs = {
-            "Accept": "application/json, text/event-stream",
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-            "X-Goog-User-Project": self._adc.quota_project_id,
-            "X-Request-ID": request_id,
-        }
-        if session_id:
-            hdrs["Mcp-Session-Id"] = session_id
         body = json.dumps(payload).encode("utf-8")
-        try:
-            conn.request("POST", path, body=body, headers=hdrs)
-            resp = conn.getresponse()
-            resp_hdrs = {k.lower(): v for k, v in resp.getheaders()}
-            ctype = resp_hdrs.get("content-type", "").lower()
+        for attempt in range(2):
+            token = self.get_access_token()
+            conn, path = open_connection(self._mcp_url, self._timeout_s)
+            hdrs = {
+                "Accept": "application/json, text/event-stream",
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+                # Required by colaboratory.googleapis.com; omitting causes
+                # HTTP 403 on create_runtime.
+                "X-Goog-User-Project": self._adc.quota_project_id,
+                "X-Request-ID": request_id,
+            }
+            if session_id:
+                hdrs["Mcp-Session-Id"] = session_id
+            try:
+                conn.request("POST", path, body=body, headers=hdrs)
+                resp = conn.getresponse()
+                resp_hdrs = {k.lower(): v for k, v in resp.getheaders()}
+                ctype = resp_hdrs.get("content-type", "").lower()
 
-            if resp.status >= 400:
-                err_raw = resp.read(2048).decode("utf-8", errors="replace")
-                msg = self._scrubber.scrub_text(
-                    err_raw.strip() or f"HTTP {resp.status}"
-                )
-                raise map_http_error(resp.status, msg)
+                if resp.status == 401:
+                    self._invalidate_access_token(token)
+                    if attempt == 0:
+                        resp.close()
+                        continue
 
-            if "text/event-stream" in ctype and on_sse_event is not None:
-                return self._relay_sse(
-                    conn,
-                    resp,
-                    resp_hdrs,
-                    client_sock,
-                    on_sse_event,
-                    is_execute_code,
-                    on_sse_start,
-                    shutdown_event,
-                )
+                if resp.status >= 400:
+                    err_raw = resp.read(2048).decode(
+                        "utf-8", errors="replace"
+                    )
+                    msg = self._scrubber.scrub_text(
+                        err_raw.strip() or f"HTTP {resp.status}"
+                    )
+                    raise map_http_error(resp.status, msg)
 
-            raw = resp.read()
-            if "text/event-stream" in ctype:
-                events = _parse_sse_events(raw)
-                parsed_obj: Any = events[-1] if events else {}
-            else:
-                text = raw.decode("utf-8", errors="replace").strip()
-                try:
-                    parsed_obj = json.loads(text) if text else {}
-                except json.JSONDecodeError as exc:
-                    raise BrokerError(
-                        "upstream_error",
-                        f"invalid Colab MCP JSON response: {exc}",
-                    ) from exc
-            truncated = False
-            if is_execute_code and isinstance(parsed_obj, dict):
-                parsed_obj, truncated = truncate_execute_code_message(
-                    parsed_obj
-                )
-            return resp.status, resp_hdrs, parsed_obj, truncated, False
-        except (
-            socket.timeout,
-            TimeoutError,
-            OSError,
-            http.client.HTTPException,
-        ) as exc:
-            raise scrub_transport_error(
-                exc, self._scrubber, "Colab MCP "
-            ) from exc
-        finally:
-            conn.close()
+                if "text/event-stream" in ctype and on_sse_event is not None:
+                    return self._relay_sse(
+                        conn,
+                        resp,
+                        resp_hdrs,
+                        client_sock,
+                        on_sse_event,
+                        is_execute_code,
+                        on_sse_start,
+                        shutdown_event,
+                    )
+
+                raw = resp.read()
+                if "text/event-stream" in ctype:
+                    events = _parse_sse_events(raw)
+                    parsed_obj: Any = events[-1] if events else {}
+                else:
+                    text = raw.decode("utf-8", errors="replace").strip()
+                    try:
+                        parsed_obj = json.loads(text) if text else {}
+                    except json.JSONDecodeError as exc:
+                        raise BrokerError(
+                            "upstream_error",
+                            f"invalid Colab MCP JSON response: {exc}",
+                        ) from exc
+                truncated = False
+                if is_execute_code and isinstance(parsed_obj, dict):
+                    parsed_obj, truncated = truncate_execute_code_message(
+                        parsed_obj
+                    )
+                return resp.status, resp_hdrs, parsed_obj, truncated, False
+            except (
+                socket.timeout,
+                TimeoutError,
+                OSError,
+                http.client.HTTPException,
+            ) as exc:
+                raise scrub_transport_error(
+                    exc, self._scrubber, "Colab MCP "
+                ) from exc
+            finally:
+                conn.close()
+        raise BrokerError("token_expired", "HTTP 401", 401)
 
     def _wait_sse_ready(
         self,

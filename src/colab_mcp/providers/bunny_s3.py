@@ -5,15 +5,13 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import hmac
-import http.client
-import socket
 import urllib.parse
 import xml.etree.ElementTree as ET
 from typing import Any
 
 from ..config import BrokerError, BunnyS3Config
-from ..http_transport import open_host_connection, scrub_transport_error
 from ..scrub import SecretScrubber
+from ._common import http_request
 
 EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 MAX_LIST_LIMIT = 100
@@ -27,16 +25,10 @@ _XML_ERROR_MAP = {
 }
 
 
-def validate_config(cfg: BunnyS3Config) -> None:
-    for val in (
-        cfg.region, cfg.bucket, cfg.access_key_id, cfg.secret_access_key
-    ):
-        if not val.strip():
-            raise ValueError("bunny_s3 config fields must be non-empty")
-
-
 def validate_key(key: str) -> None:
     """Reject empty, leading '/', '..' segments, NUL, and control chars."""
+    # Path-style URIs embed key under /<bucket>/<key>; reject traversal and
+    # control characters so callers cannot escape the bucket prefix.
     if not isinstance(key, str) or not key:
         raise BrokerError("policy_rejected", "S3 key must be non-empty")
     if key.startswith("/"):
@@ -85,7 +77,43 @@ _XML_ERROR_HINTS = {
 }
 
 
-def _parse_xml_error(raw: bytes, status: int) -> BrokerError:
+def _sign_v4(
+    cfg: BunnyS3Config,
+    scrubber: SecretScrubber,
+    *,
+    method: str,
+    canon_uri: str,
+    canon_qs: str,
+    canon_hdrs: str,
+    signed_hdrs: str,
+    payload_hash: str,
+    amz_date: str,
+    date_stamp: str,
+    scope: str,
+) -> str:
+    canon_req = "\n".join(
+        [method, canon_uri, canon_qs, canon_hdrs, signed_hdrs, payload_hash]
+    )
+    str_to_sign = "\n".join(
+        [
+            "AWS4-HMAC-SHA256",
+            amz_date,
+            scope,
+            hashlib.sha256(canon_req.encode("utf-8")).hexdigest(),
+        ]
+    )
+    sig = hmac.new(
+        _signing_key(cfg.secret_access_key, date_stamp, cfg.region),
+        str_to_sign.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    scrubber.register_secret(sig)
+    return sig
+
+
+def _parse_xml_error(
+    raw: bytes, status: int, scrubber: SecretScrubber
+) -> BrokerError:
     code = ""
     message = ""
     try:
@@ -102,7 +130,7 @@ def _parse_xml_error(raw: bytes, status: int) -> BrokerError:
             detail = f"{detail} ({hint})"
     else:
         detail = f"S3 HTTP {status}"
-    return BrokerError(err_class, detail, status)
+    return BrokerError(err_class, scrubber.scrub_text(detail), status)
 
 
 def presign(
@@ -133,6 +161,7 @@ def presign(
     amz_date = now_dt.strftime("%Y%m%dT%H%M%SZ")
     date_stamp = now_dt.strftime("%Y%m%d")
     host = f"{cfg.region}-s3.storage.bunnycdn.com"
+    # Bunny Storage S3 requires path-style URIs (/<bucket>/<key>).
     canon_uri = _encode_path(f"/{cfg.bucket}/{key}")
     scope = f"{date_stamp}/{cfg.region}/s3/aws4_request"
     params = {
@@ -143,24 +172,20 @@ def presign(
         "X-Amz-SignedHeaders": "host",
     }
     canon_qs = _canonical_query(params)
-    canon_req = "\n".join(
-        [method, canon_uri, canon_qs, f"host:{host}\n", "host",
-         "UNSIGNED-PAYLOAD"]
+    # UNSIGNED-PAYLOAD lets callers upload arbitrary bodies without re-signing.
+    sig = _sign_v4(
+        cfg,
+        scrubber,
+        method=method,
+        canon_uri=canon_uri,
+        canon_qs=canon_qs,
+        canon_hdrs=f"host:{host}\n",
+        signed_hdrs="host",
+        payload_hash="UNSIGNED-PAYLOAD",
+        amz_date=amz_date,
+        date_stamp=date_stamp,
+        scope=scope,
     )
-    str_to_sign = "\n".join(
-        [
-            "AWS4-HMAC-SHA256",
-            amz_date,
-            scope,
-            hashlib.sha256(canon_req.encode("utf-8")).hexdigest(),
-        ]
-    )
-    sig = hmac.new(
-        _signing_key(cfg.secret_access_key, date_stamp, cfg.region),
-        str_to_sign.encode("utf-8"),
-        hashlib.sha256,
-    ).hexdigest()
-    scrubber.register_secret(sig)
     url = f"https://{host}{canon_uri}?{canon_qs}&X-Amz-Signature={sig}"
     expires_at = (
         now_dt + dt.timedelta(seconds=expires_seconds)
@@ -175,6 +200,48 @@ def presign(
 
 def _strip_ns(tag: str) -> str:
     return tag.split("}", 1)[1] if "}" in tag else tag
+
+
+def _parse_contents_item(elem: ET.Element) -> dict[str, Any]:
+    item: dict[str, Any] = {}
+    for sub in elem:
+        stag = _strip_ns(sub.tag)
+        if stag == "Key":
+            item["key"] = sub.text or ""
+        elif stag == "Size":
+            try:
+                item["size"] = int(sub.text or "0")
+            except ValueError as exc:
+                raise BrokerError(
+                    "upstream_error", "S3 response has invalid Size"
+                ) from exc
+        elif stag == "ETag":
+            item["etag"] = (sub.text or "").strip('"')
+        elif stag == "LastModified":
+            item["last_modified"] = sub.text or ""
+    return item
+
+
+def _parse_list_xml(raw: bytes) -> dict[str, Any]:
+    try:
+        root = ET.fromstring(raw)
+    except ET.ParseError as exc:
+        raise BrokerError("upstream_error", f"bad S3 XML response: {exc}")
+
+    objects: list[dict[str, Any]] = []
+    next_tok: str | None = None
+    for child in root:
+        tag = _strip_ns(child.tag)
+        if tag == "Contents":
+            item = _parse_contents_item(child)
+            if "key" in item:
+                objects.append(item)
+        elif tag == "NextContinuationToken" and child.text:
+            next_tok = child.text.strip()
+    return {
+        "objects": objects,
+        "next_continuation_token": next_tok,
+    }
 
 
 def list_objects(
@@ -197,17 +264,12 @@ def list_objects(
     now_dt = now or dt.datetime.now(dt.timezone.utc)
     amz_date = now_dt.strftime("%Y%m%dT%H%M%SZ")
     date_stamp = now_dt.strftime("%Y%m%d")
-    if endpoint_override:
-        parsed = urllib.parse.urlparse(endpoint_override)
-        scheme = parsed.scheme
-        host_hdr = parsed.netloc
-        conn_host = parsed.hostname or ""
-        conn_port = parsed.port or (443 if scheme == "https" else 80)
-    else:
-        scheme = "https"
-        host_hdr = f"{cfg.region}-s3.storage.bunnycdn.com"
-        conn_host = host_hdr
-        conn_port = 443
+    base_url = (
+        endpoint_override
+        or f"https://{cfg.region}-s3.storage.bunnycdn.com"
+    )
+    parsed = urllib.parse.urlparse(base_url)
+    host_hdr = parsed.netloc
 
     query: dict[str, str] = {"list-type": "2", "max-keys": str(limit)}
     if prefix:
@@ -224,90 +286,36 @@ def list_objects(
         f"x-amz-date:{amz_date}\n"
     )
     signed_hdrs = "host;x-amz-content-sha256;x-amz-date"
-    canon_req = "\n".join(
-        ["GET", canon_uri, canon_qs, canon_hdrs, signed_hdrs, EMPTY_SHA256]
+    sig = _sign_v4(
+        cfg,
+        scrubber,
+        method="GET",
+        canon_uri=canon_uri,
+        canon_qs=canon_qs,
+        canon_hdrs=canon_hdrs,
+        signed_hdrs=signed_hdrs,
+        payload_hash=EMPTY_SHA256,
+        amz_date=amz_date,
+        date_stamp=date_stamp,
+        scope=scope,
     )
-    str_to_sign = "\n".join(
-        [
-            "AWS4-HMAC-SHA256",
-            amz_date,
-            scope,
-            hashlib.sha256(canon_req.encode("utf-8")).hexdigest(),
-        ]
-    )
-    sig = hmac.new(
-        _signing_key(cfg.secret_access_key, date_stamp, cfg.region),
-        str_to_sign.encode("utf-8"),
-        hashlib.sha256,
-    ).hexdigest()
-    scrubber.register_secret(sig)
     auth = (
         f"AWS4-HMAC-SHA256 Credential={cfg.access_key_id}/{scope}, "
         f"SignedHeaders={signed_hdrs}, Signature={sig}"
     )
-    target = f"{canon_uri}?{canon_qs}"
-
-    conn = open_host_connection(scheme, conn_host, conn_port, 30)
-    try:
-        conn.request(
-            "GET",
-            target,
-            headers={
-                "Authorization": auth,
-                "Host": host_hdr,
-                "x-amz-content-sha256": EMPTY_SHA256,
-                "x-amz-date": amz_date,
-            },
-        )
-        resp = conn.getresponse()
-        raw = resp.read()
-    except (
-        socket.timeout,
-        TimeoutError,
-        OSError,
-        http.client.HTTPException,
-    ) as exc:
-        raise scrub_transport_error(exc, scrubber, "S3 list ") from exc
-    finally:
-        conn.close()
-
-    if resp.status >= 400:
-        raise _parse_xml_error(raw, resp.status)
-
-    try:
-        root = ET.fromstring(raw)
-    except ET.ParseError as exc:
-        raise BrokerError(
-            "upstream_error", f"bad S3 XML response: {exc}"
-        ) from exc
-
-    objects: list[dict[str, Any]] = []
-    next_tok: str | None = None
-    for child in root:
-        tag = _strip_ns(child.tag)
-        if tag == "Contents":
-            item: dict[str, Any] = {}
-            for sub in child:
-                stag = _strip_ns(sub.tag)
-                if stag == "Key":
-                    item["key"] = sub.text or ""
-                elif stag == "Size":
-                    try:
-                        item["size"] = int(sub.text or "0")
-                    except ValueError as exc:
-                        raise BrokerError(
-                            "upstream_error",
-                            f"bad S3 XML Size value: {sub.text!r}",
-                        ) from exc
-                elif stag == "ETag":
-                    item["etag"] = (sub.text or "").strip('"')
-                elif stag == "LastModified":
-                    item["last_modified"] = sub.text or ""
-            if "key" in item:
-                objects.append(item)
-        elif tag == "NextContinuationToken" and child.text:
-            next_tok = child.text.strip()
-    return {
-        "objects": objects,
-        "next_continuation_token": next_tok,
-    }
+    target_url = f"{parsed.scheme}://{parsed.netloc}{canon_uri}?{canon_qs}"
+    status, raw = http_request(
+        "GET",
+        target_url,
+        headers={
+            "Authorization": auth,
+            "Host": host_hdr,
+            "x-amz-content-sha256": EMPTY_SHA256,
+            "x-amz-date": amz_date,
+        },
+        scrubber=scrubber,
+        error_prefix="S3 list",
+    )
+    if status >= 400:
+        raise _parse_xml_error(raw, status, scrubber)
+    return _parse_list_xml(raw)

@@ -195,6 +195,8 @@ class McpRequestHandler(http.server.BaseHTTPRequestHandler):
     def setup(self) -> None:
         super().setup()
         self.connection.settimeout(REQUEST_TIMEOUT_S)
+        # Disable HTTP/1.1 keep-alive so idle sockets cannot starve the
+        # bounded 8-worker thread pool.
         self.close_connection = True
 
     def log_message(self, format: str, *args: Any) -> None:
@@ -387,6 +389,7 @@ def main() -> int:
         return 1
 
     def _on_signal(_signum: int, _frame: Any) -> None:
+        # Calling server.shutdown() on the main thread deadlocks serve_forever.
         threading.Thread(target=server.shutdown, daemon=True).start()
 
     signal.signal(signal.SIGTERM, _on_signal)
