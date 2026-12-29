@@ -5,6 +5,7 @@ from __future__ import annotations
 import functools
 import http.server
 import json
+import socket
 import threading
 from typing import Any, Callable
 
@@ -44,6 +45,7 @@ class FakeUpstreamServer:
         self._routes: dict[tuple[str, str], RouteHandler] = {}
         self.requests: list[tuple[str, str, dict[str, str], bytes]] = []
         self._lock = threading.Lock()
+        self._active_socks: set[socket.socket] = set()
         self.shutdown_event = threading.Event()
         self._server: http.server.ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -93,6 +95,16 @@ class FakeUpstreamServer:
         class _Handler(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
 
+            def setup(self) -> None:
+                super().setup()
+                with outer._lock:
+                    outer._active_socks.add(self.connection)
+
+            def finish(self) -> None:
+                with outer._lock:
+                    outer._active_socks.discard(self.connection)
+                super().finish()
+
             def log_message(self, format: str, *args: Any) -> None:
                 return
 
@@ -135,6 +147,17 @@ class FakeUpstreamServer:
 
     def __exit__(self, *_: object) -> None:
         self.shutdown_event.set()
+        with self._lock:
+            socks = list(self._active_socks)
+        for sock in socks:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
         if self._server is not None:
             self._server.shutdown()
             self._server.server_close()

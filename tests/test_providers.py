@@ -602,3 +602,28 @@ class TestProviders(unittest.TestCase):
                     s3_cfg, self.scrubber, endpoint_override=srv.url
                 )
             self.assertEqual(ctx.exception.error_class, "upstream_error")
+
+    def test_provider_http_request_enforces_max_response_bytes(self) -> None:
+        from colab_mcp.providers._common import http_request
+
+        with FakeUpstreamServer() as srv:
+            def _big(
+                req: http.server.BaseHTTPRequestHandler, _raw: bytes
+            ) -> None:
+                body = b"x" * 512
+                req.send_response(200)
+                req.send_header("Content-Length", str(len(body)))
+                req.end_headers()
+                req.wfile.write(body)
+
+            srv.add_route("GET", "/big", _big)
+            with self.assertRaises(BrokerError) as ctx:
+                http_request(
+                    "GET",
+                    f"{srv.url}/big",
+                    headers={},
+                    scrubber=self.scrubber,
+                    max_response_bytes=128,
+                )
+            self.assertEqual(ctx.exception.error_class, "upstream_error")
+            self.assertIn("128", ctx.exception.message)
