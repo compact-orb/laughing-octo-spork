@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import functools
 import hashlib
 import http.client
 import json
@@ -30,9 +31,39 @@ def b64url(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
 
 
+class _NonRsaKeyError(TypeError):
+    """Internal sentinel for non-RSA PEM private keys."""
+
+
+@functools.lru_cache(maxsize=16)
+def _load_rsa_private_key_cached(private_key_pem: str) -> rsa.RSAPrivateKey:
+    key = load_pem_private_key(private_key_pem.encode("utf-8"), password=None)
+    if not isinstance(key, rsa.RSAPrivateKey):
+        raise _NonRsaKeyError("private key must be RSA")
+    return key
+
+
+def load_rsa_private_key(
+    private_key_pem: str,
+    *,
+    key_label: str = "provider",
+) -> rsa.RSAPrivateKey:
+    """Parse and cache an unencrypted RSA private key from PEM text."""
+    try:
+        return _load_rsa_private_key_cached(private_key_pem)
+    except _NonRsaKeyError as exc:
+        raise BrokerError(
+            "auth_error", f"{key_label} private key must be RSA"
+        ) from exc
+    except (TypeError, ValueError) as exc:
+        raise BrokerError(
+            "auth_error", f"{key_label} invalid private key PEM: {exc}"
+        ) from exc
+
+
 def sign_rs256_jwt(
     claims: dict[str, Any],
-    private_key_pem: str,
+    private_key: rsa.RSAPrivateKey | str,
     scrubber: SecretScrubber | None = None,
     *,
     key_label: str = "provider",
@@ -47,11 +78,11 @@ def sign_rs256_jwt(
         json.dumps(claims, separators=(",", ":")).encode("utf-8")
     )
     signing_input = f"{header}.{payload}".encode("ascii")
-    key = load_pem_private_key(
-        private_key_pem.encode("utf-8"), password=None
+    key = (
+        private_key
+        if isinstance(private_key, rsa.RSAPrivateKey)
+        else load_rsa_private_key(private_key, key_label=key_label)
     )
-    if not isinstance(key, rsa.RSAPrivateKey):
-        raise BrokerError("auth_error", f"{key_label} private key must be RSA")
     sig = key.sign(signing_input, padding.PKCS1v15(), hashes.SHA256())
     token = f"{header}.{payload}.{b64url(sig)}"
     if scrubber is not None:

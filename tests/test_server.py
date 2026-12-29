@@ -19,6 +19,7 @@ from unittest import mock
 from colab_mcp.audit import AuditLogger, AuditWriteError
 from colab_mcp.config import (
     AppConfig,
+    BrokerError,
     BunnyS3Config,
     ColabAdcConfig,
     ConfigError,
@@ -1073,3 +1074,128 @@ class TestServer(unittest.TestCase):
             self.assertIn("https://sg-s3.storage.bunnycdn.com/", payload["url"])
         finally:
             audit.close()
+
+    def test_runtime_lookup_failure_skips_minting_and_write_failure_audits_fp(
+        self,
+    ) -> None:
+        sc = SecretScrubber()
+        cfg = _cfg(self._tmp.name, with_gcp=True, with_github=True)
+        upstream = mock.MagicMock()
+        upstream.get_runtime_connection_info.side_effect = BrokerError(
+            "runtime_not_found", "runtime gone", 404
+        )
+        gcp_mint = mock.MagicMock()
+        gh_mint = mock.MagicMock()
+        app = BrokerApp(
+            cfg,
+            scrubber=sc,
+            upstream=upstream,
+            providers=ProviderAdapters(
+                mint_gcp_token=gcp_mint,
+                mint_github_token=gh_mint,
+            ),
+        )
+        try:
+            r1, _ = app.handle_tool_call(
+                1,
+                "inject_gcp_token",
+                {"runtime_id": "runtimes/missing"},
+                "req-no-mint-gcp",
+                None,
+                10,
+            )
+            assert r1 is not None
+            self.assertEqual(
+                r1["result"]["structuredContent"]["error_class"],
+                "runtime_not_found",
+            )
+            r2, _ = app.handle_tool_call(
+                2,
+                "inject_github_token",
+                {"runtime_id": "runtimes/missing"},
+                "req-no-mint-gh",
+                None,
+                10,
+            )
+            assert r2 is not None
+            self.assertEqual(
+                r2["result"]["structuredContent"]["error_class"],
+                "runtime_not_found",
+            )
+            gcp_mint.assert_not_called()
+            gh_mint.assert_not_called()
+        finally:
+            app.audit.close()
+
+        # When Contents write fails after minting, error audit logs fingerprint.
+        upstream_ok = mock.MagicMock()
+        upstream_ok.get_runtime_connection_info.return_value = (
+            "https://rt.example",
+            "proxy-tok",
+        )
+        fail_write = mock.MagicMock(
+            side_effect=BrokerError("upstream_error", "write failed", 500)
+        )
+        app2 = BrokerApp(
+            cfg,
+            scrubber=sc,
+            upstream=upstream_ok,
+            providers=ProviderAdapters(
+                mint_gcp_token=lambda *_a, **_kw: {
+                    "token": "ya29.RAW-FAIL-GCP",
+                    "project_id": "sandbox-1",
+                    "scope": "compute",
+                    "token_fingerprint": "sha256:gcpfail123456",
+                    "expires_at": "2026-12-29T11:00:00Z",
+                    "env": {},
+                },
+                mint_github_token=lambda *_a, **_kw: {
+                    "token": "ghs_RAW-FAIL-GH",
+                    "repositories": "all",
+                    "permissions": github.DEFAULT_PERMISSIONS,
+                    "token_fingerprint": "sha256:ghfail1234567",
+                    "expires_at": "2026-12-29T11:00:00Z",
+                    "setup": "",
+                },
+                contents_ensure_dir_and_put_file=fail_write,
+            ),
+        )
+        try:
+            for req_id, tool, exp_fp in (
+                ("req-fail-gcp", "inject_gcp_token", "sha256:gcpfail123456"),
+                (
+                    "req-fail-gh",
+                    "inject_github_token",
+                    "sha256:ghfail1234567",
+                ),
+            ):
+                resp, _ = app2.handle_tool_call(
+                    1,
+                    tool,
+                    {"runtime_id": "runtimes/1"},
+                    req_id,
+                    None,
+                    10,
+                )
+                assert resp is not None
+                self.assertTrue(resp["result"]["isError"])
+                entries = app2.audit.query(request_id=req_id, limit=10)[
+                    "entries"
+                ]
+                completed = [e for e in entries if e["phase"] == "completed"]
+                self.assertEqual(len(completed), 1)
+                self.assertEqual(
+                    completed[0]["summary"]["token_fingerprint"], exp_fp
+                )
+                self.assertEqual(
+                    completed[0]["summary"]["expires_at"],
+                    "2026-12-29T11:00:00Z",
+                )
+            with open(
+                os.path.join(self._tmp.name, "audit.jsonl"), encoding="utf-8"
+            ) as fh:
+                audit_text = fh.read()
+            self.assertNotIn("ya29.RAW-FAIL-GCP", audit_text)
+            self.assertNotIn("ghs_RAW-FAIL-GH", audit_text)
+        finally:
+            app2.audit.close()

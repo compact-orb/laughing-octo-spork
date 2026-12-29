@@ -10,9 +10,8 @@ import socket
 import ssl
 import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
+from dataclasses import dataclass
 from typing import Any, Callable
 
 from .config import BrokerError, ColabAdcConfig
@@ -210,6 +209,17 @@ class _SseFrameEmitter:
         )
 
 
+@dataclass
+class _RefreshFlight:
+    """In-flight OAuth2 refresh outcome shared with coalesced waiters."""
+
+    event: threading.Event
+    token: str | None = None
+    error_class: str | None = None
+    error_message: str | None = None
+    http_status: int | None = None
+
+
 class UpstreamColabClient:
     """Thread-safe Streamable HTTP client for Google Colab MCP."""
 
@@ -229,7 +239,7 @@ class UpstreamColabClient:
         self._timeout_s = timeout_s
         self._clock = clock
         self._token_lock = threading.Lock()
-        self._refresh_event: threading.Event | None = None
+        self._refresh_flight: _RefreshFlight | None = None
         self._access_token: str = ""
         self._expires_at: float = 0.0
 
@@ -242,26 +252,47 @@ class UpstreamColabClient:
                 "refresh_token": self._adc.refresh_token,
             }
         ).encode("utf-8")
-        req = urllib.request.Request(
-            self._token_url,
-            data=body,
-            headers={"Content-Type": "application/x-www-form-urlencoded"},
-            method="POST",
+        conn, path = open_connection(
+            self._token_url, 30, scheme_error_class="auth_error"
         )
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                raw = resp.read(MAX_TOKEN_RESPONSE_BYTES)
-            data = json.loads(raw.decode("utf-8"))
+            conn.request(
+                "POST",
+                path,
+                body=body,
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+            )
+            resp = conn.getresponse()
+            raw = resp.read(MAX_TOKEN_RESPONSE_BYTES)
+            status = resp.status
         except (
-            urllib.error.HTTPError,
-            urllib.error.URLError,
+            socket.timeout,
+            TimeoutError,
             OSError,
+            http.client.HTTPException,
         ) as exc:
             msg = self._scrubber.scrub_text(str(exc))
             raise BrokerError(
                 "auth_error",
                 f"ADC refresh failed (re-authenticate colab_adc.json): {msg}",
             ) from exc
+        finally:
+            conn.close()
+        if status != 200:
+            err_body = self._scrubber.scrub_text(
+                raw.decode("utf-8", errors="replace").strip()[:300]
+            )
+            detail = (
+                f"HTTP {status}: {err_body}" if err_body else f"HTTP {status}"
+            )
+            raise BrokerError(
+                "auth_error",
+                "ADC refresh failed (re-authenticate colab_adc.json): "
+                f"{detail}",
+                status,
+            )
+        try:
+            data = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise BrokerError(
                 "auth_error",
@@ -300,36 +331,52 @@ class UpstreamColabClient:
                 self._expires_at = 0.0
 
     def get_access_token(self) -> str:
-        while True:
+        with self._token_lock:
+            now = self._clock()
+            if (
+                self._access_token
+                and now < (self._expires_at - TOKEN_SKEW_S)
+            ):
+                return self._access_token
+            if self._refresh_flight is not None:
+                flight = self._refresh_flight
+                is_leader = False
+            else:
+                flight = _RefreshFlight(event=threading.Event())
+                self._refresh_flight = flight
+                is_leader = True
+        if not is_leader:
+            flight.event.wait()
+            if flight.token is not None:
+                return flight.token
+            raise BrokerError(
+                flight.error_class or "auth_error",
+                flight.error_message or "ADC refresh failed",
+                flight.http_status,
+            )
+        try:
+            token, expires_in = self._fetch_access_token()
+            self._scrubber.register_secret(token)
             with self._token_lock:
-                now = self._clock()
-                if (
-                    self._access_token
-                    and now < (self._expires_at - TOKEN_SKEW_S)
-                ):
-                    return self._access_token
-                if self._refresh_event is not None:
-                    wait_event = self._refresh_event
-                    is_leader = False
-                else:
-                    wait_event = threading.Event()
-                    self._refresh_event = wait_event
-                    is_leader = True
-            if not is_leader:
-                wait_event.wait()
-                continue
-            try:
-                token, expires_in = self._fetch_access_token()
-                self._scrubber.register_secret(token)
-                with self._token_lock:
-                    self._access_token = token
-                    self._expires_at = self._clock() + expires_in
-                return token
-            finally:
-                with self._token_lock:
-                    if self._refresh_event is wait_event:
-                        self._refresh_event = None
-                wait_event.set()
+                self._access_token = token
+                self._expires_at = self._clock() + expires_in
+            flight.token = token
+            return token
+        except BrokerError as exc:
+            flight.error_class = exc.error_class
+            flight.error_message = exc.message
+            flight.http_status = exc.http_status
+            raise
+        except Exception as exc:
+            msg = self._scrubber.scrub_text(str(exc))
+            flight.error_class = "auth_error"
+            flight.error_message = f"ADC refresh failed: {msg}"
+            raise
+        finally:
+            with self._token_lock:
+                if self._refresh_flight is flight:
+                    self._refresh_flight = None
+            flight.event.set()
 
     def forward_jsonrpc(
         self,
@@ -371,6 +418,7 @@ class UpstreamColabClient:
                 if resp.status == 401:
                     self._invalidate_access_token(token)
                     if attempt == 0:
+                        resp.read(2048)
                         resp.close()
                         continue
 

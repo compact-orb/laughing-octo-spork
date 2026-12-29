@@ -118,11 +118,23 @@ def _parse_xml_error(
     message = ""
     try:
         root = ET.fromstring(raw)
-        code = (root.findtext(".//Code") or "").strip()
-        message = (root.findtext(".//Message") or "").strip()
+        for elem in root.iter():
+            tag = _strip_ns(elem.tag)
+            if tag == "Code" and not code and elem.text:
+                code = elem.text.strip()
+            elif tag == "Message" and not message and elem.text:
+                message = elem.text.strip()
     except ET.ParseError:
         pass
-    err_class = _XML_ERROR_MAP.get(code, "upstream_error")
+    message = scrubber.scrub_text(message)[:300]
+    err_class = _XML_ERROR_MAP.get(code)
+    if err_class is None:
+        if status == 429:
+            err_class = "quota_exceeded"
+        elif status == 504:
+            err_class = "upstream_timeout"
+        else:
+            err_class = "upstream_error"
     hint = _XML_ERROR_HINTS.get(code)
     if code:
         detail = f"S3 HTTP {status} {code}: {message}"

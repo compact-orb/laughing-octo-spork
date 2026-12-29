@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import http.client
+import http.server
 import json
 import socket
 import unittest
@@ -9,6 +11,7 @@ from unittest import mock
 
 from colab_mcp import contents_api
 from colab_mcp.config import BrokerError
+from colab_mcp.http_transport import open_host_connection
 from colab_mcp.scrub import SecretScrubber
 from tests.helpers import FakeUpstreamServer
 
@@ -115,3 +118,199 @@ class TestContentsApi(unittest.TestCase):
             contents_api.READ_TIMEOUT_S
         )
         fake_conn.close.assert_called_once()
+
+    def test_ensure_dir_and_put_file_warm_single_request_and_conn(
+        self,
+    ) -> None:
+        sc = SecretScrubber()
+        with FakeUpstreamServer() as srv:
+            srv.add_json_route(
+                "PUT", "/api/contents/content/.colab-broker/gcp-token", 201, {}
+            )
+            with mock.patch(
+                "colab_mcp.contents_api.open_host_connection",
+                wraps=open_host_connection,
+            ) as open_spy:
+                verified = contents_api.ensure_dir_and_put_file(
+                    srv.url,
+                    "ptok-warm",
+                    "content/.colab-broker",
+                    "content/.colab-broker/gcp-token",
+                    "ya29.warm-tok",
+                    sc,
+                )
+            self.assertFalse(verified)
+            self.assertEqual(open_spy.call_count, 1)
+            self.assertEqual(len(srv.requests), 1)
+            self.assertEqual(
+                srv.requests[0][1],
+                "/api/contents/content/.colab-broker/gcp-token",
+            )
+
+    def test_ensure_dir_and_put_file_cold_404_reuses_connection(self) -> None:
+        sc = SecretScrubber()
+        dir_created = [False]
+        client_ports: list[int] = []
+
+        with FakeUpstreamServer() as srv:
+            def _put_file(
+                req: http.server.BaseHTTPRequestHandler, _raw: bytes
+            ) -> None:
+                client_ports.append(req.client_address[1])
+                status = 201 if dir_created[0] else 404
+                body = b"{}"
+                req.send_response(status)
+                req.send_header("Content-Type", "application/json")
+                req.send_header("Content-Length", str(len(body)))
+                req.end_headers()
+                req.wfile.write(body)
+
+            def _put_dir(
+                req: http.server.BaseHTTPRequestHandler, _raw: bytes
+            ) -> None:
+                client_ports.append(req.client_address[1])
+                dir_created[0] = True
+                body = b"{}"
+                req.send_response(201)
+                req.send_header("Content-Type", "application/json")
+                req.send_header("Content-Length", str(len(body)))
+                req.end_headers()
+                req.wfile.write(body)
+
+            srv.add_route(
+                "PUT",
+                "/api/contents/content/.colab-broker/gcp-token",
+                _put_file,
+            )
+            srv.add_route(
+                "PUT", "/api/contents/content/.colab-broker", _put_dir
+            )
+            with mock.patch(
+                "colab_mcp.contents_api.open_host_connection",
+                wraps=open_host_connection,
+            ) as open_spy:
+                verified = contents_api.ensure_dir_and_put_file(
+                    srv.url,
+                    "ptok-cold",
+                    "content/.colab-broker",
+                    "content/.colab-broker/gcp-token",
+                    "ya29.cold-tok",
+                    sc,
+                )
+            self.assertFalse(verified)
+            self.assertEqual(open_spy.call_count, 1)
+            self.assertEqual(len(srv.requests), 3)
+            self.assertEqual(len(set(client_ports)), 1)
+
+    def test_ensure_dir_and_put_file_reconnects_on_close_and_reset(
+        self,
+    ) -> None:
+        sc = SecretScrubber()
+        dir_created = [False]
+        with FakeUpstreamServer() as srv:
+            def _put_file(
+                req: http.server.BaseHTTPRequestHandler, _raw: bytes
+            ) -> None:
+                status = 201 if dir_created[0] else 404
+                body = b"{}"
+                req.send_response(status)
+                req.send_header("Content-Type", "application/json")
+                req.send_header("Content-Length", str(len(body)))
+                req.send_header("Connection", "close")
+                req.end_headers()
+                req.wfile.write(body)
+
+            def _put_dir(
+                req: http.server.BaseHTTPRequestHandler, _raw: bytes
+            ) -> None:
+                dir_created[0] = True
+                body = b"{}"
+                req.send_response(201)
+                req.send_header("Content-Type", "application/json")
+                req.send_header("Content-Length", str(len(body)))
+                req.send_header("Connection", "close")
+                req.end_headers()
+                req.wfile.write(body)
+
+            srv.add_route(
+                "PUT",
+                "/api/contents/content/.colab-broker/github-token",
+                _put_file,
+            )
+            srv.add_route(
+                "PUT", "/api/contents/content/.colab-broker", _put_dir
+            )
+            with mock.patch(
+                "colab_mcp.contents_api.open_host_connection",
+                wraps=open_host_connection,
+            ) as open_spy:
+                verified = contents_api.ensure_dir_and_put_file(
+                    srv.url,
+                    "ptok-close",
+                    "content/.colab-broker",
+                    "content/.colab-broker/github-token",
+                    "ghs_tok_close",
+                    sc,
+                )
+            self.assertFalse(verified)
+            self.assertEqual(open_spy.call_count, 3)
+
+        # Simulate silent socket reset between keep-alive requests.
+        c1 = mock.MagicMock()
+        c2 = mock.MagicMock()
+        r1 = mock.MagicMock(status=404, will_close=False)
+        r1.read.return_value = b"{}"
+        r2 = mock.MagicMock(status=201, will_close=False)
+        r2.read.return_value = b"{}"
+        r3 = mock.MagicMock(status=201, will_close=False)
+        r3.read.return_value = b"{}"
+        c1.getresponse.side_effect = [
+            r1,
+            http.client.RemoteDisconnected("closed"),
+        ]
+        c2.getresponse.side_effect = [r2, r3]
+        with mock.patch(
+            "colab_mcp.contents_api.open_host_connection",
+            side_effect=[c1, c2],
+        ):
+            verified2 = contents_api.ensure_dir_and_put_file(
+                "http://127.0.0.1:9999",
+                "ptok-reset",
+                "content/.colab-broker",
+                "content/.colab-broker/gcp-token",
+                "ya29.reset-tok",
+                sc,
+            )
+        self.assertFalse(verified2)
+        c1.close.assert_called()
+        c2.close.assert_called()
+
+    def test_ensure_dir_and_put_file_dead_runtime_404_scrubs_secrets(
+        self,
+    ) -> None:
+        sc = SecretScrubber()
+        with FakeUpstreamServer() as srv:
+            srv.add_json_route(
+                "PUT",
+                "/api/contents/content/.colab-broker/gcp-token",
+                404,
+                {"err": "ya29.dead-secret"},
+            )
+            srv.add_json_route(
+                "PUT",
+                "/api/contents/content/.colab-broker",
+                404,
+                {"err": "ptok-dead-secret"},
+            )
+            with self.assertRaises(BrokerError) as ctx:
+                contents_api.ensure_dir_and_put_file(
+                    srv.url,
+                    "ptok-dead-secret",
+                    "content/.colab-broker",
+                    "content/.colab-broker/gcp-token",
+                    "ya29.dead-secret",
+                    sc,
+                )
+        self.assertEqual(ctx.exception.error_class, "runtime_not_found")
+        self.assertNotIn("ya29.dead-secret", ctx.exception.message)
+        self.assertNotIn("ptok-dead-secret", ctx.exception.message)
