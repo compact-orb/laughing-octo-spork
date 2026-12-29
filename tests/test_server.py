@@ -1715,4 +1715,3 @@ class TestServer(unittest.TestCase):
             release.set()
             app.audit.close()
             app.upstream.close()
-

@@ -1487,4 +1487,3 @@ class TestUpstreamColab(unittest.TestCase):
                 self.assertEqual(unraisable, [])
             finally:
                 sys.unraisablehook = orig_hook
-
