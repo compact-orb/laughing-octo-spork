@@ -9,7 +9,7 @@ import json
 import socket
 import unittest
 import urllib.parse
-from typing import Any
+from typing import Any, cast
 from unittest import mock
 
 from cryptography.hazmat.primitives import serialization
@@ -156,19 +156,6 @@ class TestProviders(unittest.TestCase):
                     )
                 self.assertEqual(ctx.exception.error_class, cls)
 
-            def _raw_handler(
-                payload: bytes,
-            ) -> Any:
-                def _h(
-                    req: http.server.BaseHTTPRequestHandler, _raw: bytes
-                ) -> None:
-                    req.send_response(200)
-                    req.send_header("Content-Length", str(len(payload)))
-                    req.end_headers()
-                    req.wfile.write(payload)
-
-                return _h
-
             for bad_body in (
                 b"{not-json",
                 b"\xff\xfe",
@@ -183,7 +170,7 @@ class TestProviders(unittest.TestCase):
                 b'{"access_token": "ya29.ok", "expires_in": 86401}',
                 b'{"access_token": "ya29.ok", "expires_in": 10000000000000000}',
             ):
-                srv.add_route("POST", "/token", _raw_handler(bad_body))
+                srv.add_raw_route("POST", "/token", 200, bad_body)
                 with self.assertRaises(BrokerError) as b_ctx:
                     gcp.mint_token(
                         cfg,
@@ -197,6 +184,15 @@ class TestProviders(unittest.TestCase):
         self.assertEqual(
             github.validate_permissions(None)["workflows"], "write"
         )
+        self.assertEqual(
+            github.validate_permissions(
+                {"contents": "read", "metadata": "read"}
+            ),
+            {"contents": "read", "metadata": "read"},
+        )
+        with self.assertRaises(BrokerError) as empty_ctx:
+            github.validate_permissions({})
+        self.assertEqual(empty_ctx.exception.error_class, "policy_rejected")
         for bad in (
             {"administration": "read"},
             {"secrets": "write"},
@@ -301,17 +297,7 @@ class TestProviders(unittest.TestCase):
                 b'{"expires_at": "2026-12-29T10:00:00Z"}',
                 b'{"token": "ghs_123", "repositories": "not-a-list"}',
             ):
-                def _raw(
-                    req: http.server.BaseHTTPRequestHandler,
-                    _body: bytes,
-                    b: bytes = bad_body,
-                ) -> None:
-                    req.send_response(201)
-                    req.send_header("Content-Length", str(len(b)))
-                    req.end_headers()
-                    req.wfile.write(b)
-
-                srv.add_route("POST", path, _raw)
+                srv.add_raw_route("POST", path, 201, bad_body)
                 with self.assertRaises(BrokerError) as b_ctx:
                     github.mint_token(cfg, self.scrubber, api_base=srv.url)
                 self.assertEqual(b_ctx.exception.error_class, "upstream_error")
@@ -355,26 +341,19 @@ class TestProviders(unittest.TestCase):
     def test_bunny_list_and_xml_errors(self) -> None:
         cfg = self._s3_cfg()
         with FakeUpstreamServer() as srv:
-            def _ok(
-                req: http.server.BaseHTTPRequestHandler, _raw: bytes
-            ) -> None:
-                xml = (
-                    b'<?xml version="1.0" encoding="UTF-8"?>'
-                    b'<ListBucketResult xmlns="http://s3.amazonaws.com/doc/">'
-                    b"<Contents><Key>a.txt</Key><Size>12</Size>"
-                    b'<ETag>"abc"</ETag>'
-                    b"<LastModified>2026-12-29T00:00:00Z</LastModified>"
-                    b"</Contents>"
-                    b"<NextContinuationToken>tok2</NextContinuationToken>"
-                    b"</ListBucketResult>"
-                )
-                req.send_response(200)
-                req.send_header("Content-Type", "application/xml")
-                req.send_header("Content-Length", str(len(xml)))
-                req.end_headers()
-                req.wfile.write(xml)
-
-            srv.add_route("GET", "/my-zone", _ok)
+            xml_ok = (
+                b'<?xml version="1.0" encoding="UTF-8"?>'
+                b'<ListBucketResult xmlns="http://s3.amazonaws.com/doc/">'
+                b"<Contents><Key>a.txt</Key><Size>12</Size>"
+                b'<ETag>"abc"</ETag>'
+                b"<LastModified>2026-12-29T00:00:00Z</LastModified>"
+                b"</Contents>"
+                b"<NextContinuationToken>tok2</NextContinuationToken>"
+                b"</ListBucketResult>"
+            )
+            srv.add_raw_route(
+                "GET", "/my-zone", 200, xml_ok, "application/xml"
+            )
             res = bunny_s3.list_objects(
                 cfg,
                 self.scrubber,
@@ -396,22 +375,13 @@ class TestProviders(unittest.TestCase):
                 (403, "AccessDenied", "policy_rejected"),
                 (429, "SlowDown", "quota_exceeded"),
             ):
-                def _err(
-                    req: http.server.BaseHTTPRequestHandler,
-                    _raw: bytes,
-                    c: int = code,
-                    xc: str = xml_code,
-                ) -> None:
-                    xml = (
-                        f"<Error><Code>{xc}</Code><Message>m</Message></Error>"
-                    ).encode()
-                    req.send_response(c)
-                    req.send_header("Content-Type", "application/xml")
-                    req.send_header("Content-Length", str(len(xml)))
-                    req.end_headers()
-                    req.wfile.write(xml)
-
-                srv.add_route("GET", "/my-zone", _err)
+                err_xml = (
+                    f"<Error><Code>{xml_code}</Code><Message>m</Message>"
+                    "</Error>"
+                ).encode()
+                srv.add_raw_route(
+                    "GET", "/my-zone", code, err_xml, "application/xml"
+                )
                 with self.assertRaises(BrokerError) as ctx:
                     bunny_s3.list_objects(
                         cfg, self.scrubber, endpoint_override=srv.url
@@ -424,27 +394,31 @@ class TestProviders(unittest.TestCase):
                 b"<ListBucketResult><Contents><Key>a</Key>"
                 b"<Size>NaN</Size></Contents></ListBucketResult>",
             ):
-                def _bad(
-                    req: http.server.BaseHTTPRequestHandler,
-                    _raw: bytes,
-                    b: bytes = bad_xml,
-                ) -> None:
-                    req.send_response(200)
-                    req.send_header("Content-Length", str(len(b)))
-                    req.end_headers()
-                    req.wfile.write(b)
-
-                srv.add_route("GET", "/my-zone", _bad)
+                srv.add_raw_route("GET", "/my-zone", 200, bad_xml)
                 with self.assertRaises(BrokerError) as x_ctx:
                     bunny_s3.list_objects(
                         cfg, self.scrubber, endpoint_override=srv.url
                     )
                 self.assertEqual(x_ctx.exception.error_class, "upstream_error")
 
-            with self.assertRaises(BrokerError):
-                bunny_s3.list_objects(
-                    cfg, self.scrubber, limit=101, endpoint_override=srv.url
+            for bad_limit in (101, True, cast(Any, "5")):
+                with self.assertRaises(BrokerError) as lim_ctx:
+                    bunny_s3.list_objects(
+                        cfg,
+                        self.scrubber,
+                        limit=bad_limit,
+                        endpoint_override=srv.url,
+                    )
+                self.assertEqual(
+                    lim_ctx.exception.error_class, "policy_rejected"
                 )
+
+            with self.assertRaises(BrokerError) as ftp_ctx:
+                bunny_s3.list_objects(
+                    cfg, self.scrubber, endpoint_override="ftp://s3.local"
+                )
+            self.assertEqual(ftp_ctx.exception.error_class, "upstream_error")
+            self.assertIn("unsupported scheme", ftp_ctx.exception.message)
 
         self.scrubber.register_secret("s3-secret-leak")
         fake_conn = mock.MagicMock()
@@ -506,20 +480,11 @@ class TestProviders(unittest.TestCase):
         secret_val = "s3-super-secret-value-123"
         self.scrubber.register_secret(secret_val)
         with FakeUpstreamServer() as srv:
-            def _err(
-                req: http.server.BaseHTTPRequestHandler, _raw: bytes
-            ) -> None:
-                xml = (
-                    f"<Error><Code>AccessDenied</Code>"
-                    f"<Message>leaked {secret_val}</Message></Error>"
-                ).encode("utf-8")
-                req.send_response(403)
-                req.send_header("Content-Type", "application/xml")
-                req.send_header("Content-Length", str(len(xml)))
-                req.end_headers()
-                req.wfile.write(xml)
-
-            srv.add_route("GET", "/my-zone", _err)
+            xml = (
+                f"<Error><Code>AccessDenied</Code>"
+                f"<Message>leaked {secret_val}</Message></Error>"
+            ).encode("utf-8")
+            srv.add_raw_route("GET", "/my-zone", 403, xml, "application/xml")
             with self.assertRaises(BrokerError) as ctx:
                 bunny_s3.list_objects(
                     cfg, self.scrubber, endpoint_override=srv.url
@@ -527,96 +492,6 @@ class TestProviders(unittest.TestCase):
             self.assertEqual(ctx.exception.error_class, "policy_rejected")
             self.assertNotIn(secret_val, ctx.exception.message)
             self.assertIn("[REDACTED]", ctx.exception.message)
-
-    def test_unsupported_schemes_rejected_across_providers(self) -> None:
-        gcp_cfg = self._gcp_cfg()
-        gh_cfg = self._github_cfg()
-        s3_cfg = self._s3_cfg()
-        with self.assertRaises(BrokerError) as gcp_ctx:
-            gcp.mint_token(
-                gcp_cfg, self.scrubber, token_uri_override="ftp://example.com"
-            )
-        self.assertIn("unsupported scheme", gcp_ctx.exception.message)
-
-        with self.assertRaises(BrokerError) as gh_ctx:
-            github.mint_token(gh_cfg, self.scrubber, api_base="ftp://gh.local")
-        self.assertIn("unsupported scheme", gh_ctx.exception.message)
-
-        with self.assertRaises(BrokerError) as s3_ctx:
-            bunny_s3.list_objects(
-                s3_cfg, self.scrubber, endpoint_override="ftp://s3.local"
-            )
-        self.assertEqual(s3_ctx.exception.error_class, "upstream_error")
-        self.assertIn("unsupported scheme", s3_ctx.exception.message)
-
-    def test_non_dict_json_and_non_numeric_fields_raise_broker_error(
-        self,
-    ) -> None:
-        gcp_cfg = self._gcp_cfg()
-        gh_cfg = self._github_cfg()
-        s3_cfg = self._s3_cfg()
-        with FakeUpstreamServer() as srv:
-            def _send_list(
-                req: http.server.BaseHTTPRequestHandler, _raw: bytes
-            ) -> None:
-                body = b'["not", "an", "object"]'
-                req.send_response(200)
-                req.send_header("Content-Type", "application/json")
-                req.send_header("Content-Length", str(len(body)))
-                req.end_headers()
-                req.wfile.write(body)
-
-            srv.add_route("POST", "/gcp-list", _send_list)
-            with self.assertRaises(BrokerError) as ctx:
-                gcp.mint_token(
-                    gcp_cfg,
-                    self.scrubber,
-                    token_uri_override=f"{srv.url}/gcp-list",
-                )
-            self.assertEqual(ctx.exception.error_class, "upstream_error")
-
-            srv.add_route(
-                "POST", "/app/installations/67890/access_tokens", _send_list
-            )
-            with self.assertRaises(BrokerError) as ctx:
-                github.mint_token(gh_cfg, self.scrubber, api_base=srv.url)
-            self.assertEqual(ctx.exception.error_class, "upstream_error")
-
-            for bad_exp in ("not-a-number", True):
-                srv.add_json_route(
-                    "POST",
-                    "/gcp-bad-exp",
-                    200,
-                    {"access_token": "ya29.tok", "expires_in": bad_exp},
-                )
-                with self.assertRaises(BrokerError) as ctx:
-                    gcp.mint_token(
-                        gcp_cfg,
-                        self.scrubber,
-                        token_uri_override=f"{srv.url}/gcp-bad-exp",
-                    )
-                self.assertEqual(ctx.exception.error_class, "upstream_error")
-
-            def _bad_size(
-                req: http.server.BaseHTTPRequestHandler, _raw: bytes
-            ) -> None:
-                xml = (
-                    b"<ListBucketResult>"
-                    b"<Contents><Key>a.txt</Key><Size>NaN</Size></Contents>"
-                    b"</ListBucketResult>"
-                )
-                req.send_response(200)
-                req.send_header("Content-Type", "application/xml")
-                req.send_header("Content-Length", str(len(xml)))
-                req.end_headers()
-                req.wfile.write(xml)
-
-            srv.add_route("GET", "/my-zone", _bad_size)
-            with self.assertRaises(BrokerError) as ctx:
-                bunny_s3.list_objects(
-                    s3_cfg, self.scrubber, endpoint_override=srv.url
-                )
-            self.assertEqual(ctx.exception.error_class, "upstream_error")
 
     def test_rsa_key_caching_preparsed_and_error_wrapping(self) -> None:
         _common._load_rsa_private_key_cached.cache_clear()
@@ -734,6 +609,28 @@ class TestProviders(unittest.TestCase):
             self.assertEqual(e_raw.error_class, expected_cls)
             self.assertEqual(e_raw.message, f"S3 HTTP {status}")
 
+        # Empty <Message> omits ": " both with and without a hint.
+        e_empty_hint = bunny_s3._parse_xml_error(
+            b"<Error><Code>AccessDenied</Code><Message></Message></Error>",
+            403,
+            sc,
+        )
+        self.assertEqual(e_empty_hint.error_class, "policy_rejected")
+        self.assertEqual(
+            e_empty_hint.message,
+            f"S3 HTTP 403 AccessDenied "
+            f"({bunny_s3._XML_ERROR_HINTS['AccessDenied']})",
+        )
+        self.assertNotIn(": ", e_empty_hint.message)
+
+        e_empty_plain = bunny_s3._parse_xml_error(
+            b"<Error><Code>InternalError</Code><Message></Message></Error>",
+            500,
+            sc,
+        )
+        self.assertEqual(e_empty_plain.error_class, "upstream_error")
+        self.assertEqual(e_empty_plain.message, "S3 HTTP 500 InternalError")
+
         # Explicit XML <Code> keeps priority over HTTP 429 status fallback.
         e_prio = bunny_s3._parse_xml_error(
             b"<Error><Code>AccessDenied</Code><Message>m</Message></Error>",
@@ -746,16 +643,7 @@ class TestProviders(unittest.TestCase):
         from colab_mcp.providers._common import http_request
 
         with FakeUpstreamServer() as srv:
-            def _big(
-                req: http.server.BaseHTTPRequestHandler, _raw: bytes
-            ) -> None:
-                body = b"x" * 512
-                req.send_response(200)
-                req.send_header("Content-Length", str(len(body)))
-                req.end_headers()
-                req.wfile.write(body)
-
-            srv.add_route("GET", "/big", _big)
+            srv.add_raw_route("GET", "/big", 200, b"x" * 512)
             with self.assertRaises(BrokerError) as ctx:
                 http_request(
                     "GET",

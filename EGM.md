@@ -49,9 +49,16 @@ return `auth_error` when called.
 ## MCP Wire Contract
 
 - Streamable HTTP (`POST /mcp`), JSON-RPC `2.0`, protocol `2025-03-26`.
-- `GET /mcp` returns `405` (`Allow: POST, DELETE`); `DELETE /mcp` returns `204`;
-  `notifications/initialized` returns HTTP `202`, while unrecognized methods
-  return JSON-RPC `-32601` on HTTP `200`.
+- `POST /mcp` enforces `MAX_POST_BODY_BYTES = 1024 * 1024` (HTTP `413` with
+  `-32700`), decodes `Transfer-Encoding: chunked` via `ChunkedDecoder`, returns
+  HTTP `400` with `-32700` on missing/invalid `Content-Length`, malformed
+  chunked framing, or invalid JSON, and HTTP `400` with `-32600` on non-object
+  or non-`2.0` JSON-RPC payloads.
+- `GET /mcp` returns `405` (`Allow: POST, DELETE`); `DELETE /mcp` returns
+  `204`; unknown routes return `404`; any `notifications/*` or `id`-less
+  request returns HTTP `202`; unrecognized methods return JSON-RPC `-32601`,
+  schema/argument errors return `-32602`, and `tools/list` failures return
+  `-32603` on HTTP `200`.
 - `GET /healthz` returns `200` when Colab ADC is configured, the audit log is
   writable, and live `audit_degraded` is `false`; otherwise `503` (recovers to
   `200` once a subsequent audit write succeeds).

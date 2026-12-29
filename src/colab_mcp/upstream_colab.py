@@ -572,9 +572,14 @@ class UpstreamColabClient:
                     err_raw = resp.read(2048).decode(
                         "utf-8", errors="replace"
                     )
-                    msg = self._scrubber.scrub_text(
-                        err_raw.strip() or f"HTTP {resp.status}"
-                    )
+                    detail = err_raw.strip()
+                    if not detail:
+                        detail = (
+                            "HTTP 401 (check colab_adc.json)"
+                            if resp.status == 401
+                            else f"HTTP {resp.status}"
+                        )
+                    msg = self._scrubber.scrub_text(detail)
                     raise map_http_error(resp.status, msg)
 
                 if "text/event-stream" in ctype and on_sse_event is not None:

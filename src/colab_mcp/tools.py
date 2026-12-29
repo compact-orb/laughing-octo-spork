@@ -280,8 +280,9 @@ CUSTOM_TOOL_SPECS: tuple[ToolSpec, ...] = (
                 "runtime_id": {
                     "type": "string",
                     "description": (
-                        "Target Colab runtime resource name from get_runtime "
-                        "or create_runtime."
+                        "Target Colab runtime resource name in runtimes/{id} "
+                        "format from list_runtimes, get_runtime, or "
+                        "create_runtime."
                     ),
                 }
             },
@@ -310,16 +311,18 @@ CUSTOM_TOOL_SPECS: tuple[ToolSpec, ...] = (
                 "runtime_id": {
                     "type": "string",
                     "description": (
-                        "Target Colab runtime resource name from get_runtime "
-                        "or create_runtime."
+                        "Target Colab runtime resource name in runtimes/{id} "
+                        "format from list_runtimes, get_runtime, or "
+                        "create_runtime."
                     ),
                 },
                 "repositories": {
                     "type": "array",
                     "items": {"type": "string"},
                     "description": (
-                        "Optional repository names to scope the installation "
-                        "token; omit to include all installed repositories."
+                        "Optional bare repository names (without an owner/ "
+                        "prefix) to scope the installation token; omit to "
+                        "include all installed repositories."
                     ),
                 },
                 "permissions": {

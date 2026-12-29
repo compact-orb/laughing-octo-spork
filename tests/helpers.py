@@ -41,7 +41,8 @@ def cached_rsa_keypair_pem() -> tuple[str, str]:
 class FakeUpstreamServer:
     """Loopback HTTP server bound to ephemeral port 0 for mocked tests."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, keep_alive: bool = False) -> None:
+        self._keep_alive = keep_alive
         self._routes: dict[tuple[str, str], RouteHandler] = {}
         self.requests: list[tuple[str, str, dict[str, str], bytes]] = []
         self._lock = threading.Lock()
@@ -65,6 +66,36 @@ class FakeUpstreamServer:
     ) -> None:
         self._routes[(method.upper(), path)] = handler
 
+    def add_raw_route(
+        self,
+        method: str,
+        path: str,
+        status: int,
+        body: bytes,
+        content_type: str | None = None,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        keep_alive = self._keep_alive
+        hdrs = dict(extra_headers or {})
+        has_conn = any(k.lower() == "connection" for k in hdrs)
+
+        def _handler(
+            req: http.server.BaseHTTPRequestHandler, _raw: bytes
+        ) -> None:
+            req.send_response(status)
+            if content_type is not None:
+                req.send_header("Content-Type", content_type)
+            req.send_header("Content-Length", str(len(body)))
+            if not keep_alive and not has_conn:
+                req.send_header("Connection", "close")
+            for k, v in hdrs.items():
+                req.send_header(k, v)
+            req.end_headers()
+            if body:
+                req.wfile.write(body)
+
+        self.add_route(method, path, _handler)
+
     def add_json_route(
         self,
         method: str,
@@ -74,19 +105,14 @@ class FakeUpstreamServer:
         extra_headers: dict[str, str] | None = None,
     ) -> None:
         body = json.dumps(payload).encode("utf-8")
-
-        def _handler(
-            req: http.server.BaseHTTPRequestHandler, _raw: bytes
-        ) -> None:
-            req.send_response(status)
-            req.send_header("Content-Type", "application/json")
-            req.send_header("Content-Length", str(len(body)))
-            for k, v in (extra_headers or {}).items():
-                req.send_header(k, v)
-            req.end_headers()
-            req.wfile.write(body)
-
-        self.add_route(method, path, _handler)
+        self.add_raw_route(
+            method,
+            path,
+            status,
+            body,
+            content_type="application/json",
+            extra_headers=extra_headers,
+        )
 
     def __enter__(self) -> "FakeUpstreamServer":
         outer = self
@@ -97,6 +123,8 @@ class FakeUpstreamServer:
 
             def setup(self) -> None:
                 super().setup()
+                if not outer._keep_alive:
+                    self.close_connection = True
                 with outer._lock:
                     outer._active_socks.add(self.connection)
 
@@ -123,6 +151,8 @@ class FakeUpstreamServer:
                 if handler is None:
                     self.send_response(404)
                     self.send_header("Content-Length", "0")
+                    if not outer._keep_alive:
+                        self.send_header("Connection", "close")
                     self.end_headers()
                     return
                 handler(self, body)

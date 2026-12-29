@@ -56,7 +56,8 @@ run_lint() {
 }
 
 run_tests() {
-    PYTHONPATH=src python3 -m unittest discover \
+    echo "==> Running unittest"
+    PYTHONPATH=src python3 -W error::ResourceWarning -m unittest discover \
         --pattern "test_*.py" \
         --start-directory tests \
         --verbose

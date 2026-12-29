@@ -152,7 +152,7 @@ class TestContentsApi(unittest.TestCase):
         dir_created = [False]
         client_ports: list[int] = []
 
-        with FakeUpstreamServer() as srv:
+        with FakeUpstreamServer(keep_alive=True) as srv:
             def _put_file(
                 req: http.server.BaseHTTPRequestHandler, _raw: bytes
             ) -> None:

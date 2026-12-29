@@ -122,7 +122,9 @@ jobs:
 
       - name: Run Broker Unit Tests
         run: |
-          "${RUNNER_TEMP}/test-venv/bin/python" -m unittest discover \
+          "${RUNNER_TEMP}/test-venv/bin/python" \
+            -W error::ResourceWarning \
+            -m unittest discover \
             --pattern "test_*.py" \
             --start-directory tests \
             --verbose
