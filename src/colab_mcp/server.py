@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
-import concurrent.futures
 import http.client
 import http.server
 import json
+import queue
 import signal
 import socket
 import sys
 import threading
+import time
 import uuid
 from typing import Any
 
@@ -85,7 +86,7 @@ def resolve_address_family(host: str, port: int) -> socket.AddressFamily:
 
 
 class BoundedThreadingHTTPServer(http.server.HTTPServer):
-    """HTTPServer dispatching accepted sockets to a bounded thread pool."""
+    """HTTPServer dispatching accepted sockets to bounded daemon workers."""
 
     allow_reuse_address = True
 
@@ -102,42 +103,78 @@ class BoundedThreadingHTTPServer(http.server.HTTPServer):
         self.address_family = resolve_address_family(
             server_address[0], server_address[1]
         )
+        self._max_workers = max_workers
         self._shutdown_grace_s = shutdown_grace_s
-        self._executor = concurrent.futures.ThreadPoolExecutor(
-            max_workers=max_workers
-        )
+        self._queue: queue.Queue[
+            tuple[socket.socket | tuple[bytes, socket.socket], Any] | None
+        ] = queue.Queue()
         self._queue_sem = threading.BoundedSemaphore(max_pending)
         self._active_lock = threading.Lock()
-        self._active_futures: dict[
-            concurrent.futures.Future[None],
-            socket.socket | tuple[bytes, socket.socket],
-        ] = {}
+        self._active_cond = threading.Condition(self._active_lock)
+        self._active_requests: set[
+            socket.socket | tuple[bytes, socket.socket]
+        ] = set()
         self._closing = False
+        self._closed_once = False
+        self._drained = True
         super().__init__(server_address, handler_cls)
+        self._workers = [
+            threading.Thread(
+                target=self._worker_loop,
+                name=f"colab-mcp-worker-{i}",
+                daemon=True,
+            )
+            for i in range(max_workers)
+        ]
+        for worker in self._workers:
+            worker.start()
+
+    @property
+    def drained(self) -> bool:
+        """Return True if all in-flight workers exited before server_close."""
+        with self._active_lock:
+            return self._drained
 
     def process_request(
         self,
         request: socket.socket | tuple[bytes, socket.socket],
         client_address: Any,
     ) -> None:
-        if self._closing or not self._queue_sem.acquire(blocking=False):
-            self.shutdown_request(request)
-            return
-        try:
-            fut = self._executor.submit(
-                self._handle_task, request, client_address
-            )
-        except RuntimeError:
-            self._queue_sem.release()
-            self.shutdown_request(request)
-            return
         with self._active_lock:
-            self._active_futures[fut] = request
-        fut.add_done_callback(self._on_future_done)
+            if self._closing or not self._queue_sem.acquire(blocking=False):
+                rejected = True
+            else:
+                self._queue.put((request, client_address))
+                rejected = False
+        if rejected:
+            self.shutdown_request(request)
 
-    def _on_future_done(self, fut: concurrent.futures.Future[None]) -> None:
-        with self._active_lock:
-            self._active_futures.pop(fut, None)
+    def _worker_loop(self) -> None:
+        while True:
+            item = self._queue.get()
+            if item is None:
+                return
+            request, client_address = item
+            with self._active_lock:
+                if self._closing:
+                    self._queue_sem.release()
+                    drop = True
+                else:
+                    self._active_requests.add(request)
+                    drop = False
+            if drop:
+                try:
+                    self.shutdown_request(request)
+                except OSError:
+                    pass
+                continue
+            try:
+                self._handle_task(request, client_address)
+            finally:
+                with self._active_lock:
+                    self._active_requests.discard(request)
+                    self._active_cond.notify_all()
+                self._queue_sem.release()
 
     def _handle_task(
         self,
@@ -149,8 +186,23 @@ class BoundedThreadingHTTPServer(http.server.HTTPServer):
         except Exception:
             self.handle_error(request, client_address)
         finally:
+            try:
+                self.shutdown_request(request)
+            except OSError:
+                pass
+
+    def _abort_request_socket(
+        self, request: socket.socket | tuple[bytes, socket.socket]
+    ) -> None:
+        sock = request if isinstance(request, socket.socket) else request[1]
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
             self.shutdown_request(request)
-            self._queue_sem.release()
+        except OSError:
+            pass
 
     def handle_error(
         self,
@@ -166,24 +218,60 @@ class BoundedThreadingHTTPServer(http.server.HTTPServer):
         sys.stderr.write(f"colab-mcp request error: {summary}\n")
 
     def shutdown(self) -> None:
-        self._closing = True
+        with self._active_lock:
+            self._closing = True
         self.app.shutdown_event.set()
         super().shutdown()
 
     def server_close(self) -> None:
-        self._closing = True
+        queued_reqs: list[socket.socket | tuple[bytes, socket.socket]] = []
+        with self._active_lock:
+            self._closing = True
+            if self._closed_once:
+                already_closed = True
+            else:
+                self._closed_once = True
+                already_closed = False
+                while True:
+                    try:
+                        item = self._queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    if item is not None:
+                        queued_reqs.append(item[0])
+                        self._queue_sem.release()
+                for _ in range(self._max_workers):
+                    self._queue.put(None)
         self.app.shutdown_event.set()
         super().server_close()
-        with self._active_lock:
-            pending = dict(self._active_futures)
-        if pending:
-            concurrent.futures.wait(
-                pending.keys(), timeout=self._shutdown_grace_s
-            )
-        self._executor.shutdown(wait=False, cancel_futures=True)
-        for fut, req in pending.items():
-            if fut.cancelled():
+        if already_closed:
+            return
+        for req in queued_reqs:
+            try:
                 self.shutdown_request(req)
+            except OSError:
+                pass
+        deadline = time.monotonic() + self._shutdown_grace_s
+        with self._active_lock:
+            while self._active_requests:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._active_cond.wait(timeout=remaining)
+            lingering = list(self._active_requests)
+        if lingering:
+            self.app.upstream.abort_active()
+            for req in lingering:
+                self._abort_request_socket(req)
+            abort_deadline = time.monotonic() + 0.5
+            with self._active_lock:
+                while self._active_requests:
+                    remaining = abort_deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self._active_cond.wait(timeout=remaining)
+        with self._active_lock:
+            self._drained = len(self._active_requests) == 0
 
 
 class McpRequestHandler(http.server.BaseHTTPRequestHandler):
@@ -399,7 +487,9 @@ def main() -> int:
         server.serve_forever()
     finally:
         server.server_close()
-        app.audit.close()
+        app.upstream.close()
+        if server.drained:
+            app.audit.close()
     return 0
 
 
