@@ -218,3 +218,185 @@ class TestProviders(unittest.TestCase):
                 bunny_s3.list_objects(
                     cfg, self.scrubber, limit=101, endpoint_override=srv.url
                 )
+
+    def test_gcp_jwt_scrubbed_on_upstream_error(self) -> None:
+        cfg = GcpSaConfig(
+            project_id="sandbox-1",
+            client_email="sa@sandbox-1.iam.gserviceaccount.com",
+            private_key_pem=self.priv_pem,
+            token_uri="https://oauth2.googleapis.com/token",
+        )
+        with FakeUpstreamServer() as srv:
+            def _echo_assertion(
+                req: http.server.BaseHTTPRequestHandler, raw: bytes
+            ) -> None:
+                parsed = urllib.parse.parse_qs(raw.decode("utf-8"))
+                sent_jwt = parsed["assertion"][0]
+                body = f"bad assertion: {sent_jwt}".encode("utf-8")
+                req.send_response(400)
+                req.send_header("Content-Type", "text/plain")
+                req.send_header("Content-Length", str(len(body)))
+                req.end_headers()
+                req.wfile.write(body)
+
+            srv.add_route("POST", "/token", _echo_assertion)
+            with self.assertRaises(BrokerError) as ctx:
+                gcp.mint_token(
+                    cfg, self.scrubber, token_uri_override=f"{srv.url}/token"
+                )
+            self.assertEqual(ctx.exception.error_class, "auth_error")
+            sent = urllib.parse.parse_qs(
+                srv.requests[0][3].decode("utf-8")
+            )["assertion"][0]
+            self.assertNotIn(sent, ctx.exception.message)
+            self.assertIn("[REDACTED]", ctx.exception.message)
+
+    def test_bunny_xml_error_scrubs_registered_secret(self) -> None:
+        cfg = BunnyS3Config(
+            region="sg",
+            bucket="my-zone",
+            access_key_id="ak",
+            secret_access_key="sk",
+        )
+        secret_val = "s3-super-secret-value-123"
+        self.scrubber.register_secret(secret_val)
+        with FakeUpstreamServer() as srv:
+            def _err(
+                req: http.server.BaseHTTPRequestHandler, _raw: bytes
+            ) -> None:
+                xml = (
+                    f"<Error><Code>AccessDenied</Code>"
+                    f"<Message>leaked {secret_val}</Message></Error>"
+                ).encode("utf-8")
+                req.send_response(403)
+                req.send_header("Content-Type", "application/xml")
+                req.send_header("Content-Length", str(len(xml)))
+                req.end_headers()
+                req.wfile.write(xml)
+
+            srv.add_route("GET", "/my-zone", _err)
+            with self.assertRaises(BrokerError) as ctx:
+                bunny_s3.list_objects(
+                    cfg, self.scrubber, endpoint_override=srv.url
+                )
+            self.assertEqual(ctx.exception.error_class, "policy_rejected")
+            self.assertNotIn(secret_val, ctx.exception.message)
+            self.assertIn("[REDACTED]", ctx.exception.message)
+
+    def test_unsupported_schemes_rejected_across_providers(self) -> None:
+        gcp_cfg = GcpSaConfig(
+            project_id="sandbox-1",
+            client_email="sa@sandbox-1.iam.gserviceaccount.com",
+            private_key_pem=self.priv_pem,
+            token_uri="https://oauth2.googleapis.com/token",
+        )
+        gh_cfg = GitHubAppConfig(
+            app_id="12345",
+            installation_id="67890",
+            private_key_pem=self.priv_pem,
+        )
+        s3_cfg = BunnyS3Config(
+            region="sg",
+            bucket="my-zone",
+            access_key_id="ak",
+            secret_access_key="sk",
+        )
+        with self.assertRaises(BrokerError) as gcp_ctx:
+            gcp.mint_token(
+                gcp_cfg, self.scrubber, token_uri_override="ftp://example.com"
+            )
+        self.assertIn("unsupported scheme", gcp_ctx.exception.message)
+
+        with self.assertRaises(BrokerError) as gh_ctx:
+            github.mint_token(gh_cfg, self.scrubber, api_base="ftp://gh.local")
+        self.assertIn("unsupported scheme", gh_ctx.exception.message)
+
+        with self.assertRaises(BrokerError) as s3_ctx:
+            bunny_s3.list_objects(
+                s3_cfg, self.scrubber, endpoint_override="ftp://s3.local"
+            )
+        self.assertEqual(s3_ctx.exception.error_class, "upstream_error")
+        self.assertIn("unsupported scheme", s3_ctx.exception.message)
+
+    def test_non_dict_json_and_non_numeric_fields_raise_broker_error(
+        self,
+    ) -> None:
+        gcp_cfg = GcpSaConfig(
+            project_id="sandbox-1",
+            client_email="sa@sandbox-1.iam.gserviceaccount.com",
+            private_key_pem=self.priv_pem,
+            token_uri="https://oauth2.googleapis.com/token",
+        )
+        gh_cfg = GitHubAppConfig(
+            app_id="12345",
+            installation_id="67890",
+            private_key_pem=self.priv_pem,
+        )
+        s3_cfg = BunnyS3Config(
+            region="sg",
+            bucket="my-zone",
+            access_key_id="ak",
+            secret_access_key="sk",
+        )
+        with FakeUpstreamServer() as srv:
+            def _send_list(
+                req: http.server.BaseHTTPRequestHandler, _raw: bytes
+            ) -> None:
+                body = b'["not", "an", "object"]'
+                req.send_response(200)
+                req.send_header("Content-Type", "application/json")
+                req.send_header("Content-Length", str(len(body)))
+                req.end_headers()
+                req.wfile.write(body)
+
+            srv.add_route("POST", "/gcp-list", _send_list)
+            with self.assertRaises(BrokerError) as ctx:
+                gcp.mint_token(
+                    gcp_cfg,
+                    self.scrubber,
+                    token_uri_override=f"{srv.url}/gcp-list",
+                )
+            self.assertEqual(ctx.exception.error_class, "upstream_error")
+
+            srv.add_route(
+                "POST", "/app/installations/67890/access_tokens", _send_list
+            )
+            with self.assertRaises(BrokerError) as ctx:
+                github.mint_token(gh_cfg, self.scrubber, api_base=srv.url)
+            self.assertEqual(ctx.exception.error_class, "upstream_error")
+
+            for bad_exp in ("not-a-number", True):
+                srv.add_json_route(
+                    "POST",
+                    "/gcp-bad-exp",
+                    200,
+                    {"access_token": "ya29.tok", "expires_in": bad_exp},
+                )
+                with self.assertRaises(BrokerError) as ctx:
+                    gcp.mint_token(
+                        gcp_cfg,
+                        self.scrubber,
+                        token_uri_override=f"{srv.url}/gcp-bad-exp",
+                    )
+                self.assertEqual(ctx.exception.error_class, "upstream_error")
+
+            def _bad_size(
+                req: http.server.BaseHTTPRequestHandler, _raw: bytes
+            ) -> None:
+                xml = (
+                    b"<ListBucketResult>"
+                    b"<Contents><Key>a.txt</Key><Size>NaN</Size></Contents>"
+                    b"</ListBucketResult>"
+                )
+                req.send_response(200)
+                req.send_header("Content-Type", "application/xml")
+                req.send_header("Content-Length", str(len(xml)))
+                req.end_headers()
+                req.wfile.write(xml)
+
+            srv.add_route("GET", "/my-zone", _bad_size)
+            with self.assertRaises(BrokerError) as ctx:
+                bunny_s3.list_objects(
+                    s3_cfg, self.scrubber, endpoint_override=srv.url
+                )
+            self.assertEqual(ctx.exception.error_class, "upstream_error")

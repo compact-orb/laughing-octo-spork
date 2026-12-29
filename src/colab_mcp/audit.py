@@ -77,6 +77,7 @@ def _decode_cursor(raw: str) -> tuple[dt.datetime, str, str]:
 
 
 def _phase_rank(phase: str) -> int:
+    # Rank completed above started to break same-microsecond cursor ties.
     return 1 if phase == "completed" else 0
 
 
@@ -204,6 +205,7 @@ class AuditLogger:
                 handler.emit(msg_rec)
                 handler.flush()
             except Exception as exc:
+                # Sticky until restart so read_audit_log surfaces prior loss.
                 self._degraded = True
                 self.close_unlocked()
                 raise AuditWriteError(f"audit write failed: {exc}") from exc
@@ -219,6 +221,7 @@ class AuditLogger:
     def _iter_lines_reverse(
         self, path: str, budget: list[int]
     ) -> Iterator[bytes]:
+        # budget is a shared 4 MiB cap across rotated files to bound scan I/O.
         try:
             fh = open(path, "rb")
         except OSError:
