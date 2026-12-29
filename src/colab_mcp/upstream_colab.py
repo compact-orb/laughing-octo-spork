@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import collections
 import http.client
 import json
 import math
@@ -19,6 +20,7 @@ from .http_transport import (
     ChunkedDecoder,
     map_http_error,
     open_connection,
+    read_bounded,
     scrub_transport_error,
 )
 from .scrub import SecretScrubber
@@ -48,6 +50,52 @@ OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token"
 UPSTREAM_TIMEOUT_S = 660
 TOKEN_SKEW_S = 300.0
 MAX_TOKEN_RESPONSE_BYTES = 65536
+MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+MAX_IDLE_CONNECTIONS = 4
+IDLE_CONNECTION_TTL_S = 60.0
+
+_STALE_SOCKET_ERRORS = (
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    BrokenPipeError,
+    ConnectionResetError,
+)
+_IDEMPOTENT_METHODS = frozenset({"initialize", "ping", "tools/list"})
+_IDEMPOTENT_TOOLS = frozenset(
+    {"get_runtime", "list_runtimes", "get_session", "list_sessions"}
+)
+
+
+def _is_idempotent_payload(payload: dict[str, Any]) -> bool:
+    method = payload.get("method")
+    if method in _IDEMPOTENT_METHODS:
+        return True
+    if method == "tools/call":
+        params = payload.get("params")
+        if isinstance(params, dict):
+            return params.get("name") in _IDEMPOTENT_TOOLS
+    return False
+
+
+def _url_path(url: str) -> str:
+    parsed = urllib.parse.urlparse(url)
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+    return path
+
+
+def _abort_http_conn(conn: http.client.HTTPConnection) -> None:
+    sock = getattr(conn, "sock", None)
+    if sock is not None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+    try:
+        conn.close()
+    except OSError:
+        pass
 
 
 def _client_disconnected(client_sock: socket.socket) -> bool:
@@ -57,7 +105,7 @@ def _client_disconnected(client_sock: socket.socket) -> bool:
     try:
         peek = client_sock.recv(1, socket.MSG_PEEK)
         return peek == b""
-    except (BlockingIOError, ssl.SSLWantReadError):
+    except (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError):
         return False
     except OSError:
         return True
@@ -107,18 +155,20 @@ def _drain_fp_nonblocking(resp: http.client.HTTPResponse) -> bytes:
 
 def _read_nonblocking_sock(
     up_sock: socket.socket,
-) -> tuple[bytes | None, bool]:
+) -> tuple[bytes | None, bool, bool]:
     """Read once from a non-blocking socket.
 
-    Returns (data_or_None_if_would_block, eof).
+    Returns (data_or_None_if_would_block, eof, want_write).
     """
     try:
         chunk = up_sock.recv(4096)
     except (BlockingIOError, ssl.SSLWantReadError):
-        return None, False
+        return None, False, False
+    except ssl.SSLWantWriteError:
+        return None, False, True
     if not chunk:
-        return b"", True
-    return chunk, False
+        return b"", True, False
+    return chunk, False, False
 
 
 class _SseBodyReader:
@@ -160,11 +210,13 @@ class _SseFrameEmitter:
         is_execute_code: bool,
         on_sse_start: Callable[[dict[str, str]], None] | None,
         on_sse_event: Callable[[bytes], None],
+        scrubber: SecretScrubber | None = None,
     ) -> None:
         self._resp_hdrs = resp_hdrs
         self._is_execute_code = is_execute_code
         self._on_sse_start = on_sse_start
         self._on_sse_event = on_sse_event
+        self._scrubber = scrubber
         self._frame_buf = SseFrameBuffer()
         self._last_msg: dict[str, Any] | None = None
         self._any_truncated = False
@@ -172,7 +224,7 @@ class _SseFrameEmitter:
 
     def _emit(self, frame: bytes) -> bool:
         out_frame, msg, did_trunc = _process_sse_frame(
-            frame, self._is_execute_code
+            frame, self._is_execute_code, self._scrubber
         )
         if msg is not None:
             self._last_msg = msg
@@ -242,6 +294,91 @@ class UpstreamColabClient:
         self._refresh_flight: _RefreshFlight | None = None
         self._access_token: str = ""
         self._expires_at: float = 0.0
+        self._pool_lock = threading.Lock()
+        self._pool: collections.deque[
+            tuple[http.client.HTTPConnection, float]
+        ] = collections.deque()
+        self._active_conns: set[http.client.HTTPConnection] = set()
+        self._closed = False
+
+    def _acquire_conn(
+        self,
+    ) -> tuple[http.client.HTTPConnection, str, bool]:
+        expired: list[http.client.HTTPConnection] = []
+        now = self._clock()
+        reused_conn: http.client.HTTPConnection | None = None
+        with self._pool_lock:
+            while self._pool:
+                cand, idle_since = self._pool.pop()
+                if now - idle_since >= IDLE_CONNECTION_TTL_S:
+                    expired.append(cand)
+                    continue
+                reused_conn = cand
+                self._active_conns.add(cand)
+                break
+        for old in expired:
+            try:
+                old.close()
+            except OSError:
+                pass
+        if reused_conn is not None:
+            return reused_conn, _url_path(self._mcp_url), True
+        conn, path = open_connection(self._mcp_url, self._timeout_s)
+        with self._pool_lock:
+            self._active_conns.add(conn)
+        return conn, path, False
+
+    def _release_conn(
+        self, conn: http.client.HTTPConnection, reusable: bool
+    ) -> None:
+        to_close: list[http.client.HTTPConnection] = []
+        now = self._clock()
+        with self._pool_lock:
+            self._active_conns.discard(conn)
+            if reusable and not self._closed:
+                while (
+                    self._pool
+                    and now - self._pool[0][1] >= IDLE_CONNECTION_TTL_S
+                ):
+                    to_close.append(self._pool.popleft()[0])
+                while len(self._pool) >= MAX_IDLE_CONNECTIONS:
+                    to_close.append(self._pool.popleft()[0])
+                self._pool.append((conn, now))
+            else:
+                to_close.append(conn)
+        for old in to_close:
+            try:
+                old.close()
+            except OSError:
+                pass
+
+    def abort_active(self) -> None:
+        """Shutdown and close all currently active upstream connections."""
+        with self._pool_lock:
+            active = list(self._active_conns)
+        for conn in active:
+            _abort_http_conn(conn)
+
+    def close(self) -> None:
+        """Close all idle pooled sockets and abort active upstream sockets."""
+        with self._pool_lock:
+            self._closed = True
+            idle = [conn for conn, _ in self._pool]
+            self._pool.clear()
+            active = list(self._active_conns)
+        for conn in idle:
+            try:
+                conn.close()
+            except OSError:
+                pass
+        for conn in active:
+            _abort_http_conn(conn)
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def _fetch_access_token(self) -> tuple[str, float]:
         body = urllib.parse.urlencode(
@@ -388,6 +525,7 @@ class UpstreamColabClient:
         is_execute_code: bool = False,
         on_sse_start: Callable[[dict[str, str]], None] | None = None,
         shutdown_event: threading.Event | None = None,
+        scrub_response: bool = True,
     ) -> tuple[int, dict[str, str], dict[str, Any] | None, bool, bool]:
         """Forward a JSON-RPC request upstream.
 
@@ -395,9 +533,11 @@ class UpstreamColabClient:
         client_disconnected).
         """
         body = json.dumps(payload).encode("utf-8")
-        for attempt in range(2):
+        auth_retried = False
+        stale_retried = False
+        while True:
             token = self.get_access_token()
-            conn, path = open_connection(self._mcp_url, self._timeout_s)
+            conn, path, reused = self._acquire_conn()
             hdrs = {
                 "Accept": "application/json, text/event-stream",
                 "Authorization": f"Bearer {token}",
@@ -409,17 +549,23 @@ class UpstreamColabClient:
             }
             if session_id:
                 hdrs["Mcp-Session-Id"] = session_id
+            reusable = False
+            wrote_request = False
+            resp: http.client.HTTPResponse | None = None
             try:
                 conn.request("POST", path, body=body, headers=hdrs)
+                wrote_request = True
                 resp = conn.getresponse()
                 resp_hdrs = {k.lower(): v for k, v in resp.getheaders()}
                 ctype = resp_hdrs.get("content-type", "").lower()
 
                 if resp.status == 401:
                     self._invalidate_access_token(token)
-                    if attempt == 0:
+                    if not auth_retried:
+                        auth_retried = True
                         resp.read(2048)
                         resp.close()
+                        resp = None
                         continue
 
                 if resp.status >= 400:
@@ -441,9 +587,10 @@ class UpstreamColabClient:
                         is_execute_code,
                         on_sse_start,
                         shutdown_event,
+                        self._scrubber if scrub_response else None,
                     )
 
-                raw = resp.read()
+                raw = read_bounded(resp, MAX_RESPONSE_BYTES, "Colab MCP")
                 if "text/event-stream" in ctype:
                     events = _parse_sse_events(raw)
                     parsed_obj: Any = events[-1] if events else {}
@@ -456,12 +603,35 @@ class UpstreamColabClient:
                             "upstream_error",
                             f"invalid Colab MCP JSON response: {exc}",
                         ) from exc
+                if scrub_response:
+                    parsed_obj = self._scrubber.scrub_obj(parsed_obj)
                 truncated = False
                 if is_execute_code and isinstance(parsed_obj, dict):
                     parsed_obj, truncated = truncate_execute_code_message(
                         parsed_obj
                     )
+                conn_hdr = resp_hdrs.get("connection", "").lower()
+                reusable = (
+                    "text/event-stream" not in ctype
+                    and not resp.will_close
+                    and "close" not in conn_hdr
+                    and conn.sock is not None
+                )
                 return resp.status, resp_hdrs, parsed_obj, truncated, False
+            except _STALE_SOCKET_ERRORS as exc:
+                if reused and not stale_retried and (
+                    not wrote_request or _is_idempotent_payload(payload)
+                ):
+                    stale_retried = True
+                    continue
+                raise scrub_transport_error(
+                    exc, self._scrubber, "Colab MCP "
+                ) from exc
+            except ValueError as exc:
+                msg = self._scrubber.scrub_text(str(exc))
+                raise BrokerError(
+                    "upstream_error", f"Colab MCP SSE error: {msg}"
+                ) from exc
             except (
                 socket.timeout,
                 TimeoutError,
@@ -472,8 +642,12 @@ class UpstreamColabClient:
                     exc, self._scrubber, "Colab MCP "
                 ) from exc
             finally:
-                conn.close()
-        raise BrokerError("token_expired", "HTTP 401", 401)
+                if resp is not None and not reusable:
+                    try:
+                        resp.close()
+                    except OSError:
+                        pass
+                self._release_conn(conn, reusable)
 
     def _wait_sse_ready(
         self,
@@ -482,7 +656,7 @@ class UpstreamColabClient:
         deadline: float,
         shutdown_event: threading.Event | None,
     ) -> tuple[bool, bool]:
-        """Wait for upstream readability or client disconnect.
+        """Wait for upstream readiness or client disconnect.
 
         Returns (up_ready, client_disconnected).
         """
@@ -493,11 +667,13 @@ class UpstreamColabClient:
         up_ready = False
         for key, _ in ready:
             if key.data == "client":
-                if (
-                    client_sock is not None
-                    and _client_disconnected(client_sock)
-                ):
-                    return False, True
+                if client_sock is not None:
+                    if _client_disconnected(client_sock):
+                        return False, True
+                    try:
+                        sel.unregister(client_sock)
+                    except (KeyError, ValueError):
+                        pass
             elif key.data == "up":
                 up_ready = True
         return up_ready, False
@@ -510,10 +686,12 @@ class UpstreamColabClient:
         client_sock: socket.socket | None,
         deadline: float,
         shutdown_event: threading.Event | None,
-    ) -> tuple[bytes | None, bool, bool]:
+        want_write: bool = False,
+    ) -> tuple[bytes | None, bool, bool, bool]:
         """Read next raw SSE bytes.
 
-        Returns (raw_bytes_or_None_to_retry, eof, client_disconnected).
+        Returns (raw_bytes_or_None_to_retry, eof, client_disconnected,
+        want_write).
         """
         if up_sock is None:
             chunk = (
@@ -521,17 +699,23 @@ class UpstreamColabClient:
                 if hasattr(resp, "read1")
                 else resp.read(4096)
             )
-            return chunk, (not chunk), False
-        if not _tls_has_pending(up_sock):
+            return chunk, (not chunk), False, False
+        if want_write or not _tls_has_pending(up_sock):
             up_ready, dropped = self._wait_sse_ready(
                 sel, client_sock, deadline, shutdown_event
             )
             if dropped:
-                return None, False, True
+                return None, False, True, want_write
             if not up_ready:
-                return None, False, False
-        raw_chunk, eof = _read_nonblocking_sock(up_sock)
-        return raw_chunk, eof, False
+                return None, False, False, want_write
+            if want_write:
+                sel.modify(up_sock, selectors.EVENT_READ, "up")
+                want_write = False
+        raw_chunk, eof, need_write = _read_nonblocking_sock(up_sock)
+        if need_write:
+            sel.modify(up_sock, selectors.EVENT_WRITE, "up")
+            return None, False, False, True
+        return raw_chunk, eof, False, False
 
     def _relay_sse(
         self,
@@ -543,10 +727,15 @@ class UpstreamColabClient:
         is_execute_code: bool,
         on_sse_start: Callable[[dict[str, str]], None] | None = None,
         shutdown_event: threading.Event | None = None,
+        scrubber: SecretScrubber | None = None,
     ) -> tuple[int, dict[str, str], dict[str, Any] | None, bool, bool]:
         up_sock = _response_socket(conn, resp)
         emitter = _SseFrameEmitter(
-            resp_hdrs, is_execute_code, on_sse_start, on_sse_event
+            resp_hdrs,
+            is_execute_code,
+            on_sse_start,
+            on_sse_event,
+            scrubber=scrubber,
         )
         body_reader = _SseBodyReader(resp)
         sel = selectors.DefaultSelector()
@@ -566,6 +755,7 @@ class UpstreamColabClient:
                 sel.register(client_sock, selectors.EVENT_READ, "client")
 
             deadline = self._clock() + self._timeout_s
+            want_write = False
             while not body_reader.finished:
                 self._check_sse_limits(deadline, shutdown_event)
                 if (
@@ -573,8 +763,14 @@ class UpstreamColabClient:
                     and _client_disconnected(client_sock)
                 ):
                     return emitter.result(resp.status, dropped=True)
-                raw_chunk, eof, dropped = self._read_sse_step(
-                    resp, up_sock, sel, client_sock, deadline, shutdown_event
+                raw_chunk, eof, dropped, want_write = self._read_sse_step(
+                    resp,
+                    up_sock,
+                    sel,
+                    client_sock,
+                    deadline,
+                    shutdown_event,
+                    want_write,
                 )
                 if dropped:
                     return emitter.result(resp.status, dropped=True)
@@ -623,7 +819,9 @@ class UpstreamColabClient:
                 "arguments": {"name": runtime_id},
             },
         }
-        _, _, body, _, _ = self.forward_jsonrpc(payload, request_id)
+        _, _, body, _, _ = self.forward_jsonrpc(
+            payload, request_id, scrub_response=False
+        )
         if not isinstance(body, dict):
             raise BrokerError(
                 "upstream_error",

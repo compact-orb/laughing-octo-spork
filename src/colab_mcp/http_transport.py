@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.client
 import socket
 import ssl
+import threading
 import urllib.parse
 
 from .config import BrokerError
@@ -12,6 +13,21 @@ from .scrub import SecretScrubber
 
 MAX_CHUNK_LINE_BYTES = 8192
 MAX_TRAILER_BYTES = 16384
+
+_DEFAULT_SSL_CONTEXT: ssl.SSLContext | None = None
+_SSL_CONTEXT_LOCK = threading.Lock()
+
+
+def _default_ssl_context() -> ssl.SSLContext:
+    """Return a lazily initialized, immutable process-wide TLS context."""
+    global _DEFAULT_SSL_CONTEXT
+    ctx = _DEFAULT_SSL_CONTEXT
+    if ctx is not None:
+        return ctx
+    with _SSL_CONTEXT_LOCK:
+        if _DEFAULT_SSL_CONTEXT is None:
+            _DEFAULT_SSL_CONTEXT = ssl.create_default_context()
+        return _DEFAULT_SSL_CONTEXT
 
 
 def map_http_error(status: int, message: str) -> BrokerError:
@@ -37,10 +53,11 @@ def open_host_connection(
     *,
     scheme_error_class: str = "upstream_error",
     scheme_label: str = "scheme",
+    ssl_context: ssl.SSLContext | None = None,
 ) -> http.client.HTTPConnection:
-    """Create an HTTPConnection or HTTPSConnection with default TLS context."""
+    """Create an HTTPConnection or HTTPSConnection with cached TLS context."""
     if scheme == "https":
-        ctx = ssl.create_default_context()
+        ctx = ssl_context if ssl_context is not None else _default_ssl_context()
         return http.client.HTTPSConnection(
             host, port or 443, timeout=timeout, context=ctx
         )
@@ -57,6 +74,7 @@ def open_connection(
     *,
     scheme_error_class: str = "upstream_error",
     scheme_label: str = "scheme",
+    ssl_context: ssl.SSLContext | None = None,
 ) -> tuple[http.client.HTTPConnection, str]:
     """Parse URL and open an HTTP/HTTPS connection, returning (conn, path)."""
     parsed = urllib.parse.urlparse(url)
@@ -71,8 +89,30 @@ def open_connection(
         timeout,
         scheme_error_class=scheme_error_class,
         scheme_label=scheme_label,
+        ssl_context=ssl_context,
     )
     return conn, path
+
+
+def read_bounded(
+    resp: http.client.HTTPResponse,
+    max_bytes: int,
+    label: str = "upstream",
+) -> bytes:
+    """Read an HTTP response body up to max_bytes, raising on overflow."""
+    length = getattr(resp, "length", None)
+    if isinstance(length, int) and length > max_bytes:
+        raise BrokerError(
+            "upstream_error",
+            f"{label} response exceeds {max_bytes} byte limit",
+        )
+    data = resp.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise BrokerError(
+            "upstream_error",
+            f"{label} response exceeds {max_bytes} byte limit",
+        )
+    return data
 
 
 def connect_with_read_timeout(

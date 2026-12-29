@@ -308,6 +308,7 @@ class AuditLogger:
         self._scan_budget_bytes = scan_budget_bytes
         self._lock = threading.Lock()
         self._degraded = False
+        self._closed = False
         self._handler: _StrictRotatingHandler | None = None
 
     @property
@@ -339,6 +340,7 @@ class AuditLogger:
 
     def close(self) -> None:
         with self._lock:
+            self._closed = True
             self._close_handler_locked()
 
     def is_writable(self) -> bool:
@@ -372,6 +374,8 @@ class AuditLogger:
         line = _serialize_bounded(scrubbed)
 
         with self._lock:
+            if self._closed:
+                raise AuditWriteError("audit logger is closed")
             try:
                 handler = self._ensure_handler_locked()
                 msg_rec = logging.LogRecord(

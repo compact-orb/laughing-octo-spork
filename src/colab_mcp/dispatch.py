@@ -486,6 +486,25 @@ class BrokerApp:
             )
         finally:
             sem.release()
+        if isinstance(body, dict) and body.get("error") is not None:
+            raw_err = body["error"]
+            if isinstance(raw_err, dict):
+                return (
+                    {
+                        "jsonrpc": "2.0",
+                        "id": rpc_id,
+                        "error": self.scrubber.scrub_obj(raw_err),
+                    },
+                    resp_hdrs,
+                )
+            return (
+                _jsonrpc_error(
+                    rpc_id,
+                    -32603,
+                    self.scrubber.scrub_text(str(raw_err)),
+                ),
+                resp_hdrs,
+            )
         upstream_tools: list[Any] = []
         if isinstance(body, dict):
             res = body.get("result")

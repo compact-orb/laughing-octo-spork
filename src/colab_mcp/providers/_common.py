@@ -18,12 +18,14 @@ from ..config import BrokerError
 from ..http_transport import (
     connect_with_read_timeout,
     open_connection,
+    read_bounded,
     scrub_transport_error,
 )
 from ..scrub import SecretScrubber
 
 CONNECT_TIMEOUT_S = 15
 READ_TIMEOUT_S = 30
+MAX_PROVIDER_RESPONSE_BYTES = 1024 * 1024
 
 
 def b64url(raw: bytes) -> str:
@@ -107,6 +109,7 @@ def http_request(
     scheme_error_class: str = "upstream_error",
     connect_timeout_s: float = CONNECT_TIMEOUT_S,
     read_timeout_s: float = READ_TIMEOUT_S,
+    max_response_bytes: int = MAX_PROVIDER_RESPONSE_BYTES,
 ) -> tuple[int, bytes]:
     """Send an HTTP/HTTPS request with split timeouts and scrubbed errors."""
     conn, path = open_connection(
@@ -116,7 +119,9 @@ def http_request(
         connect_with_read_timeout(conn, read_timeout_s)
         conn.request(method, path, body=body, headers=headers)
         resp = conn.getresponse()
-        return resp.status, resp.read()
+        return resp.status, read_bounded(
+            resp, max_response_bytes, error_prefix
+        )
     except (
         socket.timeout,
         TimeoutError,
