@@ -3,6 +3,19 @@
 * **Author:** compact-orb
 * **Date:** 2026-12-29
 
+> **Historical Record:** This file is the original pre-build brainstorm brief.
+> [docs/designs/colab-broker-mcp.md](docs/designs/colab-broker-mcp.md) and
+> [AGENTS.md](AGENTS.md) are authoritative for the implemented broker. Key
+> items below were superseded during Phase 0 and Phase 1b:
+>
+> - Gate 0 live verification and Phase 1b implementation are complete.
+> - `mail-mcp` cutover to `mcp-auth-proxy@.service` is deferred; `mail-mcp`
+>   remains on legacy `mcp-auth-proxy.service` (`8002` -> `8001`).
+> - No in-memory active-runtime count is tracked (`list_runtimes` is the source
+>   of truth), and Contents API `PUT` creates mode `0o644` files
+>   (`SUPPORTS_POSIX_MODE = False`), so `/content/.colab-broker` (`0700`) or
+>   token files (`0600`) must be pre-created before injection.
+
 ## Overview
 
 `laughing-octo-spork` is a lightweight Python Model Context Protocol (MCP)
@@ -278,46 +291,3 @@ live endpoint verification (Gate 0) remains a prerequisite before full build.
 * **Dropping agent-readable historical audit log (`journald`-only):** Weighed
   during Goldfish review; declined by author because rare anomaly
   investigations require MCP read-only historical log access.
-
-## Key Decisions & Staging for Next Steps
-
-All 7 brainstorming decisions are resolved and staged for `/egm-draft`:
-
-1. **Pre-build spike (Gate 0):** Run a minimal smoke test from the Gentoo
-   host confirming (a) ADC reaches `colaboratory.googleapis.com/mcp`,
-   (b) `<connectionInfo.url>/api/contents` accepts direct writes with
-   `connectionInfo.token`, and (c) live AWS SigV4 presigned `PUT`/`GET`
-   succeeds against the new S3-compatible Bunny Storage zone.
-2. **S3 credential model:** Server-minted AWS SigV4 presigned URLs +
-   host-side `s3_list` (supported per `https://docs.bunny.net/storage/s3`),
-   signed with Python stdlib `hmac`/`hashlib`. Fallback if Gate 0 hits an
-   unexpected Bunny edge case: inject the dedicated sandbox zone's RW key.
-3. **GitHub scope & `potential-memory` boundary:** Keep all-repo GitHub App
-   installation (risk accepted by author) with optional per-request
-   `repositories` scoping when minting 1-hour tokens. Enforce non-default
-   branch pushes via GitHub Repository Rulesets / branch protection, and
-   document human GPG-signed merge requirements for `repo.asc`-verified repos.
-4. **GCP v1 scope:** Keep 1-hour sandbox Compute Engine OAuth2 token minting
-   in v1 using the existing billing account and budget alerts (risk accepted
-   by author). Document optional Compute Engine project quotas in setup docs.
-5. **Audit log design & MCP exposure:** Keep read-only, strictly paginated
-   `read_audit_log` backed by an append-only, secret-scrubbed, versioned
-   JSONL file (`schema_version`, 50 MiB total cap, host-side rotation,
-   fail-closed writes, exact-value scrubbing of every minted token plus
-   regexes). Daemon startup/crash errors log to `stderr` (`systemd-journald`
-   captures them automatically with zero extra code).
-6. **`mcp-auth-proxy` migration (minimal downtime):** Ship
-   `mcp-auth-proxy@.service` additively alongside legacy
-   `mcp-auth-proxy.service` in `automatic-journey`. In `potential-memory`,
-   copy (never move) `mail-mcp`'s env and state, assign a separate loopback
-   port for Colab, verify `mail-mcp` health on
-   `mcp-auth-proxy@mail-mcp.service` before disabling the legacy unit, and
-   preserve instant rollback.
-7. **Execution timeout UX, cutover, & `e2-micro` bounds:** Keep Bunny Edge
-   Scripts live during cutover; pass through the 10 upstream Colab tool
-   names/schemas verbatim (additive custom tools only); set NGINX
-   `proxy_read_timeout` to `660s` (`proxy_buffering: false`) with
-   `executionId` reattachment/polling; cap `stdout`/`stderr` defaults (64 KiB
-   head/tail); enforce systemd `MemoryMax=`/`MemoryHigh=` and 2-4 concurrent
-   upstream calls; keep dependencies minimal (stdlib HTTP/JSON/SigV4 plus
-   Portage-native crypto for RS256 JWT signing).

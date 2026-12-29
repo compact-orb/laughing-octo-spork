@@ -11,8 +11,9 @@ logs.
 
 - `src/colab_mcp/config.py`: Env and `/etc/colab-mcp` credential loader with
   startup validation (`ConfigError`, `BrokerError`).
-- `src/colab_mcp/scrub.py`: Mutex-guarded exact-value TTL scrubber (64 entries,
-  90m TTL, raw + URL-encoded) plus regex backstops.
+- `src/colab_mcp/scrub.py`: Mutex-guarded exact-value TTL scrubber (64 total
+  entries across raw + URL-encoded forms, up to 32 distinct secrets when both
+  differ, 90m TTL) plus regex backstops.
 - `src/colab_mcp/audit.py`: `RotatingFileHandler` (`5x10 MiB`, bare
   `%(message)s`), `schema_version: 1`, 8 KiB cap, 64 KiB backward chunked scan
   with 4 MiB budget and `[ts, request_id, phase]` cursor.
@@ -48,8 +49,9 @@ logs.
 - `colab_adc.json` must carry `quota_project_id`; every upstream Colab MCP call
   must send `X-Goog-User-Project: <quota_project_id>` or `create_runtime` fails
   with HTTP `403`.
-- `execute_code` enforces a `oneof target` constraint: pass `session` OR
-  `runtime`, never both.
+- Upstream Colab MCP enforces the `execute_code` `oneof target` constraint
+  (`session` or `runtime`, never both); the broker validates schemas only for
+  `CUSTOM_TOOL_MAP` tools and forwards `execute_code` arguments verbatim.
 - Contents API root is `/` while runtime `cwd` is `/content`, and PUT creates
   mode `0o644`. Always write under `content/.colab-broker/...` and keep
   `SUPPORTS_POSIX_MODE = False` until runtime mode handling exists.
