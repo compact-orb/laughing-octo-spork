@@ -23,7 +23,12 @@ from tests.helpers import FakeUpstreamServer, make_rsa_keypair_pem
 def _decode_jwt_claims(token: str) -> dict[str, object]:
     payload = token.split(".")[1]
     pad = "=" * (-len(payload) % 4)
-    return json.loads(base64.urlsafe_b64decode(payload + pad).decode("utf-8"))
+    decoded: object = json.loads(
+        base64.urlsafe_b64decode(payload + pad).decode("utf-8")
+    )
+    assert isinstance(decoded, dict)
+    claims: dict[str, object] = {str(k): v for k, v in decoded.items()}
+    return claims
 
 
 class TestProviders(unittest.TestCase):

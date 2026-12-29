@@ -1,5 +1,5 @@
 ---
-name: CI
+name: Broker CI
 
 on:
   pull_request:
@@ -15,18 +15,22 @@ concurrency:
     github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# Prefer /usr/bin over the runner's preinstalled /opt/pipx tools.
+env:
+  PATH: /usr/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/sbin:/bin
+
 jobs:
-  ci:
-    name: CI
+  lint:
+    name: Broker Lint & Type Checks
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     steps:
       - name: Checkout Repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Install Validation Tools
+      - name: Install shellcheck and python3-venv
         run: |
           apt_opts=(
             --option=Acquire::Retries=5
@@ -35,14 +39,90 @@ jobs:
             --option=DPkg::Lock::Timeout=60
           )
           sudo apt-get "${apt_opts[@]}" update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install \
+          sudo DEBIAN_FRONTEND=noninteractive apt-get "${apt_opts[@]}" \
+            install \
             --no-install-recommends \
-            "${apt_opts[@]}" \
             --yes \
-            flake8 \
-            mypy \
-            python3-cryptography \
+            python3-venv \
             shellcheck
 
-      - name: Run Lint & Unit Tests
-        run: ./lint.sh
+      - name: Install Pinned Lint Tools
+        run: |
+          venv_dir="${RUNNER_TEMP}/lint-venv"
+          python3 -m venv "${venv_dir}"
+          "${venv_dir}/bin/python" -m pip install \
+            --disable-pip-version-check \
+            --no-cache-dir \
+            cryptography==51.0.1 \
+            flake8==7.5.0 \
+            mypy==2.5.0
+          echo "${venv_dir}/bin" >> "${GITHUB_PATH}"
+
+      - name: Run Broker Lint & Type Checks
+        run: ./lint.sh --lint-only
+
+  test-package:
+    name: Broker Wheel & Unit Tests (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set Up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Build PEP 517 Wheel
+        run: |
+          python -m pip wheel \
+            --disable-pip-version-check \
+            --no-cache-dir \
+            --no-deps \
+            --wheel-dir "${RUNNER_TEMP}/dist" \
+            .
+
+      - name: Install Wheel Into Fresh Virtual Environment
+        run: |
+          venv_dir="${RUNNER_TEMP}/test-venv"
+          python -m venv "${venv_dir}"
+          "${venv_dir}/bin/python" -m pip install \
+            --disable-pip-version-check \
+            --no-cache-dir \
+            "${RUNNER_TEMP}/dist"/colab_mcp-*.whl
+
+      - name: Smoke-Test colab-mcp Console Script
+        run: |
+          set +e
+          stderr="$(
+            env \
+              --unset=COLAB_MCP_CREDENTIALS_DIR \
+              --unset=CREDENTIALS_DIRECTORY \
+              "${RUNNER_TEMP}/test-venv/bin/colab-mcp" 2>&1 >/dev/null
+          )"
+          status=$?
+          set -e
+          if [[ "${status}" -ne 1 ]]; then
+            echo "Expected colab-mcp exit status 1, got ${status}" >&2
+            echo "${stderr}" >&2
+            exit 1
+          fi
+          if [[ "${stderr}" != *"colab-mcp config error:"* ]]; then
+            echo "Expected colab-mcp config error on stderr, got:" >&2
+            echo "${stderr}" >&2
+            exit 1
+          fi
+
+      - name: Run Broker Unit Tests
+        run: |
+          "${RUNNER_TEMP}/test-venv/bin/python" -m unittest discover \
+            --pattern "test_*.py" \
+            --start-directory tests \
+            --verbose
