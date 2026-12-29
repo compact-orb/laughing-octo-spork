@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import base64
+import datetime as dt
 import json
 import os
 import tempfile
 import threading
 import unittest
 import urllib.parse
+from typing import Any
+from unittest import mock
 
 from colab_mcp.audit import (
     AuditLogger,
@@ -16,6 +20,7 @@ from colab_mcp.audit import (
     RECORD_CAP_BYTES,
     SCHEMA_VERSION,
     _decode_cursor,
+    _encode_cursor,
 )
 from colab_mcp.scrub import SecretScrubber
 
@@ -263,34 +268,26 @@ class TestScrubAndAudit(unittest.TestCase):
             page1 = audit.query(tool="target_tool", limit=5)
             self.assertEqual(page1["entries"], [])
             self.assertIsNotNone(page1["next_cursor"])
-            _, c_rid, c_phase = _decode_cursor(str(page1["next_cursor"]))
+            _, c_rid, c_phase, c_fid, c_off = _decode_cursor(
+                str(page1["next_cursor"])
+            )
             self.assertTrue(c_rid.startswith("noise-"))
             self.assertEqual(c_phase, "completed")
+            self.assertIsNotNone(c_fid)
+            self.assertIsNotNone(c_off)
 
-            # Re-querying with the same small budget yields no valid entries
-            # before cursor_key, so next_cursor is None instead of looping.
-            stalled = audit.query(
-                tool="target_tool", limit=5, cursor=page1["next_cursor"]
-            )
-            self.assertEqual(stalled["entries"], [])
-            self.assertIsNone(stalled["next_cursor"])
-
-            # With enough budget to reach older records, cursor resumes cleanly.
-            wide = AuditLogger(
-                self._tmp.name,
-                self.scrubber,
-                scan_budget_bytes=100_000,
-            )
-            try:
-                resumed = wide.query(
-                    tool="target_tool", limit=5, cursor=page1["next_cursor"]
-                )
-                self.assertEqual(
-                    [e["request_id"] for e in resumed["entries"]],
-                    ["match-old-1", "match-old-0"],
-                )
-            finally:
-                wide.close()
+            # Consecutive budget-capped pages advance via positioned cursor
+            # until the older matching entries are returned.
+            collected: list[str] = []
+            cur: str | None = page1["next_cursor"]
+            pages = 0
+            while cur is not None:
+                pages += 1
+                self.assertLess(pages, 20)
+                nxt = audit.query(tool="target_tool", limit=5, cursor=cur)
+                collected.extend(e["request_id"] for e in nxt["entries"])
+                cur = nxt["next_cursor"]
+            self.assertEqual(collected, ["match-old-1", "match-old-0"])
 
             # Partial-match budget exhaustion anchors cursor to last_scanned
             # rather than entries[-1].
@@ -310,7 +307,7 @@ class TestScrubAndAudit(unittest.TestCase):
                 ["match-new-0"],
             )
             self.assertIsNotNone(partial["next_cursor"])
-            _, p_rid, _ = _decode_cursor(str(partial["next_cursor"]))
+            _, p_rid, _, _, _ = _decode_cursor(str(partial["next_cursor"]))
             self.assertNotEqual(p_rid, "match-new-0")
             self.assertTrue(p_rid.startswith("noise-"))
         finally:
@@ -342,7 +339,8 @@ class TestScrubAndAudit(unittest.TestCase):
             # Still not writable while degraded even after directory is gone.
             self.assertFalse(audit.is_writable())
 
-            # Subsequent successful write clears degraded state.
+            # Subsequent successful write clears live degraded state, while
+            # read_audit_log retains sticky audit_degraded until restart.
             audit.write_event(
                 {
                     "request_id": "recover-1",
@@ -353,6 +351,11 @@ class TestScrubAndAudit(unittest.TestCase):
             )
             self.assertFalse(audit.degraded)
             self.assertTrue(audit.is_writable())
+            qres = audit.query(limit=10)
+            self.assertTrue(qres["audit_degraded"])
+            self.assertEqual(
+                [e["request_id"] for e in qres["entries"]], ["recover-1"]
+            )
             audit.close()
 
             # Broken symlink fails is_writable.
@@ -419,6 +422,370 @@ class TestScrubAndAudit(unittest.TestCase):
                 "summary",
             ):
                 self.assertIn(key, entry)
+        finally:
+            audit.close()
+
+    def test_pagination_beyond_budget_and_live_rotation(self) -> None:
+        audit = AuditLogger(
+            self._tmp.name,
+            self.scrubber,
+            max_bytes=10_000,
+            backup_count=2,
+            scan_budget_bytes=2000,
+        )
+        try:
+            base = dt.datetime(2026, 12, 29, 9, 0, 0, tzinfo=dt.timezone.utc)
+            for i in range(40):
+                ts = (base + dt.timedelta(seconds=i)).strftime(
+                    "%Y-%m-%dT%H:%M:%S.%fZ"
+                )
+                audit.write_event(
+                    {
+                        "ts": ts,
+                        "request_id": f"ev-{i:02d}",
+                        "tool": "execute_code",
+                        "phase": "completed",
+                        "status": "ok",
+                        "summary": {"pad": "x" * 240},
+                    }
+                )
+            self.assertTrue(
+                os.path.exists(os.path.join(self._tmp.name, "audit.jsonl.1"))
+            )
+            seen: list[str] = []
+            cur: str | None = None
+            while True:
+                page = audit.query(limit=5, cursor=cur)
+                self.assertFalse(page["audit_degraded"])
+                seen.extend(e["request_id"] for e in page["entries"])
+                cur = page["next_cursor"]
+                if cur is None:
+                    break
+            expected = [f"ev-{i:02d}" for i in reversed(range(40))]
+            self.assertEqual(seen, expected)
+
+            # Live rotation mid-pagination resolves rotated file by identity.
+            p1 = audit.query(limit=5)
+            self.assertIsNotNone(p1["next_cursor"])
+            p1_ids = [e["request_id"] for e in p1["entries"]]
+            for i in range(40, 80):
+                ts = (base + dt.timedelta(seconds=i)).strftime(
+                    "%Y-%m-%dT%H:%M:%S.%fZ"
+                )
+                audit.write_event(
+                    {
+                        "ts": ts,
+                        "request_id": f"ev-{i:02d}",
+                        "tool": "execute_code",
+                        "phase": "completed",
+                        "status": "ok",
+                        "summary": {"pad": "y" * 240},
+                    }
+                )
+            p2 = audit.query(limit=5, cursor=p1["next_cursor"])
+            p2_ids = [e["request_id"] for e in p2["entries"]]
+            self.assertGreater(len(p2_ids), 0)
+            self.assertEqual(set(p1_ids) & set(p2_ids), set())
+            last_p1 = int(p1_ids[-1].split("-")[1])
+            self.assertEqual(
+                p2_ids,
+                [f"ev-{last_p1 - 1 - k:02d}" for k in range(len(p2_ids))],
+            )
+        finally:
+            audit.close()
+
+    def test_legacy_evicted_and_invalid_cursors_and_time_pruning(self) -> None:
+        audit = AuditLogger(
+            self._tmp.name,
+            self.scrubber,
+            max_bytes=4000,
+            backup_count=4,
+            scan_budget_bytes=1200,
+        )
+        try:
+            base = dt.datetime(2026, 12, 29, 8, 0, 0, tzinfo=dt.timezone.utc)
+            for i in range(30):
+                ts = (base + dt.timedelta(seconds=i * 10)).strftime(
+                    "%Y-%m-%dT%H:%M:%S.%fZ"
+                )
+                audit.write_event(
+                    {
+                        "ts": ts,
+                        "request_id": f"t-{i:02d}",
+                        "tool": "s3_list",
+                        "phase": "completed",
+                        "status": "ok",
+                        "summary": {"pad": "k" * 180},
+                    }
+                )
+            # Legacy 3-element cursor fallback via binary search.
+            ts_mid = (base + dt.timedelta(seconds=150)).strftime(
+                "%Y-%m-%dT%H:%M:%S.%fZ"
+            )
+            legacy_cur = _encode_cursor(ts_mid, "t-15", "completed")
+            legacy_ids: list[str] = []
+            cur_l: str | None = legacy_cur
+            while cur_l is not None and len(legacy_ids) < 5:
+                res = audit.query(limit=5 - len(legacy_ids), cursor=cur_l)
+                legacy_ids.extend(e["request_id"] for e in res["entries"])
+                cur_l = res["next_cursor"]
+            self.assertEqual(
+                legacy_ids,
+                ["t-14", "t-13", "t-12", "t-11", "t-10"],
+            )
+
+            # Evicted file_id and mismatched offset fall back cleanly.
+            evicted_cur = _encode_cursor(
+                ts_mid, "t-15", "completed", file_id="deadbeef" * 4,
+                byte_offset=999999,
+            )
+            evicted_ids: list[str] = []
+            cur_e: str | None = evicted_cur
+            while cur_e is not None and len(evicted_ids) < 3:
+                res_ev = audit.query(limit=3 - len(evicted_ids), cursor=cur_e)
+                evicted_ids.extend(e["request_id"] for e in res_ev["entries"])
+                cur_e = res_ev["next_cursor"]
+            self.assertEqual(evicted_ids, ["t-14", "t-13", "t-12"])
+
+            # since/until pruning returns exact window.
+            since_s = (base + dt.timedelta(seconds=50)).strftime(
+                "%Y-%m-%dT%H:%M:%S.%fZ"
+            )
+            until_s = (base + dt.timedelta(seconds=80)).strftime(
+                "%Y-%m-%dT%H:%M:%S.%fZ"
+            )
+            win_ids: list[str] = []
+            cur_w: str | None = None
+            while True:
+                window = audit.query(
+                    since=since_s, until=until_s, limit=10, cursor=cur_w
+                )
+                win_ids.extend(e["request_id"] for e in window["entries"])
+                cur_w = window["next_cursor"]
+                if cur_w is None:
+                    break
+            self.assertEqual(win_ids, ["t-08", "t-07", "t-06", "t-05"])
+
+            # Invalid/tampered/negative-offset cursors raise InvalidCursorError.
+            bad_payloads: list[Any] = [
+                [ts_mid, "t-15", "completed", "abc", -1],
+                [ts_mid, "t-15", "completed", "abc", True],
+                [ts_mid, "t-15", "completed", "", 0],
+                [ts_mid, "t-15", "completed", "abc"],
+                [ts_mid, "t-15", "completed", 123, 0],
+            ]
+            for payload in bad_payloads:
+                tok = base64.urlsafe_b64encode(
+                    json.dumps(payload).encode("utf-8")
+                ).decode("ascii")
+                with self.assertRaises(InvalidCursorError):
+                    audit.query(cursor=tok)
+        finally:
+            audit.close()
+
+    def test_non_blocking_write_and_is_writable_during_slow_query(self) -> None:
+        audit = AuditLogger(self._tmp.name, self.scrubber)
+        in_scan = threading.Event()
+        release_scan = threading.Event()
+        orig_iter = audit._iter_lines_reverse
+
+        def _slow_iter(*args: Any, **kwargs: Any) -> Any:
+            for item in orig_iter(*args, **kwargs):
+                in_scan.set()
+                release_scan.wait(timeout=5)
+                yield item
+
+        try:
+            audit.write_event(
+                {
+                    "request_id": "seed-1",
+                    "tool": "s3_list",
+                    "phase": "completed",
+                    "status": "ok",
+                }
+            )
+            query_out: list[dict[str, Any]] = []
+            with mock.patch.object(
+                audit, "_iter_lines_reverse", side_effect=_slow_iter
+            ):
+                th = threading.Thread(
+                    target=lambda: query_out.append(audit.query(limit=10))
+                )
+                th.start()
+                self.assertTrue(in_scan.wait(timeout=5))
+                # Must not block on self._lock while query is scanning.
+                self.assertTrue(audit.is_writable())
+                self.assertFalse(audit.degraded)
+                audit.write_event(
+                    {
+                        "request_id": "concurrent-2",
+                        "tool": "s3_list",
+                        "phase": "completed",
+                        "status": "ok",
+                    }
+                )
+                release_scan.set()
+                th.join(timeout=5)
+            self.assertEqual(len(query_out), 1)
+            self.assertEqual(
+                [e["request_id"] for e in query_out[0]["entries"]],
+                ["seed-1"],
+            )
+        finally:
+            release_scan.set()
+            audit.close()
+
+    def test_monotonic_timestamps_concurrent_clock_step_and_restart(
+        self,
+    ) -> None:
+        audit = AuditLogger(self._tmp.name, self.scrubber)
+        try:
+            errors: list[Exception] = []
+
+            def _writer(tid: int) -> None:
+                try:
+                    for i in range(15):
+                        audit.write_event(
+                            {
+                                "request_id": f"m-{tid}-{i}",
+                                "tool": "s3_list",
+                                "phase": "completed",
+                                "status": "ok",
+                            }
+                        )
+                except Exception as exc:
+                    errors.append(exc)
+
+            threads = [
+                threading.Thread(target=_writer, args=(t,)) for t in range(4)
+            ]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join()
+            self.assertEqual(errors, [])
+
+            # Full cursor pagination must return all 60 records.
+            all_ids: list[str] = []
+            cur: str | None = None
+            while True:
+                page = audit.query(limit=7, cursor=cur)
+                all_ids.extend(e["request_id"] for e in page["entries"])
+                cur = page["next_cursor"]
+                if cur is None:
+                    break
+            self.assertEqual(len(all_ids), 60)
+            self.assertEqual(len(set(all_ids)), 60)
+
+            # Backward wall-clock step stays strictly monotonic.
+            real_fromisoformat = dt.datetime.fromisoformat
+            t_future = dt.datetime(
+                2030, 1, 1, 0, 0, 0, tzinfo=dt.timezone.utc
+            )
+            t_past = dt.datetime(
+                2025, 1, 1, 0, 0, 0, tzinfo=dt.timezone.utc
+            )
+            with mock.patch("colab_mcp.audit.dt.datetime") as mock_dt:
+                mock_dt.now.side_effect = [t_future, t_past, t_past]
+                mock_dt.fromisoformat.side_effect = real_fromisoformat
+                audit.write_event(
+                    {
+                        "request_id": "clk-0",
+                        "tool": "s3_list",
+                        "phase": "completed",
+                        "status": "ok",
+                    }
+                )
+                audit.write_event(
+                    {
+                        "request_id": "clk-1",
+                        "tool": "s3_list",
+                        "phase": "completed",
+                        "status": "ok",
+                    }
+                )
+            audit.close()
+
+            # New AuditLogger instance seeds _last_ts from tail of audit.jsonl.
+            restarted = AuditLogger(self._tmp.name, self.scrubber)
+            try:
+                with mock.patch("colab_mcp.audit.dt.datetime") as mock_dt:
+                    mock_dt.now.return_value = t_past
+                    mock_dt.fromisoformat.side_effect = real_fromisoformat
+                    restarted.write_event(
+                        {
+                            "request_id": "clk-2",
+                            "tool": "s3_list",
+                            "phase": "completed",
+                            "status": "ok",
+                        }
+                    )
+                res = restarted.query(limit=3)
+                rids = [e["request_id"] for e in res["entries"]]
+                self.assertEqual(rids, ["clk-2", "clk-1", "clk-0"])
+                ts_vals = [e["ts"] for e in res["entries"]]
+                self.assertGreater(ts_vals[0], ts_vals[1])
+                self.assertGreater(ts_vals[1], ts_vals[2])
+            finally:
+                restarted.close()
+        finally:
+            audit.close()
+
+    def test_corrupt_and_non_monotonic_fallback_sets_degraded(self) -> None:
+        audit = AuditLogger(self._tmp.name, self.scrubber)
+        log_path = os.path.join(self._tmp.name, "audit.jsonl")
+        try:
+            # Non-monotonic manual timestamps + corrupt mid-file line.
+            lines = [
+                json.dumps(
+                    {
+                        "schema_version": SCHEMA_VERSION,
+                        "ts": "2026-12-29T10:00:00.000000Z",
+                        "request_id": "n-0",
+                        "tool": "s3_list",
+                        "phase": "completed",
+                        "status": "ok",
+                    }
+                ),
+                "{corrupt-json-line",
+                json.dumps(
+                    {
+                        "schema_version": SCHEMA_VERSION,
+                        "ts": "2026-12-29T10:00:20.000000Z",
+                        "request_id": "n-2",
+                        "tool": "s3_list",
+                        "phase": "completed",
+                        "status": "ok",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "schema_version": SCHEMA_VERSION,
+                        "ts": "2026-12-29T10:00:10.000000Z",
+                        "request_id": "n-1",
+                        "tool": "s3_list",
+                        "phase": "completed",
+                        "status": "ok",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "schema_version": SCHEMA_VERSION,
+                        "ts": "2026-12-29T10:00:30.000000Z",
+                        "request_id": "n-3",
+                        "tool": "s3_list",
+                        "phase": "completed",
+                        "status": "ok",
+                    }
+                ),
+            ]
+            with open(log_path, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(lines) + "\n")
+            res = audit.query(until="2026-12-29T10:00:15.000000Z", limit=10)
+            self.assertTrue(res["audit_degraded"])
+            self.assertEqual(
+                [e["request_id"] for e in res["entries"]], ["n-1", "n-0"]
+            )
         finally:
             audit.close()
 

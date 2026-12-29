@@ -905,6 +905,26 @@ class TestServer(unittest.TestCase):
             self.assertTrue(hz["ok"])
             self.assertTrue(hz["audit_log_writable"])
             self.assertFalse(hz["audit_degraded"])
+
+            # read_audit_log stays audit_degraded: true until process restart.
+            req_body = json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 99,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "read_audit_log",
+                        "arguments": {"limit": 10},
+                    },
+                }
+            ).encode("utf-8")
+            st, _, raw = _http_req(port, "POST", "/mcp", req_body)
+            self.assertEqual(st, 200)
+            audit_res = json.loads(raw)["result"]["structuredContent"]
+            self.assertTrue(audit_res["audit_degraded"])
+            self.assertIn(
+                "ok-1", [e["request_id"] for e in audit_res["entries"]]
+            )
         finally:
             if os.path.isdir(log_path):
                 os.rmdir(log_path)
