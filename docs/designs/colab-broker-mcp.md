@@ -502,22 +502,29 @@ tool whose optional provider is `unconfigured` returns `isError: true` with
     *   *Behavior:* Read-only newest-first 64 KiB chunked backward scan over
         `audit.jsonl`, `audit.jsonl.1`..`.4` (inclusive `since`/`until`, hard
         4 MiB per-call scan budget returning `next_cursor` on partial scans,
-        base64 JSON `[ts, request_id, phase]` cursor). Rejects malformed
+        opaque base64url cursor carrying `[ts, request_id, phase, file_id,
+        byte_offset]` with backward-compatible `[ts, request_id, phase]`
+        decoding and timestamp binary-search fallback). Rejects malformed
         `since`/`until`, invalid `cursor`, or `limit > 200` with
         `policy_rejected`. Returns bounded metadata summaries only.
     *   *Output:* `entries[]`, `next_cursor`, `audit_degraded` (`true` if any
-        audit write failed since startup or any malformed JSONL line was
-        skipped during the scan).
+        audit write failed since process startup — sticky until restart even
+        after later writes succeed — or if any malformed JSONL line was
+        skipped (`corrupt_seen`) or any file open/stat/read error occurred
+        (`read_error`) during the scan).
 
 ### Startup, Health Check & Error Taxonomy
 
 `GET /healthz` returns HTTP `200` when `ok: true` and HTTP `503` when
 `ok: false`, with body `{"ok": bool, "providers": {"colab": ..., "gcp": ...,
-"github": ..., "bunny_s3": ...}, "audit_log_writable": bool, "uptime_s": int}`
-(zero upstream calls, zero secrets). `ok` is `true` iff `colab` is
-`"configured"` and `audit_log_writable` is `true` (optional providers marked
-`"unconfigured"` keep `ok: true`). Allowed `providers.<name>` enum:
-`"configured" | "unconfigured" | "error"`.
+"github": ..., "bunny_s3": ...}, "audit_log_writable": bool,
+"audit_degraded": bool, "uptime_s": int}` (zero upstream calls, zero secrets).
+`ok` is `true` iff `colab` is `"configured"`, `audit_log_writable` is `true`,
+and `audit_degraded` is `false` (optional providers marked `"unconfigured"`
+keep `ok: true`). Unlike `read_audit_log`'s sticky write-loss latch,
+`/healthz`'s `audit_degraded` tracks recoverable live write health and returns
+to `false` (HTTP `200`) once a subsequent audit write succeeds. Allowed
+`providers.<name>` enum: `"configured" | "unconfigured" | "error"`.
 
 Request processing order: JSON-RPC parse (`-32700`) -> schema/argument
 validation (`-32602`) -> provider-configured / allowlist / key validation
@@ -597,9 +604,13 @@ precision so `[ts, request_id, phase]` uniquely orders every record.
 *   **Rotation & size cap:** Stdlib `RotatingFileHandler` with bare
     `%(message)s` formatter under a mutex caps storage at 50 MiB
     (`maxBytes=10*1024*1024`, `backupCount=4`). Before JSON serialization,
-    records exceeding `8192` bytes truncate `summary` string values and set
-    `"truncated": true` so JSONL stays valid. Startup/crash logs go to
-    `stderr` (`systemd-journald`).
+    records exceeding `8192` bytes set `"truncated": true` and run a 5-stage
+    progressive fallback so JSONL stays valid and bounded: (1) truncate
+    `summary` string values to 256 chars; (2) replace `summary` with
+    `{"note": "summary omitted (exceeded 8 KiB cap)"}`; (3) truncate non-fixed
+    envelope string fields to 256 chars; (4) drop non-envelope keys; (5)
+    progressively shrink remaining non-fixed string fields to 128, 64, 32, and
+    16 chars. Startup/crash logs go to `stderr` (`systemd-journald`).
 
 ### Hardened Systemd Unit Baseline (`colab-mcp.service`)
 
@@ -936,16 +947,25 @@ before starting Phase 1b.
         mutex-protected) writing `<state_dir>/audit.jsonl` (files scanned:
         `audit.jsonl`, `audit.jsonl.1`..`.4`). Emit `"schema_version": 1`,
         microsecond UTC `ts`, `phase` (`"started" | "completed"`), `status`
-        (`"pending" | "ok" | "error"`). Enforce 8 KiB record cap by truncating
-        `summary` strings and setting `"truncated": true` before JSON dump.
-        Expose `write_event(record)` (raising `AuditWriteError` and latching
-        `degraded=True` on failure) and
-        `query(since, until, tool, request_id, limit=50, cursor=None)` using a
-        64 KiB backward chunked scan, 4 MiB scan budget, base64
-        `[ts, request_id, phase]` cursor resuming across rotated files, and
-        raising `InvalidCursorError` (mapped to `policy_rejected`) on invalid
-        `cursor`, malformed `since`/`until`, or `limit > 200`. No edit/delete
-        methods.
+        (`"pending" | "ok" | "error"`). Enforce 8 KiB record cap via a 5-stage
+        truncation cascade setting `"truncated": true` (truncate `summary`
+        strings to 256 chars, omit `summary`, truncate non-fixed envelope
+        strings to 256 chars, drop non-envelope keys, shrink remaining
+        non-fixed string fields down to 16 chars). Expose
+        `write_event(record)` (assigning monotonic UTC timestamps under the
+        write lock, raising `AuditWriteError` on failure, setting recoverable
+        `degraded=True` for `/healthz`/`is_writable()` and sticky
+        `ever_write_failed=True` until process restart for `read_audit_log`)
+        and `query(since, until, tool, request_id, limit=50, cursor=None)`
+        using a non-blocking descriptor snapshot (`ExitStack`), 64 KiB
+        backward chunked scan, configurable scan budget (default 4 MiB),
+        positioned opaque cursor (hashed file identity + byte offset,
+        backward-compatible with `[ts, request_id, phase]`) with boundary
+        probing and timestamp binary-search fallback across rotated files,
+        setting `audit_degraded` on prior write failure, `corrupt_seen`, or
+        `read_error`, and raising `InvalidCursorError` (mapped to
+        `policy_rejected`) on invalid `cursor`, malformed `since`/`until`, or
+        `limit > 200`. No edit/delete methods.
 7.  `src/colab_mcp/upstream_colab.py` (Implemented)
     *   **Type / Scope:** Colab MCP Streamable HTTP Adapter
     *   **Implemented:** Use `http.client` with TLS verification (no

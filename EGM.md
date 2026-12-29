@@ -52,8 +52,9 @@ return `auth_error` when called.
 - `GET /mcp` returns `405` (`Allow: POST, DELETE`); `DELETE /mcp` returns `204`;
   `notifications/initialized` returns HTTP `202`, while unrecognized methods
   return JSON-RPC `-32601` on HTTP `200`.
-- `GET /healthz` returns `200` when Colab ADC and audit log are ready, else
-  `503`.
+- `GET /healthz` returns `200` when Colab ADC is configured, the audit log is
+  writable, and live `audit_degraded` is `false`; otherwise `503` (recovers to
+  `200` once a subsequent audit write succeeds).
 - Custom tools (`additionalProperties: false`): `inject_gcp_token`,
   `inject_github_token`, `s3_list`, `s3_presign`, `read_audit_log`.
 - Non-blocking lanes: `EXECUTE_CONCURRENCY = 2`, `CONTROL_CONCURRENCY = 4`;
@@ -77,6 +78,12 @@ return `auth_error` when called.
   forms (limiting capacity to 32 distinct secrets when both forms differ) for
   90 minutes, plus regex backstops for Google/GitHub/Bearer/SigV4/Colab tokens
   and PEM blocks.
-- Records cap at 8 KiB by truncating `summary` strings and setting
-  `"truncated": true`. `read_audit_log` scans backward in 64 KiB chunks up to
-  4 MiB across rotated files with a base64 `[ts, request_id, phase]` cursor.
+- Records cap at 8 KiB with `"truncated": true` via a 5-stage fallback
+  (truncate `summary` strings to 256 chars, omit `summary`, truncate non-fixed
+  envelope strings to 256 chars, drop non-envelope keys, shrink remaining
+  non-fixed strings down to 16 chars). `read_audit_log` snapshots descriptors
+  under lock, scans backward in 64 KiB chunks up to 4 MiB per call across
+  rotated files using a positioned opaque cursor (with legacy
+  `[ts, request_id, phase]` and timestamp binary-search fallback), and reports
+  `audit_degraded: true` on any prior write failure since startup (sticky until
+  restart), corrupt JSONL, or file read error.

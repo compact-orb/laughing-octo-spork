@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import dataclasses
 import datetime as dt
+import hashlib
 import json
 import logging
 import logging.handlers
 import os
 import threading
-from typing import Any, Iterator
+from typing import Any, BinaryIO, Iterator
 
 from .scrub import SecretScrubber
 
@@ -23,6 +25,8 @@ SCAN_BUDGET_BYTES = 4 * 1024 * 1024
 MAX_QUERY_LIMIT = 200
 VALID_PHASES = ("started", "completed")
 VALID_STATUSES = ("pending", "ok", "error")
+_SEEK_SAFETY_MARGIN = dt.timedelta(seconds=5)
+_MAX_BSEARCH_ITERS = 64
 _ENVELOPE_KEYS = frozenset(
     {
         "schema_version",
@@ -47,6 +51,7 @@ _FIXED_KEYS = frozenset(
 )
 
 _EntryKey = tuple[dt.datetime, str, int]
+_DecodedCursor = tuple[dt.datetime, str, str, str | None, int | None]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -57,6 +62,22 @@ class _QueryParams:
     request_id: str | None
     limit: int
     cursor_key: _EntryKey | None
+    cursor_file_id: str | None = None
+    cursor_offset: int | None = None
+
+
+@dataclasses.dataclass(frozen=True)
+class _FileSnapshot:
+    fh: BinaryIO
+    end_pos: int
+    file_id: str
+
+
+@dataclasses.dataclass(frozen=True)
+class _Anchor:
+    entry: dict[str, Any]
+    file_id: str
+    byte_offset: int
 
 
 @dataclasses.dataclass
@@ -66,7 +87,8 @@ class _ScanState:
     corrupt_seen: bool = False
     exhausted_budget: bool = False
     has_more: bool = False
-    last_scanned: dict[str, Any] | None = None
+    last_scanned: _Anchor | None = None
+    last_returned: _Anchor | None = None
 
 
 class AuditWriteError(Exception):
@@ -81,6 +103,11 @@ def utc_now_rfc3339() -> str:
     """Return current UTC time in microsecond RFC 3339 format."""
     now = dt.datetime.now(dt.timezone.utc)
     return now.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _file_identity(st: os.stat_result) -> str:
+    raw = f"{st.st_dev}:{st.st_ino}".encode("ascii")
+    return hashlib.sha256(raw).hexdigest()[:32]
 
 
 def _parse_rfc3339(raw: str, label: str) -> dt.datetime:
@@ -107,12 +134,23 @@ def _parse_rfc3339(raw: str, label: str) -> dt.datetime:
     return parsed.astimezone(dt.timezone.utc)
 
 
-def _encode_cursor(ts: str, request_id: str, phase: str) -> str:
-    payload = json.dumps([ts, request_id, phase], separators=(",", ":"))
+def _encode_cursor(
+    ts: str,
+    request_id: str,
+    phase: str,
+    file_id: str | None = None,
+    byte_offset: int | None = None,
+) -> str:
+    payload_obj: list[Any]
+    if file_id is not None and byte_offset is not None:
+        payload_obj = [ts, request_id, phase, file_id, byte_offset]
+    else:
+        payload_obj = [ts, request_id, phase]
+    payload = json.dumps(payload_obj, separators=(",", ":"))
     return base64.urlsafe_b64encode(payload.encode("utf-8")).decode("ascii")
 
 
-def _decode_cursor(raw: str) -> tuple[dt.datetime, str, str]:
+def _decode_cursor(raw: str) -> _DecodedCursor:
     if not isinstance(raw, str) or not raw.strip():
         raise InvalidCursorError(
             "cursor must be a non-empty string; pass next_cursor from a "
@@ -126,17 +164,43 @@ def _decode_cursor(raw: str) -> tuple[dt.datetime, str, str]:
             "invalid cursor encoding; pass next_cursor from a previous "
             "read_audit_log response"
         ) from exc
+    if not isinstance(data, list) or len(data) not in (3, 5):
+        raise InvalidCursorError(
+            "invalid cursor payload; pass next_cursor from a previous "
+            "read_audit_log response"
+        )
     if (
-        not isinstance(data, list)
-        or len(data) != 3
-        or not all(isinstance(x, str) for x in data)
+        not all(isinstance(x, str) for x in data[:3])
         or data[2] not in VALID_PHASES
     ):
         raise InvalidCursorError(
             "invalid cursor payload; pass next_cursor from a previous "
             "read_audit_log response"
         )
-    return _parse_rfc3339(data[0], "cursor ts"), data[1], data[2]
+    file_id: str | None = None
+    byte_offset: int | None = None
+    if len(data) == 5:
+        raw_fid, raw_off = data[3], data[4]
+        if (
+            not isinstance(raw_fid, str)
+            or not raw_fid
+            or isinstance(raw_off, bool)
+            or not isinstance(raw_off, int)
+            or raw_off < 0
+        ):
+            raise InvalidCursorError(
+                "invalid cursor position; pass next_cursor from a previous "
+                "read_audit_log response"
+            )
+        file_id = raw_fid
+        byte_offset = raw_off
+    return (
+        _parse_rfc3339(data[0], "cursor ts"),
+        data[1],
+        data[2],
+        file_id,
+        byte_offset,
+    )
 
 
 def _phase_rank(phase: str) -> int:
@@ -219,8 +283,12 @@ def _parse_query_params(
     since_dt = _parse_rfc3339(since, "since") if since is not None else None
     until_dt = _parse_rfc3339(until, "until") if until is not None else None
     cursor_key: _EntryKey | None = None
+    cursor_file_id: str | None = None
+    cursor_offset: int | None = None
     if cursor is not None:
-        c_ts, c_rid, c_phase = _decode_cursor(cursor)
+        c_ts, c_rid, c_phase, cursor_file_id, cursor_offset = _decode_cursor(
+            cursor
+        )
         cursor_key = (c_ts, c_rid, _phase_rank(c_phase))
     return _QueryParams(
         since_dt=since_dt,
@@ -229,6 +297,8 @@ def _parse_query_params(
         request_id=request_id,
         limit=limit,
         cursor_key=cursor_key,
+        cursor_file_id=cursor_file_id,
+        cursor_offset=cursor_offset,
     )
 
 
@@ -265,21 +335,160 @@ def _matches_filters(
     return True
 
 
-def _build_next_cursor(
-    entries: list[dict[str, Any]], state: _ScanState
-) -> str | None:
-    anchor: dict[str, Any] | None = None
-    if state.has_more and entries:
-        anchor = entries[-1]
+def _build_next_cursor(state: _ScanState) -> str | None:
+    anchor: _Anchor | None = None
+    if state.has_more and state.last_returned is not None:
+        anchor = state.last_returned
     elif state.exhausted_budget:
         anchor = state.last_scanned
     if anchor is None:
         return None
     return _encode_cursor(
-        str(anchor["ts"]),
-        str(anchor["request_id"]),
-        str(anchor["phase"]),
+        str(anchor.entry["ts"]),
+        str(anchor.entry["request_id"]),
+        str(anchor.entry["phase"]),
+        file_id=anchor.file_id,
+        byte_offset=anchor.byte_offset,
     )
+
+
+def _read_line_at(
+    fh: BinaryIO, offset: int, end_pos: int
+) -> tuple[dict[str, Any], _EntryKey] | None:
+    if offset < 0 or offset >= end_pos:
+        return None
+    if offset > 0:
+        fh.seek(offset - 1)
+        if fh.read(1) != b"\n":
+            return None
+    else:
+        fh.seek(0)
+    buf = fh.read(min(end_pos - offset, READ_CHUNK_BYTES))
+    nl = buf.find(b"\n")
+    if nl != -1:
+        raw_line = buf[:nl]
+    elif offset + len(buf) == end_pos:
+        raw_line = buf
+    else:
+        return None
+    if not raw_line:
+        return None
+    return _decode_entry(raw_line)
+
+
+def _read_line_at_or_after(
+    fh: BinaryIO, pos: int, end_pos: int
+) -> tuple[int, int, bytes] | None:
+    if pos < 0 or pos >= end_pos:
+        return None
+    line_start = pos
+    if pos > 0:
+        fh.seek(pos)
+        scan_pos = pos
+        found = False
+        while scan_pos < end_pos:
+            chunk = fh.read(min(READ_CHUNK_BYTES, end_pos - scan_pos))
+            if not chunk:
+                return None
+            nl = chunk.find(b"\n")
+            if nl != -1:
+                line_start = scan_pos + nl + 1
+                found = True
+                break
+            scan_pos += len(chunk)
+        if not found or line_start >= end_pos:
+            return None
+    fh.seek(line_start)
+    buf = fh.read(min(end_pos - line_start, READ_CHUNK_BYTES))
+    if not buf:
+        return None
+    nl = buf.find(b"\n")
+    if nl != -1:
+        return line_start, line_start + nl + 1, buf[:nl]
+    if line_start + len(buf) == end_pos:
+        return line_start, end_pos, buf
+    return None
+
+
+def _probe_file_bounds(
+    snap: _FileSnapshot, state: _ScanState
+) -> tuple[dt.datetime, dt.datetime] | None:
+    if snap.end_pos <= 0:
+        return None
+    snap.fh.seek(0)
+    head = snap.fh.read(min(snap.end_pos, READ_CHUNK_BYTES))
+    nl = head.find(b"\n")
+    first_raw = head[:nl] if nl != -1 else head
+    if not first_raw:
+        return None
+    first_dec = _decode_entry(first_raw)
+    if first_dec is None:
+        state.corrupt_seen = True
+        return None
+
+    tail_start = max(0, snap.end_pos - READ_CHUNK_BYTES)
+    snap.fh.seek(tail_start)
+    tail = snap.fh.read(snap.end_pos - tail_start).rstrip(b"\n")
+    if not tail:
+        return None
+    last_nl = tail.rfind(b"\n")
+    last_raw = tail[last_nl + 1:] if last_nl != -1 else tail
+    last_dec = _decode_entry(last_raw)
+    if last_dec is None:
+        state.corrupt_seen = True
+        return None
+
+    first_ts = first_dec[1][0]
+    last_ts = last_dec[1][0]
+    if first_ts > last_ts:
+        return None
+    return first_ts, last_ts
+
+
+def _bsearch_upper_offset(
+    fh: BinaryIO,
+    end_pos: int,
+    first_ts: dt.datetime,
+    last_ts: dt.datetime,
+    target_dt: dt.datetime,
+    state: _ScanState,
+) -> int:
+    lo = 0
+    hi = end_pos
+    prev_lo_ts = first_ts
+    prev_hi_ts = last_ts
+    for _ in range(_MAX_BSEARCH_ITERS):
+        if lo >= hi:
+            break
+        mid = (lo + hi) // 2
+        probed = _read_line_at_or_after(fh, mid, end_pos)
+        if probed is None or probed[0] >= hi:
+            break
+        line_start, line_end, raw_line = probed
+        if not raw_line:
+            return end_pos
+        decoded = _decode_entry(raw_line)
+        if decoded is None:
+            state.corrupt_seen = True
+            return end_pos
+        mid_ts = decoded[1][0]
+        if mid_ts < prev_lo_ts or mid_ts > prev_hi_ts:
+            return end_pos
+        if mid_ts <= target_dt:
+            lo = line_end
+            prev_lo_ts = mid_ts
+        else:
+            hi = line_start
+            prev_hi_ts = mid_ts
+    return hi
+
+
+def _upper_bound_dt(params: _QueryParams) -> dt.datetime | None:
+    if params.cursor_key is not None and params.until_dt is not None:
+        return min(params.cursor_key[0], params.until_dt)
+    if params.cursor_key is not None:
+        return params.cursor_key[0]
+    return params.until_dt
 
 
 class _StrictRotatingHandler(logging.handlers.RotatingFileHandler):
@@ -307,7 +516,12 @@ class AuditLogger:
         self._backup_count = backup_count
         self._scan_budget_bytes = scan_budget_bytes
         self._lock = threading.Lock()
+        # Recoverable live write-health flag used by /healthz and is_writable.
         self._degraded = False
+        # Sticky write-loss latch until process restart for read_audit_log.
+        self._ever_write_failed = False
+        self._last_ts: dt.datetime | None = None
+        self._last_ts_seeded = False
         self._handler: _StrictRotatingHandler | None = None
 
     @property
@@ -356,6 +570,34 @@ class AuditLogger:
             )
         return True
 
+    def _seed_last_ts_locked(self) -> None:
+        try:
+            with open(self._log_path, "rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                end_pos = fh.tell()
+                start_pos = max(0, end_pos - READ_CHUNK_BYTES)
+                fh.seek(start_pos)
+                data = fh.read(end_pos - start_pos)
+        except FileNotFoundError:
+            self._last_ts_seeded = True
+            return
+        except OSError:
+            return
+        self._last_ts_seeded = True
+        for raw_line in reversed(data.split(b"\n")):
+            if not raw_line:
+                continue
+            decoded = _decode_entry(raw_line)
+            if decoded is not None:
+                self._last_ts = decoded[1][0]
+                return
+
+    def _next_monotonic_ts_locked(self) -> tuple[dt.datetime, str]:
+        now = dt.datetime.now(dt.timezone.utc)
+        if self._last_ts is not None and now <= self._last_ts:
+            now = self._last_ts + dt.timedelta(microseconds=1)
+        return now, now.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
     def write_event(self, record: dict[str, Any]) -> None:
         phase = record.get("phase")
         status = record.get("status")
@@ -364,14 +606,27 @@ class AuditLogger:
         if status not in VALID_STATUSES:
             raise ValueError(f"invalid audit status: {status}")
 
+        has_explicit_ts = "ts" in record
         enriched: dict[str, Any] = {"schema_version": SCHEMA_VERSION}
         enriched.update(record)
-        enriched.setdefault("ts", utc_now_rfc3339())
         enriched.setdefault("truncated", False)
         scrubbed = self._scrubber.scrub_obj(enriched)
-        line = _serialize_bounded(scrubbed)
 
         with self._lock:
+            if not self._last_ts_seeded:
+                self._seed_last_ts_locked()
+            candidate_ts: dt.datetime | None = None
+            if not has_explicit_ts:
+                candidate_ts, ts_str = self._next_monotonic_ts_locked()
+                scrubbed["ts"] = ts_str
+            else:
+                try:
+                    candidate_ts = _parse_rfc3339(
+                        str(scrubbed.get("ts", "")), "entry ts"
+                    )
+                except InvalidCursorError:
+                    candidate_ts = None
+            line = _serialize_bounded(scrubbed)
             try:
                 handler = self._ensure_handler_locked()
                 msg_rec = logging.LogRecord(
@@ -385,10 +640,16 @@ class AuditLogger:
                 )
                 handler.emit(msg_rec)
                 handler.flush()
+                # Live write health recovers on success, while
+                # _ever_write_failed stays latched until process restart.
                 self._degraded = False
+                if candidate_ts is not None and (
+                    self._last_ts is None or candidate_ts > self._last_ts
+                ):
+                    self._last_ts = candidate_ts
             except Exception as exc:
-                # Sticky until restart so read_audit_log surfaces prior loss.
                 self._degraded = True
+                self._ever_write_failed = True
                 self._close_handler_locked()
                 raise AuditWriteError(f"audit write failed: {exc}") from exc
 
@@ -398,48 +659,50 @@ class AuditLogger:
         ]
 
     def _iter_lines_reverse(
-        self, path: str, state: _ScanState
-    ) -> Iterator[bytes]:
-        # budget is a shared 4 MiB cap across rotated files to bound scan I/O.
+        self, snap: _FileSnapshot, start_pos: int, state: _ScanState
+    ) -> Iterator[tuple[int, bytes]]:
+        # Shared per-query byte cap (self._scan_budget_bytes, default 4 MiB)
+        # across rotated files to bound scan I/O.
         try:
-            fh = open(path, "rb")
-        except FileNotFoundError:
-            return
+            pos = min(start_pos, snap.end_pos)
+            rem = b""
+            while pos > 0 and state.remaining_bytes > 0:
+                to_read = min(
+                    READ_CHUNK_BYTES, pos, state.remaining_bytes
+                )
+                pos -= to_read
+                state.remaining_bytes -= to_read
+                snap.fh.seek(pos)
+                chunk = snap.fh.read(to_read)
+                data = chunk + rem
+                parts = data.split(b"\n")
+                rem = parts[0]
+                offset = pos + len(parts[0]) + 1
+                lines_with_offsets: list[tuple[int, bytes]] = []
+                for part in parts[1:]:
+                    if part:
+                        lines_with_offsets.append((offset, part))
+                    offset += len(part) + 1
+                for line_offset, line in reversed(lines_with_offsets):
+                    yield line_offset, line
+            if rem and pos == 0:
+                yield 0, rem
+            if pos > 0 and state.remaining_bytes <= 0:
+                state.exhausted_budget = True
         except OSError:
             state.read_error = True
-            return
-        with fh:
-            try:
-                fh.seek(0, os.SEEK_END)
-                pos = fh.tell()
-                rem = b""
-                while pos > 0 and state.remaining_bytes > 0:
-                    to_read = min(
-                        READ_CHUNK_BYTES, pos, state.remaining_bytes
-                    )
-                    pos -= to_read
-                    state.remaining_bytes -= to_read
-                    fh.seek(pos)
-                    chunk = fh.read(to_read)
-                    data = chunk + rem
-                    parts = data.split(b"\n")
-                    rem = parts[0]
-                    for line in reversed(parts[1:]):
-                        if line:
-                            yield line
-                if rem and pos == 0:
-                    yield rem
-            except OSError:
-                state.read_error = True
 
     def _scan_file(
         self,
-        fpath: str,
+        snap: _FileSnapshot,
+        start_pos: int,
         params: _QueryParams,
         state: _ScanState,
         entries: list[dict[str, Any]],
     ) -> None:
-        for raw_line in self._iter_lines_reverse(fpath, state):
+        for line_offset, raw_line in self._iter_lines_reverse(
+            snap, start_pos, state
+        ):
             decoded = _decode_entry(raw_line)
             if decoded is None:
                 state.corrupt_seen = True
@@ -447,13 +710,90 @@ class AuditLogger:
             entry, ekey = decoded
             if params.cursor_key is not None and ekey >= params.cursor_key:
                 continue
-            state.last_scanned = entry
+            anchor = _Anchor(
+                entry=entry, file_id=snap.file_id, byte_offset=line_offset
+            )
+            state.last_scanned = anchor
             if not _matches_filters(entry, ekey, params):
                 continue
             if len(entries) >= params.limit:
                 state.has_more = True
                 return
             entries.append(entry)
+            state.last_returned = anchor
+
+    def _locate_cursor_start(
+        self,
+        snapshots: list[_FileSnapshot],
+        params: _QueryParams,
+        state: _ScanState,
+    ) -> tuple[int, int] | None:
+        if (
+            params.cursor_key is None
+            or params.cursor_file_id is None
+            or params.cursor_offset is None
+        ):
+            return None
+        for idx, snap in enumerate(snapshots):
+            if snap.file_id != params.cursor_file_id:
+                continue
+            try:
+                decoded = _read_line_at(
+                    snap.fh, params.cursor_offset, snap.end_pos
+                )
+            except OSError:
+                state.read_error = True
+                return None
+            if decoded is not None and decoded[1] == params.cursor_key:
+                return idx, params.cursor_offset
+            return None
+        return None
+
+    def _resolve_fallback_start(
+        self,
+        snap: _FileSnapshot,
+        max_end: int,
+        upper_dt: dt.datetime | None,
+        lower_dt: dt.datetime | None,
+        state: _ScanState,
+    ) -> int | None:
+        if max_end <= 0:
+            return None
+        if upper_dt is None and lower_dt is None:
+            return max_end
+        bounded_snap = _FileSnapshot(
+            fh=snap.fh, end_pos=max_end, file_id=snap.file_id
+        )
+        try:
+            bounds = _probe_file_bounds(bounded_snap, state)
+        except OSError:
+            state.read_error = True
+            return None
+        if bounds is None:
+            return max_end
+        first_ts, last_ts = bounds
+        if (
+            upper_dt is not None
+            and first_ts > upper_dt + _SEEK_SAFETY_MARGIN
+        ):
+            return None
+        if (
+            lower_dt is not None
+            and last_ts < lower_dt - _SEEK_SAFETY_MARGIN
+        ):
+            return None
+        if upper_dt is None:
+            return max_end
+        target_dt = upper_dt + _SEEK_SAFETY_MARGIN
+        if last_ts <= target_dt:
+            return max_end
+        try:
+            return _bsearch_upper_offset(
+                snap.fh, max_end, first_ts, last_ts, target_dt, state
+            )
+        except OSError:
+            state.read_error = True
+            return None
 
     def query(
         self,
@@ -470,21 +810,78 @@ class AuditLogger:
         files = self._rotated_paths()
         entries: list[dict[str, Any]] = []
         state = _ScanState(remaining_bytes=self._scan_budget_bytes)
+        snapshots: list[_FileSnapshot] = []
 
-        with self._lock:
-            degraded_latch = self._degraded
-            for fpath in files:
-                self._scan_file(fpath, params, state, entries)
+        with contextlib.ExitStack() as stack:
+            with self._lock:
+                ever_write_failed = self._ever_write_failed
+                for fpath in files:
+                    try:
+                        fh = open(fpath, "rb")
+                    except FileNotFoundError:
+                        continue
+                    except OSError:
+                        state.read_error = True
+                        continue
+                    stack.enter_context(fh)
+                    try:
+                        st = os.fstat(fh.fileno())
+                    except OSError:
+                        state.read_error = True
+                        continue
+                    snapshots.append(
+                        _FileSnapshot(
+                            fh=fh,
+                            end_pos=st.st_size,
+                            file_id=_file_identity(st),
+                        )
+                    )
+
+            cursor_pos = self._locate_cursor_start(snapshots, params, state)
+            upper_dt = _upper_bound_dt(params)
+            start_idx = cursor_pos[0] if cursor_pos is not None else 0
+
+            for idx in range(start_idx, len(snapshots)):
+                snap = snapshots[idx]
+                if cursor_pos is not None and idx == start_idx:
+                    anchor_off = cursor_pos[1]
+                    if (
+                        params.until_dt is not None
+                        and params.cursor_key is not None
+                        and params.until_dt < params.cursor_key[0]
+                    ):
+                        start_pos = self._resolve_fallback_start(
+                            snap,
+                            anchor_off,
+                            params.until_dt,
+                            params.since_dt,
+                            state,
+                        )
+                    else:
+                        start_pos = anchor_off if anchor_off > 0 else None
+                elif cursor_pos is not None:
+                    start_pos = self._resolve_fallback_start(
+                        snap, snap.end_pos, None, params.since_dt, state
+                    )
+                else:
+                    start_pos = self._resolve_fallback_start(
+                        snap, snap.end_pos, upper_dt, params.since_dt, state
+                    )
+
+                if start_pos is None:
+                    continue
+                self._scan_file(snap, start_pos, params, state, entries)
                 if state.has_more:
                     break
                 if state.remaining_bytes <= 0:
-                    state.exhausted_budget = True
+                    if idx + 1 < len(snapshots):
+                        state.exhausted_budget = True
                     break
 
         return {
             "entries": entries,
-            "next_cursor": _build_next_cursor(entries, state),
+            "next_cursor": _build_next_cursor(state),
             "audit_degraded": (
-                degraded_latch or state.corrupt_seen or state.read_error
+                ever_write_failed or state.corrupt_seen or state.read_error
             ),
         }
