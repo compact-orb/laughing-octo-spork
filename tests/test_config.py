@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 from colab_mcp.config import ConfigError, load_config
-from tests.helpers import make_rsa_keypair_pem, write_json
+from tests.helpers import cached_rsa_keypair_pem, write_json
 
 
 def _valid_adc() -> dict[str, str]:
@@ -40,21 +40,25 @@ class TestConfig(unittest.TestCase):
         return env
 
     def test_missing_env_dirs_fails(self) -> None:
-        with self.assertRaises(ConfigError):
+        with self.assertRaises(ConfigError) as ctx:
             load_config({})
+        self.assertIn("LoadCredential", str(ctx.exception))
         with self.assertRaises(ConfigError):
             load_config({"COLAB_MCP_CREDENTIALS_DIR": self.creds})
 
     def test_missing_required_adc_fails(self) -> None:
-        with self.assertRaises(ConfigError):
+        with self.assertRaises(ConfigError) as ctx:
             load_config(self._env())
+        self.assertIn(self.creds, str(ctx.exception))
+        self.assertIn("colab_adc.json", str(ctx.exception))
 
     def test_missing_quota_project_fails(self) -> None:
         adc = _valid_adc()
         del adc["quota_project_id"]
         write_json(os.path.join(self.creds, "colab_adc.json"), adc)
-        with self.assertRaises(ConfigError):
+        with self.assertRaises(ConfigError) as ctx:
             load_config(self._env())
+        self.assertIn("X-Goog-User-Project", str(ctx.exception))
 
     def test_optional_providers_unconfigured(self) -> None:
         write_json(os.path.join(self.creds, "colab_adc.json"), _valid_adc())
@@ -83,15 +87,19 @@ class TestConfig(unittest.TestCase):
             os.path.join(self.creds, "github_app.json"),
             {"app_id": "123", "installation_id": 456},
         )
-        with self.assertRaises(ConfigError):
+        with self.assertRaises(ConfigError) as ctx:
             load_config(self._env())
+        self.assertIn("github_app.pem", str(ctx.exception))
+        self.assertNotIn("both exist or both omit", str(ctx.exception))
 
     def test_invalid_port_and_malformed_pem(self) -> None:
         write_json(os.path.join(self.creds, "colab_adc.json"), _valid_adc())
-        with self.assertRaises(ConfigError):
+        with self.assertRaises(ConfigError) as p1:
             load_config(self._env(COLAB_MCP_PORT="70000"))
-        with self.assertRaises(ConfigError):
+        self.assertIn("1..65535", str(p1.exception))
+        with self.assertRaises(ConfigError) as p2:
             load_config(self._env(COLAB_MCP_PORT="abc"))
+        self.assertIn("1..65535", str(p2.exception))
         write_json(
             os.path.join(self.creds, "gcp_sa.json"),
             {
@@ -106,7 +114,7 @@ class TestConfig(unittest.TestCase):
             load_config(self._env())
 
     def test_valid_full_config(self) -> None:
-        priv_pem, _ = make_rsa_keypair_pem()
+        priv_pem, _ = cached_rsa_keypair_pem()
         write_json(os.path.join(self.creds, "colab_adc.json"), _valid_adc())
         write_json(
             os.path.join(self.creds, "gcp_sa.json"),

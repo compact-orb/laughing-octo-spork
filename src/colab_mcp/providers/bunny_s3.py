@@ -67,6 +67,16 @@ def _canonical_query(params: dict[str, str]) -> str:
     return "&".join(f"{k}={v}" for k, v in pairs)
 
 
+_XML_ERROR_HINTS = {
+    "NoSuchBucket": "check bunny_s3.json bucket and region",
+    "AccessDenied": "check bunny_s3.json access_key_id and permissions",
+    "SignatureDoesNotMatch": (
+        "check bunny_s3.json secret_access_key and host clock"
+    ),
+    "SlowDown": "retry with backoff",
+}
+
+
 def _sign_v4(
     cfg: BunnyS3Config,
     scrubber: SecretScrubber,
@@ -113,7 +123,13 @@ def _parse_xml_error(
     except ET.ParseError:
         pass
     err_class = _XML_ERROR_MAP.get(code, "upstream_error")
-    detail = f"{code}: {message}" if code else f"S3 HTTP {status}"
+    hint = _XML_ERROR_HINTS.get(code)
+    if code:
+        detail = f"S3 HTTP {status} {code}: {message}"
+        if hint:
+            detail = f"{detail} ({hint})"
+    else:
+        detail = f"S3 HTTP {status}"
     return BrokerError(err_class, scrubber.scrub_text(detail), status)
 
 
@@ -132,7 +148,9 @@ def presign(
     if isinstance(expires_seconds, bool) or not isinstance(
         expires_seconds, int
     ):
-        raise BrokerError("policy_rejected", "expires_seconds must be int")
+        raise BrokerError(
+            "policy_rejected", "expires_seconds must be an integer"
+        )
     if not (1 <= expires_seconds <= MAX_PRESIGN_EXPIRES):
         raise BrokerError(
             "policy_rejected",

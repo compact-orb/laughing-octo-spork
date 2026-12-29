@@ -57,10 +57,24 @@ def _check_token_error(
         return
     msg = scrubber.scrub_text(raw.decode("utf-8", errors="replace"))[:300]
     if status in (400, 401):
-        raise BrokerError("auth_error", f"GCP token rejected: {msg}", status)
+        raise BrokerError(
+            "auth_error",
+            f"GCP token rejected (HTTP {status}; check gcp_sa.json "
+            f"key and host clock skew): {msg}",
+            status,
+        )
     if status == 403:
-        raise BrokerError("policy_rejected", msg, status)
-    raise BrokerError("upstream_error", msg, status)
+        raise BrokerError(
+            "policy_rejected",
+            "GCP token forbidden (HTTP 403; check service account IAM "
+            f"roles and API enablement): {msg}",
+            status,
+        )
+    raise BrokerError(
+        "upstream_error",
+        f"GCP token endpoint HTTP {status}: {msg}",
+        status,
+    )
 
 
 def _parse_token_response(
@@ -71,14 +85,16 @@ def _parse_token_response(
     if not isinstance(token, str) or not token:
         raise BrokerError("upstream_error", "GCP response missing access_token")
     scrubber.register_secret(token)
-    raw_expires = data.get("expires_in", 3600)
-    if isinstance(raw_expires, bool):
-        raise BrokerError("upstream_error", "GCP response invalid expires_in")
+    raw_exp = data.get("expires_in", 3600)
+    if isinstance(raw_exp, bool):
+        raise BrokerError(
+            "upstream_error", "GCP response has invalid expires_in"
+        )
     try:
-        expires_in = int(raw_expires)
+        expires_in = int(raw_exp)
     except (TypeError, ValueError) as exc:
         raise BrokerError(
-            "upstream_error", "GCP response invalid expires_in"
+            "upstream_error", "GCP response has invalid expires_in"
         ) from exc
     expires_at = (
         dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=expires_in)

@@ -1,0 +1,747 @@
+"""Transport-independent JSON-RPC 2.0 dispatch and two-phase audit logic."""
+
+from __future__ import annotations
+
+import collections
+import json
+import socket
+import sys
+import threading
+import time
+from typing import Any, Callable
+
+from . import __version__
+from .audit import AuditLogger, AuditWriteError
+from .config import AppConfig, BrokerError
+from .scrub import SecretScrubber
+from .tools import (
+    CUSTOM_TOOLS,
+    CUSTOM_TOOL_SPEC_MAP,
+    FAIL_CLOSED_TOOLS,
+    UNBLOCKED_TOOLS,
+    ProviderAdapters,
+    ToolContext,
+    rate_bucket_for,
+    validate_tool_schema,
+)
+from .upstream_colab import UpstreamColabClient
+
+PROTOCOL_VERSION = "2025-03-26"
+EXECUTE_CONCURRENCY = 2
+CONTROL_CONCURRENCY = 4
+RATE_WINDOW_S = 60.0
+RATE_LIMITS: dict[str, int] = {
+    "runtime_create": 4,
+    "token_inject": 10,
+    "s3_presign": 30,
+}
+SUPPORTED_METHODS = ("initialize", "ping", "tools/list", "tools/call")
+
+
+class RateLimiter:
+    """In-memory sliding 60-second window rate limiter."""
+
+    def __init__(
+        self,
+        limits: dict[str, int] | None = None,
+        window_s: float = RATE_WINDOW_S,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._limits = dict(RATE_LIMITS if limits is None else limits)
+        self._window_s = window_s
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._hits: dict[str, collections.deque[float]] = {
+            k: collections.deque() for k in self._limits
+        }
+
+    @property
+    def window_s(self) -> float:
+        return self._window_s
+
+    def limit_for(self, bucket: str) -> int | None:
+        return self._limits.get(bucket)
+
+    def allow(self, bucket: str) -> bool:
+        limit = self._limits.get(bucket)
+        if limit is None:
+            return True
+        now = self._clock()
+        cutoff = now - self._window_s
+        with self._lock:
+            dq = self._hits[bucket]
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
+            if len(dq) >= limit:
+                return False
+            dq.append(now)
+            return True
+
+
+def _jsonrpc_error(
+    rpc_id: Any, code: int, message: str
+) -> dict[str, Any]:
+    return {
+        "jsonrpc": "2.0",
+        "id": rpc_id,
+        "error": {"code": code, "message": message},
+    }
+
+
+def _mcp_tool_ok(payload: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "content": [
+            {
+                "type": "text",
+                "text": json.dumps(payload, ensure_ascii=False),
+            }
+        ],
+        "structuredContent": payload,
+    }
+
+
+def _mcp_tool_error(
+    err: BrokerError,
+    scrubber: SecretScrubber,
+    audit_degraded: bool = False,
+) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "error_class": err.error_class,
+        "http_status": err.http_status,
+        "message": scrubber.scrub_text(err.message),
+    }
+    if audit_degraded:
+        body["audit_degraded"] = True
+    return {
+        "isError": True,
+        "content": [{"type": "text", "text": json.dumps(body)}],
+        "structuredContent": body,
+    }
+
+
+def _extract_ids(args: dict[str, Any]) -> tuple[str | None, str | None]:
+    rt_id = args.get("runtime_id") or args.get("runtime")
+    rt_str = str(rt_id) if isinstance(rt_id, str) else None
+    ex_id = args.get("executionId")
+    ex_str = str(ex_id) if isinstance(ex_id, str) else None
+    return rt_str, ex_str
+
+
+class BrokerApp:
+    """Shared state, JSON-RPC dispatch, and tool execution for colab-mcp."""
+
+    def __init__(
+        self,
+        config: AppConfig,
+        scrubber: SecretScrubber | None = None,
+        audit: AuditLogger | None = None,
+        upstream: UpstreamColabClient | None = None,
+        rate_limiter: RateLimiter | None = None,
+        gcp_token_uri_override: str | None = None,
+        github_api_base: str = "https://api.github.com",
+        s3_endpoint_override: str | None = None,
+        providers: ProviderAdapters | None = None,
+    ) -> None:
+        self.config = config
+        self.scrubber = scrubber or SecretScrubber()
+        self.audit = audit or AuditLogger(config.state_dir, self.scrubber)
+        self.upstream = upstream or UpstreamColabClient(
+            config.colab_adc, self.scrubber
+        )
+        self.rate_limiter = rate_limiter or RateLimiter()
+        self.providers = providers or ProviderAdapters()
+        self.execute_sem = threading.BoundedSemaphore(EXECUTE_CONCURRENCY)
+        self.control_sem = threading.BoundedSemaphore(CONTROL_CONCURRENCY)
+        self.shutdown_event = threading.Event()
+        self.started_at = time.monotonic()
+        self.gcp_token_uri_override = gcp_token_uri_override
+        self.github_api_base = github_api_base
+        self.s3_endpoint_override = s3_endpoint_override
+
+    def healthz(self) -> tuple[int, dict[str, Any]]:
+        audit_degraded = self.audit.degraded
+        audit_ok = self.audit.is_writable()
+        colab_status = "configured" if self.config.colab_adc else "error"
+        providers = {
+            "colab": colab_status,
+            "gcp": "configured" if self.config.gcp_sa else "unconfigured",
+            "github": (
+                "configured" if self.config.github_app else "unconfigured"
+            ),
+            "bunny_s3": (
+                "configured" if self.config.bunny_s3 else "unconfigured"
+            ),
+        }
+        ok = (
+            (colab_status == "configured")
+            and audit_ok
+            and not audit_degraded
+        )
+        body = {
+            "ok": ok,
+            "providers": providers,
+            "audit_log_writable": audit_ok,
+            "audit_degraded": audit_degraded,
+            "uptime_s": int(time.monotonic() - self.started_at),
+        }
+        return (200 if ok else 503), body
+
+    def _tool_context(self) -> ToolContext:
+        return ToolContext(
+            config=self.config,
+            scrubber=self.scrubber,
+            audit=self.audit,
+            upstream=self.upstream,
+            providers=self.providers,
+            gcp_token_uri_override=self.gcp_token_uri_override,
+            github_api_base=self.github_api_base,
+            s3_endpoint_override=self.s3_endpoint_override,
+        )
+
+    def _audit_record(
+        self,
+        request_id: str,
+        tool: str,
+        phase: str,
+        status: str,
+        duration_ms: int | None = None,
+        runtime_id: str | None = None,
+        execution_id: str | None = None,
+        error_class: str | None = None,
+        upstream_status: int | None = None,
+        bytes_in: int = 0,
+        bytes_out: int = 0,
+        truncated: bool = False,
+        summary: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "request_id": request_id,
+            "tool": tool,
+            "phase": phase,
+            "duration_ms": duration_ms,
+            "runtime_id": runtime_id,
+            "execution_id": execution_id,
+            "status": status,
+            "error_class": error_class,
+            "upstream_status": upstream_status,
+            "bytes_in": bytes_in,
+            "bytes_out": bytes_out,
+            "truncated": truncated,
+            "summary": summary or {},
+        }
+
+    def _write_preflight(self, record: dict[str, Any], tool: str) -> None:
+        try:
+            self.audit.write_event(record)
+        except AuditWriteError as exc:
+            sys.stderr.write(
+                f"colab-mcp audit preflight error ({tool}): {exc}\n"
+            )
+            if tool in FAIL_CLOSED_TOOLS:
+                raise BrokerError(
+                    "audit_write_failed",
+                    f"pre-flight audit write failed for '{tool}'; "
+                    "check host audit log permissions and disk space",
+                ) from exc
+
+    def _write_completed(self, record: dict[str, Any], tool: str) -> bool:
+        try:
+            self.audit.write_event(record)
+            return False
+        except AuditWriteError as exc:
+            sys.stderr.write(
+                f"colab-mcp audit complete error ({tool}): {exc}\n"
+            )
+            return True
+
+    def _acquire_lane(self, tool: str) -> threading.BoundedSemaphore | None:
+        if tool in UNBLOCKED_TOOLS:
+            return None
+        is_exec = tool == "execute_code"
+        sem = self.execute_sem if is_exec else self.control_sem
+        cap = EXECUTE_CONCURRENCY if is_exec else CONTROL_CONCURRENCY
+        if not sem.acquire(blocking=False):
+            raise BrokerError(
+                "quota_exceeded",
+                f"concurrency lane full for '{tool}' (limit {cap}); "
+                "retry shortly",
+            )
+        return sem
+
+    def _check_preconditions(
+        self, tool: str, args: dict[str, Any]
+    ) -> threading.BoundedSemaphore | None:
+        if (
+            tool == "execute_code"
+            and args.get("session") is not None
+            and args.get("runtime") is not None
+        ):
+            raise BrokerError(
+                "policy_rejected",
+                "execute_code requires at most one of 'session' or "
+                "'runtime', not both",
+            )
+        spec = CUSTOM_TOOL_SPEC_MAP.get(tool)
+        if spec is not None and spec.precheck is not None:
+            spec.precheck(self.config, args)
+        bucket = rate_bucket_for(tool)
+        if bucket and not self.rate_limiter.allow(bucket):
+            lim = self.rate_limiter.limit_for(bucket)
+            win = int(self.rate_limiter.window_s)
+            raise BrokerError(
+                "quota_exceeded",
+                f"rate limit exceeded for '{bucket}' "
+                f"({lim} requests per {win}s); retry later",
+            )
+        return self._acquire_lane(tool)
+
+    def _initial_summary(
+        self, tool: str, args: dict[str, Any]
+    ) -> dict[str, Any]:
+        spec = CUSTOM_TOOL_SPEC_MAP.get(tool)
+        if spec is not None and spec.initial_summary is not None:
+            return spec.initial_summary(args)
+        return {}
+
+    def dispatch_jsonrpc(
+        self,
+        msg: Any,
+        request_id: str,
+        session_id: str | None = None,
+        bytes_in: int = 0,
+        client_sock: socket.socket | None = None,
+        on_sse_start: Callable[[dict[str, str]], None] | None = None,
+        on_sse_event: Callable[[bytes], None] | None = None,
+    ) -> tuple[int, dict[str, Any] | None, dict[str, str]]:
+        """Route a decoded JSON-RPC 2.0 message.
+
+        Returns (http_status, json_body_or_None, extra_response_headers).
+        """
+        if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
+            return (
+                400,
+                _jsonrpc_error(
+                    None,
+                    -32600,
+                    "invalid JSON-RPC request: expected JSON object with "
+                    "jsonrpc='2.0'",
+                ),
+                {},
+            )
+
+        method = msg.get("method")
+        if "id" not in msg or (
+            isinstance(method, str) and method.startswith("notifications/")
+        ):
+            return 202, None, {}
+
+        rpc_id = msg.get("id")
+        params = msg.get("params")
+        if params is None:
+            params = {}
+
+        if method == "initialize":
+            return (
+                200,
+                {
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "result": {
+                        "protocolVersion": PROTOCOL_VERSION,
+                        "serverInfo": {
+                            "name": "colab-mcp",
+                            "version": __version__,
+                        },
+                        "capabilities": {"tools": {}},
+                    },
+                },
+                {},
+            )
+        if method == "ping":
+            return 200, {"jsonrpc": "2.0", "id": rpc_id, "result": {}}, {}
+        if method == "tools/list":
+            body, up_hdrs = self.handle_tools_list(
+                rpc_id, request_id, session_id
+            )
+            return 200, body, _session_header(up_hdrs)
+        if method == "tools/call":
+            return self._dispatch_tool_call(
+                rpc_id=rpc_id,
+                params=params,
+                request_id=request_id,
+                session_id=session_id,
+                bytes_in=bytes_in,
+                client_sock=client_sock,
+                on_sse_start=on_sse_start,
+                on_sse_event=on_sse_event,
+            )
+        supported = ", ".join(SUPPORTED_METHODS)
+        return (
+            200,
+            _jsonrpc_error(
+                rpc_id,
+                -32601,
+                f"unknown method '{method}'; supported methods: {supported}",
+            ),
+            {},
+        )
+
+    def _dispatch_tool_call(
+        self,
+        rpc_id: Any,
+        params: Any,
+        request_id: str,
+        session_id: str | None,
+        bytes_in: int,
+        client_sock: socket.socket | None,
+        on_sse_start: Callable[[dict[str, str]], None] | None,
+        on_sse_event: Callable[[bytes], None] | None,
+    ) -> tuple[int, dict[str, Any] | None, dict[str, str]]:
+        if not isinstance(params, dict):
+            return (
+                200,
+                _jsonrpc_error(
+                    rpc_id,
+                    -32602,
+                    "params must be a JSON object with 'name' and 'arguments'",
+                ),
+                {},
+            )
+        tname = params.get("name")
+        targs = params.get("arguments", {})
+        if not isinstance(tname, str) or not tname:
+            return (
+                200,
+                _jsonrpc_error(
+                    rpc_id,
+                    -32602,
+                    "missing required string field 'params.name'",
+                ),
+                {},
+            )
+        if tname in CUSTOM_TOOL_SPEC_MAP:
+            err_msg = validate_tool_schema(tname, targs)
+            if err_msg is not None:
+                return 200, _jsonrpc_error(rpc_id, -32602, err_msg), {}
+        elif not isinstance(targs, dict):
+            return (
+                200,
+                _jsonrpc_error(
+                    rpc_id,
+                    -32602,
+                    "params.arguments must be a JSON object",
+                ),
+                {},
+            )
+        body_opt, up_hdrs = self.handle_tool_call(
+            rpc_id=rpc_id,
+            tool=tname,
+            args=targs,
+            request_id=request_id,
+            session_id=session_id,
+            bytes_in=bytes_in,
+            client_sock=client_sock,
+            on_sse_start=on_sse_start,
+            on_sse_event=on_sse_event,
+        )
+        return 200, body_opt, _session_header(up_hdrs)
+
+    def handle_tools_list(
+        self, rpc_id: Any, request_id: str, session_id: str | None
+    ) -> tuple[dict[str, Any], dict[str, str]]:
+        sem = self.control_sem
+        if not sem.acquire(blocking=False):
+            return (
+                _jsonrpc_error(
+                    rpc_id,
+                    -32603,
+                    f"control lane full (limit {CONTROL_CONCURRENCY}); "
+                    "retry shortly",
+                ),
+                {},
+            )
+        try:
+            _, resp_hdrs, body, _, _ = self.upstream.forward_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "method": "tools/list",
+                    "params": {},
+                },
+                request_id=request_id,
+                session_id=session_id,
+            )
+        except BrokerError as exc:
+            return (
+                _jsonrpc_error(
+                    rpc_id, -32603, self.scrubber.scrub_text(exc.message)
+                ),
+                {},
+            )
+        except Exception as exc:
+            msg = self.scrubber.scrub_text(str(exc))
+            return (
+                _jsonrpc_error(rpc_id, -32603, f"internal error: {msg}"),
+                {},
+            )
+        finally:
+            sem.release()
+        upstream_tools: list[Any] = []
+        if isinstance(body, dict):
+            res = body.get("result")
+            if isinstance(res, dict) and isinstance(res.get("tools"), list):
+                upstream_tools = list(res["tools"])
+        return (
+            {
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "result": {"tools": upstream_tools + CUSTOM_TOOLS},
+            },
+            resp_hdrs,
+        )
+
+    def _execute_custom(
+        self,
+        rpc_id: Any,
+        tool: str,
+        args: dict[str, Any],
+        request_id: str,
+        t0: float,
+        rt_str: str | None,
+        ex_str: str | None,
+        bytes_in: int,
+    ) -> tuple[dict[str, Any], dict[str, str]]:
+        spec = CUSTOM_TOOL_SPEC_MAP[tool]
+        payload, audit_summary = spec.handler(
+            self._tool_context(), args, request_id
+        )
+        dur_ms = int((time.monotonic() - t0) * 1000)
+        bytes_out = len(json.dumps(payload).encode("utf-8"))
+        degraded = self._write_completed(
+            self._audit_record(
+                request_id=request_id,
+                tool=tool,
+                phase="completed",
+                status="ok",
+                duration_ms=dur_ms,
+                runtime_id=rt_str,
+                execution_id=ex_str,
+                bytes_in=bytes_in,
+                bytes_out=bytes_out,
+                summary=audit_summary,
+            ),
+            tool,
+        )
+        if degraded and isinstance(payload, dict):
+            payload = dict(payload)
+            payload["audit_degraded"] = True
+        return (
+            {
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "result": _mcp_tool_ok(payload),
+            },
+            {},
+        )
+
+    def _execute_upstream(
+        self,
+        rpc_id: Any,
+        tool: str,
+        args: dict[str, Any],
+        request_id: str,
+        session_id: str | None,
+        t0: float,
+        rt_str: str | None,
+        ex_str: str | None,
+        bytes_in: int,
+        client_sock: socket.socket | None,
+        on_sse_start: Callable[[dict[str, str]], None] | None,
+        on_sse_event: Callable[[bytes], None] | None,
+    ) -> tuple[dict[str, Any] | None, dict[str, str]]:
+        req_payload = {
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "method": "tools/call",
+            "params": {"name": tool, "arguments": args},
+        }
+        sse_started = False
+
+        def _start_sse(hdrs: dict[str, str]) -> None:
+            nonlocal sse_started
+            if not sse_started and on_sse_start is not None:
+                on_sse_start(hdrs)
+                sse_started = True
+
+        use_sse = on_sse_event is not None and tool == "execute_code"
+        up_status, resp_hdrs, body, trunc, dropped = (
+            self.upstream.forward_jsonrpc(
+                req_payload,
+                request_id=request_id,
+                session_id=session_id,
+                client_sock=client_sock if use_sse else None,
+                on_sse_event=on_sse_event if use_sse else None,
+                is_execute_code=(tool == "execute_code"),
+                on_sse_start=_start_sse if use_sse else None,
+                shutdown_event=self.shutdown_event,
+            )
+        )
+        dur_ms = int((time.monotonic() - t0) * 1000)
+        out_bytes = (
+            len(json.dumps(body).encode("utf-8")) if body is not None else 0
+        )
+        degraded = self._write_completed(
+            self._audit_record(
+                request_id=request_id,
+                tool=tool,
+                phase="completed",
+                status="ok",
+                duration_ms=dur_ms,
+                runtime_id=rt_str,
+                execution_id=ex_str,
+                upstream_status=up_status,
+                bytes_in=bytes_in,
+                bytes_out=out_bytes,
+                truncated=trunc,
+                summary={"client_disconnected": dropped} if dropped else {},
+            ),
+            tool,
+        )
+        if sse_started or dropped:
+            return None, resp_hdrs
+        resp_obj = (
+            body
+            if isinstance(body, dict)
+            else {"jsonrpc": "2.0", "id": rpc_id, "result": {}}
+        )
+        if degraded:
+            res_part = resp_obj.get("result")
+            if isinstance(res_part, dict):
+                res_part["audit_degraded"] = True
+        return resp_obj, resp_hdrs
+
+    def _finish_error(
+        self,
+        rpc_id: Any,
+        tool: str,
+        err: BrokerError,
+        preflight_written: bool,
+        request_id: str,
+        t0: float,
+        rt_str: str | None,
+        ex_str: str | None,
+        bytes_in: int,
+    ) -> tuple[dict[str, Any], dict[str, str]]:
+        dur_ms = int((time.monotonic() - t0) * 1000)
+        degraded = False
+        if preflight_written and err.error_class != "audit_write_failed":
+            degraded = self._write_completed(
+                self._audit_record(
+                    request_id=request_id,
+                    tool=tool,
+                    phase="completed",
+                    status="error",
+                    duration_ms=dur_ms,
+                    runtime_id=rt_str,
+                    execution_id=ex_str,
+                    error_class=err.error_class,
+                    upstream_status=err.http_status,
+                    bytes_in=bytes_in,
+                    summary={},
+                ),
+                tool,
+            )
+        return (
+            {
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "result": _mcp_tool_error(err, self.scrubber, degraded),
+            },
+            {},
+        )
+
+    def handle_tool_call(
+        self,
+        rpc_id: Any,
+        tool: str,
+        args: dict[str, Any],
+        request_id: str,
+        session_id: str | None,
+        bytes_in: int,
+        client_sock: socket.socket | None = None,
+        on_sse_start: Callable[[dict[str, str]], None] | None = None,
+        on_sse_event: Callable[[bytes], None] | None = None,
+    ) -> tuple[dict[str, Any] | None, dict[str, str]]:
+        """Dispatch tools/call with validation, lanes, and 2-phase audit."""
+        t0 = time.monotonic()
+        rt_str, ex_str = _extract_ids(args)
+        sem: threading.BoundedSemaphore | None = None
+        preflight_written = False
+        try:
+            sem = self._check_preconditions(tool, args)
+            preflight_rec = self._audit_record(
+                request_id=request_id,
+                tool=tool,
+                phase="started",
+                status="pending",
+                runtime_id=rt_str,
+                execution_id=ex_str,
+                bytes_in=bytes_in,
+                summary=self._initial_summary(tool, args),
+            )
+            self._write_preflight(preflight_rec, tool)
+            preflight_written = True
+
+            if tool in CUSTOM_TOOL_SPEC_MAP:
+                return self._execute_custom(
+                    rpc_id, tool, args, request_id, t0, rt_str, ex_str, bytes_in
+                )
+            return self._execute_upstream(
+                rpc_id,
+                tool,
+                args,
+                request_id,
+                session_id,
+                t0,
+                rt_str,
+                ex_str,
+                bytes_in,
+                client_sock,
+                on_sse_start,
+                on_sse_event,
+            )
+        except BrokerError as exc:
+            return self._finish_error(
+                rpc_id,
+                tool,
+                exc,
+                preflight_written,
+                request_id,
+                t0,
+                rt_str,
+                ex_str,
+                bytes_in,
+            )
+        except Exception as exc:
+            msg = self.scrubber.scrub_text(str(exc))
+            err = BrokerError("internal_error", f"internal error: {msg}")
+            return self._finish_error(
+                rpc_id,
+                tool,
+                err,
+                preflight_written,
+                request_id,
+                t0,
+                rt_str,
+                ex_str,
+                bytes_in,
+            )
+        finally:
+            if sem is not None:
+                sem.release()
+
+
+def _session_header(up_hdrs: dict[str, str]) -> dict[str, str]:
+    if "mcp-session-id" in up_hdrs:
+        return {"Mcp-Session-Id": up_hdrs["mcp-session-id"]}
+    return {}

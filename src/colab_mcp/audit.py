@@ -85,16 +85,25 @@ def utc_now_rfc3339() -> str:
 
 def _parse_rfc3339(raw: str, label: str) -> dt.datetime:
     if not isinstance(raw, str) or not raw.strip():
-        raise InvalidCursorError(f"{label} must be an RFC 3339 timestamp")
+        raise InvalidCursorError(
+            f"{label} must be an RFC 3339 timestamp "
+            "(e.g. 2026-12-29T00:00:00Z)"
+        )
     norm = raw.strip()
     if norm.endswith("Z"):
         norm = norm[:-1] + "+00:00"
     try:
         parsed = dt.datetime.fromisoformat(norm)
     except ValueError as exc:
-        raise InvalidCursorError(f"invalid {label} timestamp") from exc
+        raise InvalidCursorError(
+            f"invalid {label} timestamp: expected RFC 3339 format "
+            "(e.g. 2026-12-29T00:00:00Z)"
+        ) from exc
     if parsed.tzinfo is None:
-        raise InvalidCursorError(f"{label} timestamp must include timezone")
+        raise InvalidCursorError(
+            f"{label} timestamp must include timezone "
+            "(e.g. 2026-12-29T00:00:00Z)"
+        )
     return parsed.astimezone(dt.timezone.utc)
 
 
@@ -105,19 +114,28 @@ def _encode_cursor(ts: str, request_id: str, phase: str) -> str:
 
 def _decode_cursor(raw: str) -> tuple[dt.datetime, str, str]:
     if not isinstance(raw, str) or not raw.strip():
-        raise InvalidCursorError("cursor must be a non-empty string")
+        raise InvalidCursorError(
+            "cursor must be a non-empty string; pass next_cursor from a "
+            "previous read_audit_log response"
+        )
     try:
         decoded = base64.urlsafe_b64decode(raw.encode("ascii"))
         data = json.loads(decoded.decode("utf-8"))
     except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise InvalidCursorError("invalid cursor encoding") from exc
+        raise InvalidCursorError(
+            "invalid cursor encoding; pass next_cursor from a previous "
+            "read_audit_log response"
+        ) from exc
     if (
         not isinstance(data, list)
         or len(data) != 3
         or not all(isinstance(x, str) for x in data)
         or data[2] not in VALID_PHASES
     ):
-        raise InvalidCursorError("invalid cursor payload")
+        raise InvalidCursorError(
+            "invalid cursor payload; pass next_cursor from a previous "
+            "read_audit_log response"
+        )
     return _parse_rfc3339(data[0], "cursor ts"), data[1], data[2]
 
 

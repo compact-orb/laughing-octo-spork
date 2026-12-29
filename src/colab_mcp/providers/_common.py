@@ -7,8 +7,6 @@ import hashlib
 import http.client
 import json
 import socket
-import ssl
-import urllib.parse
 from typing import Any
 
 from cryptography.hazmat.primitives import hashes
@@ -16,6 +14,11 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
 from ..config import BrokerError
+from ..http_transport import (
+    connect_with_read_timeout,
+    open_connection,
+    scrub_transport_error,
+)
 from ..scrub import SecretScrubber
 
 CONNECT_TIMEOUT_S = 15
@@ -75,43 +78,22 @@ def http_request(
     read_timeout_s: float = READ_TIMEOUT_S,
 ) -> tuple[int, bytes]:
     """Send an HTTP/HTTPS request with split timeouts and scrubbed errors."""
-    parsed = urllib.parse.urlparse(url)
-    host = parsed.hostname or ""
-    port = parsed.port
-    path = parsed.path or "/"
-    if parsed.query:
-        path = f"{path}?{parsed.query}"
-
-    if parsed.scheme == "https":
-        ctx = ssl.create_default_context()
-        conn: http.client.HTTPConnection = http.client.HTTPSConnection(
-            host, port or 443, timeout=connect_timeout_s, context=ctx
-        )
-    elif parsed.scheme == "http":
-        conn = http.client.HTTPConnection(
-            host, port or 80, timeout=connect_timeout_s
-        )
-    else:
-        raise BrokerError(
-            scheme_error_class, f"unsupported scheme: {parsed.scheme}"
-        )
-
+    conn, path = open_connection(
+        url, connect_timeout_s, scheme_error_class=scheme_error_class
+    )
     try:
-        conn.connect()
-        if conn.sock is not None:
-            conn.sock.settimeout(read_timeout_s)
+        connect_with_read_timeout(conn, read_timeout_s)
         conn.request(method, path, body=body, headers=headers)
         resp = conn.getresponse()
         return resp.status, resp.read()
-    except (socket.timeout, TimeoutError) as exc:
-        msg = scrubber.scrub_text(str(exc))
-        raise BrokerError(
-            "upstream_timeout", f"{error_prefix} timeout: {msg}"
-        ) from exc
-    except (OSError, http.client.HTTPException) as exc:
-        msg = scrubber.scrub_text(str(exc))
-        raise BrokerError(
-            "upstream_error", f"{error_prefix} error: {msg}"
+    except (
+        socket.timeout,
+        TimeoutError,
+        OSError,
+        http.client.HTTPException,
+    ) as exc:
+        raise scrub_transport_error(
+            exc, scrubber, f"{error_prefix} "
         ) from exc
     finally:
         conn.close()

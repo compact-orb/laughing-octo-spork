@@ -61,18 +61,22 @@ def validate_permissions(
         raise BrokerError(
             "policy_rejected", "permissions must be a non-empty object"
         )
+    allowed_keys = ", ".join(sorted(ALLOWED_PERMISSIONS))
     validated: dict[str, str] = {}
     for key, level in permissions.items():
         allowed_levels = ALLOWED_PERMISSIONS.get(key)
         if allowed_levels is None:
             raise BrokerError(
                 "policy_rejected",
-                f"GitHub permission '{key}' is not in allowlist",
+                f"GitHub permission '{key}' is not in allowlist "
+                f"(allowed keys: {allowed_keys})",
             )
         if not isinstance(level, str) or level not in allowed_levels:
+            valid = ", ".join(sorted(allowed_levels))
             raise BrokerError(
                 "policy_rejected",
-                f"GitHub permission '{key}:{level}' is not allowed",
+                f"GitHub permission '{key}:{level}' is not allowed "
+                f"(allowed levels for '{key}': {valid})",
             )
         validated[key] = level
     return validated
@@ -128,12 +132,31 @@ def _check_token_error(
         return
     msg = scrubber.scrub_text(raw.decode("utf-8", errors="replace"))[:300]
     if status == 401:
-        raise BrokerError("auth_error", msg, 401)
+        raise BrokerError(
+            "auth_error",
+            "GitHub App auth failed (HTTP 401; check github_app.json "
+            f"app_id and github_app.pem): {msg}",
+            401,
+        )
     if status == 403:
-        raise BrokerError("policy_rejected", msg, 403)
+        raise BrokerError(
+            "policy_rejected",
+            "GitHub App permission denied (HTTP 403; check installation "
+            f"permissions): {msg}",
+            403,
+        )
     if status == 404:
-        raise BrokerError("runtime_not_found", msg, 404)
-    raise BrokerError("upstream_error", msg, status)
+        raise BrokerError(
+            "runtime_not_found",
+            "GitHub installation or repository not found (HTTP 404; "
+            f"check installation_id and repositories): {msg}",
+            404,
+        )
+    raise BrokerError(
+        "upstream_error",
+        f"GitHub token endpoint HTTP {status}: {msg}",
+        status,
+    )
 
 
 def _parse_token_response(
@@ -146,10 +169,15 @@ def _parse_token_response(
     token = data.get("token")
     if not isinstance(token, str) or not token:
         raise BrokerError("upstream_error", "GitHub response missing token")
+    raw_repos = data.get("repositories")
+    if raw_repos is not None and not isinstance(raw_repos, list):
+        raise BrokerError(
+            "upstream_error", "GitHub response has invalid repositories field"
+        )
     scrubber.register_secret(token)
     eff_repos = [
         r.get("full_name") or r.get("name")
-        for r in (data.get("repositories") or [])
+        for r in (raw_repos or [])
         if isinstance(r, dict)
     ]
     return {

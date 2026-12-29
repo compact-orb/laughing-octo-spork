@@ -6,8 +6,11 @@ import base64
 import datetime as dt
 import http.server
 import json
+import socket
 import unittest
 import urllib.parse
+from typing import Any
+from unittest import mock
 
 from colab_mcp.config import (
     BrokerError,
@@ -17,7 +20,7 @@ from colab_mcp.config import (
 )
 from colab_mcp.providers import bunny_s3, gcp, github
 from colab_mcp.scrub import SecretScrubber
-from tests.helpers import FakeUpstreamServer, make_rsa_keypair_pem
+from tests.helpers import FakeUpstreamServer, cached_rsa_keypair_pem
 
 
 def _decode_jwt_claims(token: str) -> dict[str, object]:
@@ -32,17 +35,40 @@ def _decode_jwt_claims(token: str) -> dict[str, object]:
 
 
 class TestProviders(unittest.TestCase):
+    priv_pem: str = ""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.priv_pem, _ = cached_rsa_keypair_pem()
+
     def setUp(self) -> None:
-        self.priv_pem, _ = make_rsa_keypair_pem()
         self.scrubber = SecretScrubber()
 
-    def test_gcp_jwt_and_mint(self) -> None:
-        cfg = GcpSaConfig(
+    def _gcp_cfg(self) -> GcpSaConfig:
+        return GcpSaConfig(
             project_id="sandbox-1",
             client_email="sa@sandbox-1.iam.gserviceaccount.com",
             private_key_pem=self.priv_pem,
             token_uri="https://oauth2.googleapis.com/token",
         )
+
+    def _github_cfg(self) -> GitHubAppConfig:
+        return GitHubAppConfig(
+            app_id="12345",
+            installation_id="67890",
+            private_key_pem=self.priv_pem,
+        )
+
+    def _s3_cfg(self) -> BunnyS3Config:
+        return BunnyS3Config(
+            region="sg",
+            bucket="my-zone",
+            access_key_id="ak",
+            secret_access_key="sk",
+        )
+
+    def test_gcp_jwt_and_mint(self) -> None:
+        cfg = self._gcp_cfg()
         jwt_str = gcp.build_jwt_assertion(cfg, now_s=1000)
         claims = _decode_jwt_claims(jwt_str)
         self.assertEqual(claims["iss"], cfg.client_email)
@@ -71,12 +97,90 @@ class TestProviders(unittest.TestCase):
                 ["urn:ietf:params:oauth:grant-type:jwt-bearer"],
             )
 
-    def test_github_allowlist_and_mint(self) -> None:
-        cfg = GitHubAppConfig(
-            app_id="12345",
-            installation_id="67890",
-            private_key_pem=self.priv_pem,
+    def test_gcp_error_paths_and_scrubbed_timeout(self) -> None:
+        cfg = self._gcp_cfg()
+        with self.assertRaises(BrokerError) as s_ctx:
+            gcp.mint_token(
+                cfg, self.scrubber, token_uri_override="ftp://bad.invalid/tok"
+            )
+        self.assertEqual(s_ctx.exception.error_class, "auth_error")
+
+        self.scrubber.register_secret("gcp-secret-leak")
+        fake_conn = mock.MagicMock()
+        fake_conn.sock = mock.MagicMock()
+        fake_conn.getresponse.side_effect = socket.timeout(
+            "timeout gcp-secret-leak"
         )
+        with mock.patch(
+            "colab_mcp.providers._common.open_connection",
+            return_value=(fake_conn, "/token"),
+        ):
+            with self.assertRaises(BrokerError) as t_ctx:
+                gcp.mint_token(
+                    cfg, self.scrubber, token_uri_override="http://x/token"
+                )
+        self.assertEqual(t_ctx.exception.error_class, "upstream_timeout")
+        self.assertNotIn("gcp-secret-leak", t_ctx.exception.message)
+
+        fake_conn.getresponse.side_effect = OSError("conn reset")
+        with mock.patch(
+            "colab_mcp.providers._common.open_connection",
+            return_value=(fake_conn, "/token"),
+        ):
+            with self.assertRaises(BrokerError) as n_ctx:
+                gcp.mint_token(
+                    cfg, self.scrubber, token_uri_override="http://x/token"
+                )
+        self.assertEqual(n_ctx.exception.error_class, "upstream_error")
+
+        with FakeUpstreamServer() as srv:
+            for code, cls in (
+                (400, "auth_error"),
+                (401, "auth_error"),
+                (403, "policy_rejected"),
+                (500, "upstream_error"),
+            ):
+                srv.add_json_route("POST", "/token", code, {"err": code})
+                with self.assertRaises(BrokerError) as ctx:
+                    gcp.mint_token(
+                        cfg,
+                        self.scrubber,
+                        token_uri_override=f"{srv.url}/token",
+                    )
+                self.assertEqual(ctx.exception.error_class, cls)
+
+            def _raw_handler(
+                payload: bytes,
+            ) -> Any:
+                def _h(
+                    req: http.server.BaseHTTPRequestHandler, _raw: bytes
+                ) -> None:
+                    req.send_response(200)
+                    req.send_header("Content-Length", str(len(payload)))
+                    req.end_headers()
+                    req.wfile.write(payload)
+
+                return _h
+
+            for bad_body in (
+                b"{not-json",
+                b"\xff\xfe",
+                b"[1, 2]",
+                b'{"expires_in": 3600}',
+                b'{"access_token": "ya29.ok", "expires_in": "nan"}',
+                b'{"access_token": "ya29.ok", "expires_in": true}',
+            ):
+                srv.add_route("POST", "/token", _raw_handler(bad_body))
+                with self.assertRaises(BrokerError) as b_ctx:
+                    gcp.mint_token(
+                        cfg,
+                        self.scrubber,
+                        token_uri_override=f"{srv.url}/token",
+                    )
+                self.assertEqual(b_ctx.exception.error_class, "upstream_error")
+
+    def test_github_allowlist_and_mint(self) -> None:
+        cfg = self._github_cfg()
         self.assertEqual(
             github.validate_permissions(None)["workflows"], "write"
         )
@@ -91,6 +195,10 @@ class TestProviders(unittest.TestCase):
             with self.assertRaises(BrokerError) as ctx:
                 github.validate_permissions(bad)
             self.assertEqual(ctx.exception.error_class, "policy_rejected")
+            if "metadata" in bad:
+                self.assertIn("read", ctx.exception.message)
+            else:
+                self.assertIn("contents", ctx.exception.message)
 
         jwt_str = github.build_app_jwt(cfg, now_s=2000)
         claims = _decode_jwt_claims(jwt_str)
@@ -124,6 +232,75 @@ class TestProviders(unittest.TestCase):
                 hdrs["x-github-api-version"], github.GITHUB_API_VERSION
             )
 
+    def test_github_error_paths_and_scrubbed_timeout(self) -> None:
+        cfg = self._github_cfg()
+        with self.assertRaises(BrokerError) as r_ctx:
+            github.mint_token(cfg, self.scrubber, repositories=[""])
+        self.assertEqual(r_ctx.exception.error_class, "policy_rejected")
+
+        with self.assertRaises(BrokerError) as s_ctx:
+            github.mint_token(cfg, self.scrubber, api_base="ftp://bad.invalid")
+        self.assertEqual(s_ctx.exception.error_class, "auth_error")
+
+        self.scrubber.register_secret("gh-secret-leak")
+        fake_conn = mock.MagicMock()
+        fake_conn.sock = mock.MagicMock()
+        fake_conn.getresponse.side_effect = socket.timeout(
+            "timeout gh-secret-leak"
+        )
+        with mock.patch(
+            "colab_mcp.providers._common.open_connection",
+            return_value=(fake_conn, "/app/installations/67890/access_tokens"),
+        ):
+            with self.assertRaises(BrokerError) as t_ctx:
+                github.mint_token(cfg, self.scrubber, api_base="http://x")
+        self.assertEqual(t_ctx.exception.error_class, "upstream_timeout")
+        self.assertNotIn("gh-secret-leak", t_ctx.exception.message)
+
+        fake_conn.getresponse.side_effect = OSError("net down")
+        with mock.patch(
+            "colab_mcp.providers._common.open_connection",
+            return_value=(fake_conn, "/app/installations/67890/access_tokens"),
+        ):
+            with self.assertRaises(BrokerError) as n_ctx:
+                github.mint_token(cfg, self.scrubber, api_base="http://x")
+        self.assertEqual(n_ctx.exception.error_class, "upstream_error")
+
+        path = "/app/installations/67890/access_tokens"
+        with FakeUpstreamServer() as srv:
+            for code, cls in (
+                (401, "auth_error"),
+                (403, "policy_rejected"),
+                (404, "runtime_not_found"),
+                (500, "upstream_error"),
+            ):
+                srv.add_json_route("POST", path, code, {"message": "fail"})
+                with self.assertRaises(BrokerError) as ctx:
+                    github.mint_token(cfg, self.scrubber, api_base=srv.url)
+                self.assertEqual(ctx.exception.error_class, cls)
+
+            for bad_body in (
+                b"{bad",
+                b"\xff\xfe",
+                b"[]",
+                b'{"expires_at": "2026-12-29T10:00:00Z"}',
+                b'{"token": "ghs_123", "repositories": "not-a-list"}',
+            ):
+                def _raw(
+                    req: http.server.BaseHTTPRequestHandler,
+                    _body: bytes,
+                    b: bytes = bad_body,
+                ) -> None:
+                    req.send_response(201)
+                    req.send_header("Content-Length", str(len(b)))
+                    req.end_headers()
+                    req.wfile.write(b)
+
+                srv.add_route("POST", path, _raw)
+                with self.assertRaises(BrokerError) as b_ctx:
+                    github.mint_token(cfg, self.scrubber, api_base=srv.url)
+                self.assertEqual(b_ctx.exception.error_class, "upstream_error")
+
     def test_bunny_sigv4_deterministic_and_bounds(self) -> None:
         cfg = BunnyS3Config(
             region="sg",
@@ -143,7 +320,6 @@ class TestProviders(unittest.TestCase):
             "https://sg-s3.storage.bunnycdn.com/my-zone/dir/file%201.bin?",
             r1["url"],
         )
-        # Signature matches reference AWS4-HMAC-SHA256 derivation.
         self.assertIn(
             "X-Amz-Signature="
             "d16f0bc8dcf0f80984b52f85848d5cbca0feff89f09b08b8ef271560b202ca15",
@@ -157,14 +333,12 @@ class TestProviders(unittest.TestCase):
             bunny_s3.presign(cfg, self.scrubber, "ok", "DELETE", 900)
         with self.assertRaises(BrokerError):
             bunny_s3.presign(cfg, self.scrubber, "ok", "GET", 3601)
+        with self.assertRaises(BrokerError) as int_ctx:
+            bunny_s3.presign(cfg, self.scrubber, "ok", "GET", True)
+        self.assertIn("must be an integer", int_ctx.exception.message)
 
     def test_bunny_list_and_xml_errors(self) -> None:
-        cfg = BunnyS3Config(
-            region="sg",
-            bucket="my-zone",
-            access_key_id="ak",
-            secret_access_key="sk",
-        )
+        cfg = self._s3_cfg()
         with FakeUpstreamServer() as srv:
             def _ok(
                 req: http.server.BaseHTTPRequestHandler, _raw: bytes
@@ -187,11 +361,20 @@ class TestProviders(unittest.TestCase):
 
             srv.add_route("GET", "/my-zone", _ok)
             res = bunny_s3.list_objects(
-                cfg, self.scrubber, endpoint_override=srv.url
+                cfg,
+                self.scrubber,
+                prefix="dir/",
+                continuation_token="ct-1",
+                endpoint_override=srv.url,
             )
             self.assertEqual(res["objects"][0]["key"], "a.txt")
             self.assertEqual(res["objects"][0]["etag"], "abc")
             self.assertEqual(res["next_continuation_token"], "tok2")
+            qs = urllib.parse.parse_qs(
+                urllib.parse.urlparse(srv.requests[-1][1]).query
+            )
+            self.assertEqual(qs["prefix"], ["dir/"])
+            self.assertEqual(qs["continuation-token"], ["ct-1"])
 
             for code, xml_code, expected in (
                 (404, "NoSuchBucket", "runtime_not_found"),
@@ -219,18 +402,65 @@ class TestProviders(unittest.TestCase):
                         cfg, self.scrubber, endpoint_override=srv.url
                     )
                 self.assertEqual(ctx.exception.error_class, expected)
+                self.assertIn(f"HTTP {code}", ctx.exception.message)
+
+            for bad_xml in (
+                b"<broken",
+                b"<ListBucketResult><Contents><Key>a</Key>"
+                b"<Size>NaN</Size></Contents></ListBucketResult>",
+            ):
+                def _bad(
+                    req: http.server.BaseHTTPRequestHandler,
+                    _raw: bytes,
+                    b: bytes = bad_xml,
+                ) -> None:
+                    req.send_response(200)
+                    req.send_header("Content-Length", str(len(b)))
+                    req.end_headers()
+                    req.wfile.write(b)
+
+                srv.add_route("GET", "/my-zone", _bad)
+                with self.assertRaises(BrokerError) as x_ctx:
+                    bunny_s3.list_objects(
+                        cfg, self.scrubber, endpoint_override=srv.url
+                    )
+                self.assertEqual(x_ctx.exception.error_class, "upstream_error")
+
             with self.assertRaises(BrokerError):
                 bunny_s3.list_objects(
                     cfg, self.scrubber, limit=101, endpoint_override=srv.url
                 )
 
-    def test_gcp_jwt_scrubbed_on_upstream_error(self) -> None:
-        cfg = GcpSaConfig(
-            project_id="sandbox-1",
-            client_email="sa@sandbox-1.iam.gserviceaccount.com",
-            private_key_pem=self.priv_pem,
-            token_uri="https://oauth2.googleapis.com/token",
+        self.scrubber.register_secret("s3-secret-leak")
+        fake_conn = mock.MagicMock()
+        fake_conn.sock = mock.MagicMock()
+        fake_conn.getresponse.side_effect = socket.timeout(
+            "s3 timeout s3-secret-leak"
         )
+        with mock.patch(
+            "colab_mcp.providers._common.open_connection",
+            return_value=(fake_conn, "/my-zone?list-type=2&max-keys=50"),
+        ):
+            with self.assertRaises(BrokerError) as t_ctx:
+                bunny_s3.list_objects(
+                    cfg, self.scrubber, endpoint_override="http://127.0.0.1:9"
+                )
+        self.assertEqual(t_ctx.exception.error_class, "upstream_timeout")
+        self.assertNotIn("s3-secret-leak", t_ctx.exception.message)
+
+        fake_conn.getresponse.side_effect = OSError("s3 net error")
+        with mock.patch(
+            "colab_mcp.providers._common.open_connection",
+            return_value=(fake_conn, "/my-zone?list-type=2&max-keys=50"),
+        ):
+            with self.assertRaises(BrokerError) as n_ctx:
+                bunny_s3.list_objects(
+                    cfg, self.scrubber, endpoint_override="http://127.0.0.1:9"
+                )
+        self.assertEqual(n_ctx.exception.error_class, "upstream_error")
+
+    def test_gcp_jwt_scrubbed_on_upstream_error(self) -> None:
+        cfg = self._gcp_cfg()
         with FakeUpstreamServer() as srv:
             def _echo_assertion(
                 req: http.server.BaseHTTPRequestHandler, raw: bytes
@@ -257,12 +487,7 @@ class TestProviders(unittest.TestCase):
             self.assertIn("[REDACTED]", ctx.exception.message)
 
     def test_bunny_xml_error_scrubs_registered_secret(self) -> None:
-        cfg = BunnyS3Config(
-            region="sg",
-            bucket="my-zone",
-            access_key_id="ak",
-            secret_access_key="sk",
-        )
+        cfg = self._s3_cfg()
         secret_val = "s3-super-secret-value-123"
         self.scrubber.register_secret(secret_val)
         with FakeUpstreamServer() as srv:
@@ -289,23 +514,9 @@ class TestProviders(unittest.TestCase):
             self.assertIn("[REDACTED]", ctx.exception.message)
 
     def test_unsupported_schemes_rejected_across_providers(self) -> None:
-        gcp_cfg = GcpSaConfig(
-            project_id="sandbox-1",
-            client_email="sa@sandbox-1.iam.gserviceaccount.com",
-            private_key_pem=self.priv_pem,
-            token_uri="https://oauth2.googleapis.com/token",
-        )
-        gh_cfg = GitHubAppConfig(
-            app_id="12345",
-            installation_id="67890",
-            private_key_pem=self.priv_pem,
-        )
-        s3_cfg = BunnyS3Config(
-            region="sg",
-            bucket="my-zone",
-            access_key_id="ak",
-            secret_access_key="sk",
-        )
+        gcp_cfg = self._gcp_cfg()
+        gh_cfg = self._github_cfg()
+        s3_cfg = self._s3_cfg()
         with self.assertRaises(BrokerError) as gcp_ctx:
             gcp.mint_token(
                 gcp_cfg, self.scrubber, token_uri_override="ftp://example.com"
@@ -326,23 +537,9 @@ class TestProviders(unittest.TestCase):
     def test_non_dict_json_and_non_numeric_fields_raise_broker_error(
         self,
     ) -> None:
-        gcp_cfg = GcpSaConfig(
-            project_id="sandbox-1",
-            client_email="sa@sandbox-1.iam.gserviceaccount.com",
-            private_key_pem=self.priv_pem,
-            token_uri="https://oauth2.googleapis.com/token",
-        )
-        gh_cfg = GitHubAppConfig(
-            app_id="12345",
-            installation_id="67890",
-            private_key_pem=self.priv_pem,
-        )
-        s3_cfg = BunnyS3Config(
-            region="sg",
-            bucket="my-zone",
-            access_key_id="ak",
-            secret_access_key="sk",
-        )
+        gcp_cfg = self._gcp_cfg()
+        gh_cfg = self._github_cfg()
+        s3_cfg = self._s3_cfg()
         with FakeUpstreamServer() as srv:
             def _send_list(
                 req: http.server.BaseHTTPRequestHandler, _raw: bytes
