@@ -50,7 +50,8 @@ return `auth_error` when called.
 
 - Streamable HTTP (`POST /mcp`), JSON-RPC `2.0`, protocol `2025-03-26`.
 - `GET /mcp` returns `405` (`Allow: POST, DELETE`); `DELETE /mcp` returns `204`;
-  notifications return `202`.
+  `notifications/initialized` returns HTTP `202`, while unrecognized methods
+  return JSON-RPC `-32601` on HTTP `200`.
 - `GET /healthz` returns `200` when Colab ADC and audit log are ready, else
   `503`.
 - Custom tools (`additionalProperties: false`): `inject_gcp_token`,
@@ -69,10 +70,13 @@ return `auth_error` when called.
 - Pre-flight `started` writes fail closed for `create_runtime`,
   `create_session`, `execute_code`, `inject_gcp_token`, `inject_github_token`,
   and `s3_presign`; teardown and read-only calls degrade to `stderr`.
-- Post-call write failure returns the result with `"audit_degraded": true`.
-- `SecretScrubber` holds up to 64 values for 90 minutes (raw and URL-encoded)
-  plus regex backstops for Google/GitHub/Bearer/SigV4/Colab tokens and PEM
-  blocks.
+- Post-call audit write failure sets `"audit_degraded": true` on non-streamed
+  responses only; an already-started `execute_code` SSE stream cannot be
+  modified.
+- `SecretScrubber` caps total entries at 64 across both raw and URL-encoded
+  forms (limiting capacity to 32 distinct secrets when both forms differ) for
+  90 minutes, plus regex backstops for Google/GitHub/Bearer/SigV4/Colab tokens
+  and PEM blocks.
 - Records cap at 8 KiB by truncating `summary` strings and setting
   `"truncated": true`. `read_audit_log` scans backward in 64 KiB chunks up to
   4 MiB across rotated files with a base64 `[ts, request_id, phase]` cursor.

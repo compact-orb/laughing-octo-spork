@@ -10,8 +10,9 @@ and [EGM.md](EGM.md).
 
 ## Features
 
-- Passes through all 10 `https://colaboratory.googleapis.com/mcp` tools (SSE
-  streaming, `X-Goog-User-Project`, `X-Request-ID`, 64 KiB output cap).
+- Passes through all 10 `https://colaboratory.googleapis.com/mcp` tools
+  (`X-Goog-User-Project`, `X-Request-ID`, 64 KiB output cap; SSE streaming
+  applies only to `execute_code`).
 - `inject_gcp_token`: mints a 1-hour Compute Engine OAuth2 token for a sandbox
   GCP project and writes `/content/.colab-broker/gcp-token`.
 - `inject_github_token`: mints a 1-hour GitHub App installation token with
@@ -74,13 +75,46 @@ file owned by `root:root`, mode `0600`. Systemd passes the whole directory via
 Phase 0 verified that Jupyter's Contents API root is `/` while runtime `cwd` is
 `/content`, and `PUT` creates files with mode `0o644` (`SUPPORTS_POSIX_MODE =
 False`). The broker writes to `content/.colab-broker/...` so files land at
-`/content/.colab-broker/{gcp-token,github-token}`. Before reading a token
-inside Colab, tighten permissions in the notebook/shell:
+`/content/.colab-broker/{gcp-token,github-token}`. Because `PUT` does not set
+`0600` atomically, running `chmod` after injection leaves a race window where
+the token file is world-readable.
+
+Before calling `inject_gcp_token` or `inject_github_token`, create the
+directory as `0700` inside Colab:
 
 ```bash
-chmod 0700 /content/.colab-broker
-chmod 0600 /content/.colab-broker/*
+mkdir --mode=0700 --parents /content/.colab-broker
 ```
+
+Or pre-create empty `0600` token files before injection:
+
+```bash
+mkdir --mode=0700 --parents /content/.colab-broker
+install --mode=0600 /dev/null /content/.colab-broker/gcp-token
+install --mode=0600 /dev/null /content/.colab-broker/github-token
+```
+
+## Runtime Configuration
+
+Start the broker with the `colab-mcp` CLI entrypoint
+(`colab_mcp.server:main`):
+
+```bash
+COLAB_MCP_CREDENTIALS_DIR=/etc/colab-mcp \
+COLAB_MCP_STATE_DIR=/var/lib/colab-mcp \
+colab-mcp
+```
+
+Environment variables read at startup (`src/colab_mcp/config.py`):
+
+- `COLAB_MCP_CREDENTIALS_DIR` (required unless `CREDENTIALS_DIRECTORY` is set):
+  directory containing `colab_adc.json` and optional provider files. When
+  omitted, falls back to `$CREDENTIALS_DIRECTORY/colab-mcp` (systemd
+  `LoadCredential=colab-mcp:/etc/colab-mcp`).
+- `COLAB_MCP_STATE_DIR` (required unless `STATE_DIRECTORY` is set): writable
+  directory for `audit.jsonl*`. Falls back to `$STATE_DIRECTORY` under systemd.
+- `COLAB_MCP_HOST` (optional, default `127.0.0.1`): bind address.
+- `COLAB_MCP_PORT` (optional, default `8003`): TCP port (`1..65535`).
 
 ## Development & Verification
 
