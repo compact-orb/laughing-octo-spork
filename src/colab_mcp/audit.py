@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import dataclasses
 import datetime as dt
 import json
 import logging
@@ -22,6 +23,50 @@ SCAN_BUDGET_BYTES = 4 * 1024 * 1024
 MAX_QUERY_LIMIT = 200
 VALID_PHASES = ("started", "completed")
 VALID_STATUSES = ("pending", "ok", "error")
+_ENVELOPE_KEYS = frozenset(
+    {
+        "schema_version",
+        "ts",
+        "request_id",
+        "tool",
+        "phase",
+        "status",
+        "truncated",
+        "summary",
+        "duration_ms",
+        "runtime_id",
+        "execution_id",
+        "error_class",
+        "upstream_status",
+        "bytes_in",
+        "bytes_out",
+    }
+)
+_FIXED_KEYS = frozenset(
+    {"schema_version", "ts", "phase", "status", "truncated", "summary"}
+)
+
+_EntryKey = tuple[dt.datetime, str, int]
+
+
+@dataclasses.dataclass(frozen=True)
+class _QueryParams:
+    since_dt: dt.datetime | None
+    until_dt: dt.datetime | None
+    tool: str | None
+    request_id: str | None
+    limit: int
+    cursor_key: _EntryKey | None
+
+
+@dataclasses.dataclass
+class _ScanState:
+    remaining_bytes: int
+    read_error: bool = False
+    corrupt_seen: bool = False
+    exhausted_budget: bool = False
+    has_more: bool = False
+    last_scanned: dict[str, Any] | None = None
 
 
 class AuditWriteError(Exception):
@@ -88,26 +133,135 @@ def _entry_key(entry: dict[str, Any]) -> tuple[dt.datetime, str, int]:
     return (ts, rid, rank)
 
 
+def _truncate_str(value: str, max_chars: int) -> str:
+    if len(value) <= max_chars:
+        return value
+    return value[:max_chars] + "...[truncated]"
+
+
+def _dumps_compact(record: dict[str, Any]) -> str:
+    return json.dumps(record, ensure_ascii=False, separators=(",", ":"))
+
+
+def _truncate_fields(record: dict[str, Any], max_chars: int) -> None:
+    for k, v in list(record.items()):
+        if k not in _FIXED_KEYS and isinstance(v, str):
+            record[k] = _truncate_str(v, max_chars)
+
+
 def _serialize_bounded(record: dict[str, Any]) -> str:
-    line = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
+    line = _dumps_compact(record)
     if len(line.encode("utf-8")) <= RECORD_CAP_BYTES:
         return line
     bounded = dict(record)
     bounded["truncated"] = True
     summary = bounded.get("summary")
     if isinstance(summary, dict):
-        new_summary: dict[str, Any] = {}
-        for k, v in summary.items():
-            if isinstance(v, str) and len(v) > 256:
-                new_summary[k] = v[:256] + "...[truncated]"
-            else:
-                new_summary[k] = v
-        bounded["summary"] = new_summary
-    line = json.dumps(bounded, ensure_ascii=False, separators=(",", ":"))
+        bounded["summary"] = {
+            k: _truncate_str(v, 256) if isinstance(v, str) else v
+            for k, v in summary.items()
+        }
+    line = _dumps_compact(bounded)
     if len(line.encode("utf-8")) <= RECORD_CAP_BYTES:
         return line
     bounded["summary"] = {"note": "summary omitted (exceeded 8 KiB cap)"}
-    return json.dumps(bounded, ensure_ascii=False, separators=(",", ":"))
+    line = _dumps_compact(bounded)
+    if len(line.encode("utf-8")) <= RECORD_CAP_BYTES:
+        return line
+    _truncate_fields(bounded, 256)
+    line = _dumps_compact(bounded)
+    if len(line.encode("utf-8")) <= RECORD_CAP_BYTES:
+        return line
+    for k in list(bounded):
+        if k not in _ENVELOPE_KEYS:
+            del bounded[k]
+    line = _dumps_compact(bounded)
+    if len(line.encode("utf-8")) <= RECORD_CAP_BYTES:
+        return line
+    for cap in (128, 64, 32, 16):
+        _truncate_fields(bounded, cap)
+        line = _dumps_compact(bounded)
+        if len(line.encode("utf-8")) <= RECORD_CAP_BYTES:
+            return line
+    return line
+
+
+def _parse_query_params(
+    since: str | None,
+    until: str | None,
+    tool: str | None,
+    request_id: str | None,
+    limit: int,
+    cursor: str | None,
+) -> _QueryParams:
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        raise InvalidCursorError("limit must be an integer")
+    if not (1 <= limit <= MAX_QUERY_LIMIT):
+        raise InvalidCursorError(f"limit must be 1..{MAX_QUERY_LIMIT}")
+    since_dt = _parse_rfc3339(since, "since") if since is not None else None
+    until_dt = _parse_rfc3339(until, "until") if until is not None else None
+    cursor_key: _EntryKey | None = None
+    if cursor is not None:
+        c_ts, c_rid, c_phase = _decode_cursor(cursor)
+        cursor_key = (c_ts, c_rid, _phase_rank(c_phase))
+    return _QueryParams(
+        since_dt=since_dt,
+        until_dt=until_dt,
+        tool=tool,
+        request_id=request_id,
+        limit=limit,
+        cursor_key=cursor_key,
+    )
+
+
+def _decode_entry(raw_line: bytes) -> tuple[dict[str, Any], _EntryKey] | None:
+    try:
+        entry = json.loads(raw_line.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(entry, dict):
+        return None
+    if entry.get("phase") not in VALID_PHASES:
+        return None
+    try:
+        ekey = _entry_key(entry)
+    except InvalidCursorError:
+        return None
+    return entry, ekey
+
+
+def _matches_filters(
+    entry: dict[str, Any], ekey: _EntryKey, params: _QueryParams
+) -> bool:
+    if params.since_dt is not None and ekey[0] < params.since_dt:
+        return False
+    if params.until_dt is not None and ekey[0] > params.until_dt:
+        return False
+    if params.tool is not None and entry.get("tool") != params.tool:
+        return False
+    if (
+        params.request_id is not None
+        and entry.get("request_id") != params.request_id
+    ):
+        return False
+    return True
+
+
+def _build_next_cursor(
+    entries: list[dict[str, Any]], state: _ScanState
+) -> str | None:
+    anchor: dict[str, Any] | None = None
+    if state.has_more and entries:
+        anchor = entries[-1]
+    elif state.exhausted_budget:
+        anchor = state.last_scanned
+    if anchor is None:
+        return None
+    return _encode_cursor(
+        str(anchor["ts"]),
+        str(anchor["request_id"]),
+        str(anchor["phase"]),
+    )
 
 
 class _StrictRotatingHandler(logging.handlers.RotatingFileHandler):
@@ -157,22 +311,31 @@ class AuditLogger:
             self._handler = handler
         return self._handler
 
+    def _close_handler_locked(self) -> None:
+        if self._handler is not None:
+            try:
+                self._handler.close()
+            except OSError:
+                pass
+            self._handler = None
+
     def close(self) -> None:
         with self._lock:
-            if self._handler is not None:
-                try:
-                    self._handler.close()
-                except OSError:
-                    pass
-                self._handler = None
+            self._close_handler_locked()
 
     def is_writable(self) -> bool:
+        with self._lock:
+            if self._degraded:
+                return False
         if not os.path.isdir(self._state_dir):
             return False
         if not os.access(self._state_dir, os.W_OK | os.X_OK):
             return False
-        if os.path.exists(self._log_path):
-            return os.access(self._log_path, os.W_OK)
+        if os.path.lexists(self._log_path):
+            return (
+                os.path.isfile(self._log_path)
+                and os.access(self._log_path, os.W_OK)
+            )
         return True
 
     def write_event(self, record: dict[str, Any]) -> None:
@@ -204,46 +367,75 @@ class AuditLogger:
                 )
                 handler.emit(msg_rec)
                 handler.flush()
+                self._degraded = False
             except Exception as exc:
                 # Sticky until restart so read_audit_log surfaces prior loss.
                 self._degraded = True
-                self.close_unlocked()
+                self._close_handler_locked()
                 raise AuditWriteError(f"audit write failed: {exc}") from exc
 
-    def close_unlocked(self) -> None:
-        if self._handler is not None:
-            try:
-                self._handler.close()
-            except OSError:
-                pass
-            self._handler = None
+    def _rotated_paths(self) -> list[str]:
+        return [self._log_path] + [
+            f"{self._log_path}.{i}" for i in range(1, self._backup_count + 1)
+        ]
 
     def _iter_lines_reverse(
-        self, path: str, budget: list[int]
+        self, path: str, state: _ScanState
     ) -> Iterator[bytes]:
         # budget is a shared 4 MiB cap across rotated files to bound scan I/O.
         try:
             fh = open(path, "rb")
+        except FileNotFoundError:
+            return
         except OSError:
+            state.read_error = True
             return
         with fh:
-            fh.seek(0, os.SEEK_END)
-            pos = fh.tell()
-            rem = b""
-            while pos > 0 and budget[0] > 0:
-                to_read = min(READ_CHUNK_BYTES, pos, budget[0])
-                pos -= to_read
-                budget[0] -= to_read
-                fh.seek(pos)
-                chunk = fh.read(to_read)
-                data = chunk + rem
-                parts = data.split(b"\n")
-                rem = parts[0]
-                for line in reversed(parts[1:]):
-                    if line:
-                        yield line
-            if rem and pos == 0:
-                yield rem
+            try:
+                fh.seek(0, os.SEEK_END)
+                pos = fh.tell()
+                rem = b""
+                while pos > 0 and state.remaining_bytes > 0:
+                    to_read = min(
+                        READ_CHUNK_BYTES, pos, state.remaining_bytes
+                    )
+                    pos -= to_read
+                    state.remaining_bytes -= to_read
+                    fh.seek(pos)
+                    chunk = fh.read(to_read)
+                    data = chunk + rem
+                    parts = data.split(b"\n")
+                    rem = parts[0]
+                    for line in reversed(parts[1:]):
+                        if line:
+                            yield line
+                if rem and pos == 0:
+                    yield rem
+            except OSError:
+                state.read_error = True
+
+    def _scan_file(
+        self,
+        fpath: str,
+        params: _QueryParams,
+        state: _ScanState,
+        entries: list[dict[str, Any]],
+    ) -> None:
+        for raw_line in self._iter_lines_reverse(fpath, state):
+            decoded = _decode_entry(raw_line)
+            if decoded is None:
+                state.corrupt_seen = True
+                continue
+            entry, ekey = decoded
+            if params.cursor_key is not None and ekey >= params.cursor_key:
+                continue
+            state.last_scanned = entry
+            if not _matches_filters(entry, ekey, params):
+                continue
+            if len(entries) >= params.limit:
+                state.has_more = True
+                return
+            entries.append(entry)
 
     def query(
         self,
@@ -254,80 +446,27 @@ class AuditLogger:
         limit: int = 50,
         cursor: str | None = None,
     ) -> dict[str, Any]:
-        if isinstance(limit, bool) or not isinstance(limit, int):
-            raise InvalidCursorError("limit must be an integer")
-        if not (1 <= limit <= MAX_QUERY_LIMIT):
-            raise InvalidCursorError(f"limit must be 1..{MAX_QUERY_LIMIT}")
-
-        since_dt = _parse_rfc3339(since, "since") if since is not None else None
-        until_dt = _parse_rfc3339(until, "until") if until is not None else None
-        cursor_key: tuple[dt.datetime, str, int] | None = None
-        if cursor is not None:
-            c_ts, c_rid, c_phase = _decode_cursor(cursor)
-            cursor_key = (c_ts, c_rid, _phase_rank(c_phase))
-
-        files = [self._log_path] + [
-            f"{self._log_path}.{i}" for i in range(1, self._backup_count + 1)
-        ]
+        params = _parse_query_params(
+            since, until, tool, request_id, limit, cursor
+        )
+        files = self._rotated_paths()
         entries: list[dict[str, Any]] = []
-        corrupt_seen = False
-        budget = [self._scan_budget_bytes]
-        exhausted_budget = False
-        has_more = False
+        state = _ScanState(remaining_bytes=self._scan_budget_bytes)
 
         with self._lock:
             degraded_latch = self._degraded
-
-        for fpath in files:
-            if not os.path.isfile(fpath):
-                continue
-            for raw_line in self._iter_lines_reverse(fpath, budget):
-                try:
-                    entry = json.loads(raw_line.decode("utf-8"))
-                except (UnicodeDecodeError, json.JSONDecodeError):
-                    corrupt_seen = True
-                    continue
-                if not isinstance(entry, dict):
-                    corrupt_seen = True
-                    continue
-                try:
-                    ekey = _entry_key(entry)
-                except InvalidCursorError:
-                    corrupt_seen = True
-                    continue
-                if cursor_key is not None and ekey >= cursor_key:
-                    continue
-                if since_dt is not None and ekey[0] < since_dt:
-                    continue
-                if until_dt is not None and ekey[0] > until_dt:
-                    continue
-                if tool is not None and entry.get("tool") != tool:
-                    continue
-                if (
-                    request_id is not None
-                    and entry.get("request_id") != request_id
-                ):
-                    continue
-                if len(entries) >= limit:
-                    has_more = True
+            for fpath in files:
+                self._scan_file(fpath, params, state, entries)
+                if state.has_more:
                     break
-                entries.append(entry)
-            if has_more:
-                break
-            if budget[0] <= 0:
-                exhausted_budget = True
-                break
+                if state.remaining_bytes <= 0:
+                    state.exhausted_budget = True
+                    break
 
-        next_cursor: str | None = None
-        if (has_more or exhausted_budget) and entries:
-            last = entries[-1]
-            next_cursor = _encode_cursor(
-                str(last["ts"]),
-                str(last["request_id"]),
-                str(last["phase"]),
-            )
         return {
             "entries": entries,
-            "next_cursor": next_cursor,
-            "audit_degraded": degraded_latch or corrupt_seen,
+            "next_cursor": _build_next_cursor(entries, state),
+            "audit_degraded": (
+                degraded_latch or state.corrupt_seen or state.read_error
+            ),
         }
