@@ -124,6 +124,7 @@ def _build_request_body(
         req_body["repositories"] = [r.strip() for r in repositories]
     return perms, req_body
 
+
 def _check_token_error(
     status: int, raw: bytes, scrubber: SecretScrubber
 ) -> None:
