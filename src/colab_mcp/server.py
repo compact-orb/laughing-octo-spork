@@ -795,7 +795,7 @@ class McpRequestHandler(http.server.BaseHTTPRequestHandler):
     """HTTP/1.1 handler forcing Connection: close behind loopback proxy."""
 
     protocol_version = "HTTP/1.1"
-    server: BoundedThreadingHTTPServer  # type: ignore[assignment]
+    server: BoundedThreadingHTTPServer
 
     def setup(self) -> None:
         super().setup()
