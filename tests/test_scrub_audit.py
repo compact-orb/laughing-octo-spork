@@ -11,9 +11,11 @@ import urllib.parse
 
 from colab_mcp.audit import (
     AuditLogger,
+    AuditWriteError,
     InvalidCursorError,
     RECORD_CAP_BYTES,
     SCHEMA_VERSION,
+    _decode_cursor,
 )
 from colab_mcp.scrub import SecretScrubber
 
@@ -165,6 +167,8 @@ class TestScrubAndAudit(unittest.TestCase):
             self._tmp.name, self.scrubber, max_bytes=1024, backup_count=4
         )
         errors: list[Exception] = []
+        stop_readers = threading.Event()
+        queries_run = [0]
 
         def _worker(tid: int) -> None:
             try:
@@ -181,16 +185,239 @@ class TestScrubAndAudit(unittest.TestCase):
             except Exception as exc:
                 errors.append(exc)
 
+        def _reader() -> None:
+            try:
+                while not stop_readers.is_set():
+                    res = audit.query(limit=200)
+                    queries_run[0] += 1
+                    if res["audit_degraded"]:
+                        raise AssertionError("unexpected audit_degraded")
+                    keys = [
+                        (e["ts"], e["request_id"], e["phase"])
+                        for e in res["entries"]
+                    ]
+                    if len(keys) != len(set(keys)):
+                        raise AssertionError("duplicate entries in query")
+            except Exception as exc:
+                errors.append(exc)
+
         try:
-            threads = [
+            writers = [
                 threading.Thread(target=_worker, args=(t,)) for t in range(4)
             ]
-            for th in threads:
+            readers = [threading.Thread(target=_reader) for _ in range(2)]
+            for th in readers:
                 th.start()
-            for th in threads:
+            for th in writers:
+                th.start()
+            for th in writers:
+                th.join()
+            stop_readers.set()
+            for th in readers:
                 th.join()
             self.assertEqual(errors, [])
+            self.assertGreater(queries_run[0], 0)
             res = audit.query(limit=200)
             self.assertFalse(res["audit_degraded"])
+            keys = [
+                (e["ts"], e["request_id"], e["phase"])
+                for e in res["entries"]
+            ]
+            self.assertEqual(len(keys), len(set(keys)))
+        finally:
+            audit.close()
+
+    def test_scan_budget_zero_match_and_partial_match_cursors(self) -> None:
+        audit = AuditLogger(
+            self._tmp.name,
+            self.scrubber,
+            max_bytes=100_000,
+            backup_count=4,
+            scan_budget_bytes=900,
+        )
+        try:
+            for i in range(2):
+                audit.write_event(
+                    {
+                        "ts": f"2026-12-29T09:00:0{i}.000001Z",
+                        "request_id": f"match-old-{i}",
+                        "tool": "target_tool",
+                        "phase": "completed",
+                        "status": "ok",
+                        "summary": {"pad": "m" * 100},
+                    }
+                )
+            for i in range(8):
+                audit.write_event(
+                    {
+                        "ts": f"2026-12-29T09:01:0{i}.000001Z",
+                        "request_id": f"noise-{i}",
+                        "tool": "other_tool",
+                        "phase": "completed",
+                        "status": "ok",
+                        "summary": {"pad": "n" * 120},
+                    }
+                )
+
+            # Zero-match budget exhaustion anchors next_cursor to last_scanned.
+            page1 = audit.query(tool="target_tool", limit=5)
+            self.assertEqual(page1["entries"], [])
+            self.assertIsNotNone(page1["next_cursor"])
+            _, c_rid, c_phase = _decode_cursor(str(page1["next_cursor"]))
+            self.assertTrue(c_rid.startswith("noise-"))
+            self.assertEqual(c_phase, "completed")
+
+            # Re-querying with the same small budget yields no valid entries
+            # before cursor_key, so next_cursor is None instead of looping.
+            stalled = audit.query(
+                tool="target_tool", limit=5, cursor=page1["next_cursor"]
+            )
+            self.assertEqual(stalled["entries"], [])
+            self.assertIsNone(stalled["next_cursor"])
+
+            # With enough budget to reach older records, cursor resumes cleanly.
+            wide = AuditLogger(
+                self._tmp.name,
+                self.scrubber,
+                scan_budget_bytes=100_000,
+            )
+            try:
+                resumed = wide.query(
+                    tool="target_tool", limit=5, cursor=page1["next_cursor"]
+                )
+                self.assertEqual(
+                    [e["request_id"] for e in resumed["entries"]],
+                    ["match-old-1", "match-old-0"],
+                )
+            finally:
+                wide.close()
+
+            # Partial-match budget exhaustion anchors cursor to last_scanned
+            # rather than entries[-1].
+            audit.write_event(
+                {
+                    "ts": "2026-12-29T09:02:00.000001Z",
+                    "request_id": "match-new-0",
+                    "tool": "target_tool",
+                    "phase": "completed",
+                    "status": "ok",
+                    "summary": {"pad": "p" * 80},
+                }
+            )
+            partial = audit.query(tool="target_tool", limit=5)
+            self.assertEqual(
+                [e["request_id"] for e in partial["entries"]],
+                ["match-new-0"],
+            )
+            self.assertIsNotNone(partial["next_cursor"])
+            _, p_rid, _ = _decode_cursor(str(partial["next_cursor"]))
+            self.assertNotEqual(p_rid, "match-new-0")
+            self.assertTrue(p_rid.startswith("noise-"))
+        finally:
+            audit.close()
+
+    def test_is_writable_and_degraded_recovery(self) -> None:
+        audit = AuditLogger(self._tmp.name, self.scrubber)
+        log_path = os.path.join(self._tmp.name, "audit.jsonl")
+        try:
+            self.assertFalse(hasattr(audit, "close_unlocked"))
+            self.assertTrue(audit.is_writable())
+            self.assertFalse(audit.degraded)
+
+            # Directory collision fails is_writable and latches degraded.
+            os.mkdir(log_path)
+            self.assertFalse(audit.is_writable())
+            with self.assertRaises(AuditWriteError):
+                audit.write_event(
+                    {
+                        "request_id": "dir-fail",
+                        "tool": "s3_list",
+                        "phase": "started",
+                        "status": "pending",
+                    }
+                )
+            self.assertTrue(audit.degraded)
+            os.rmdir(log_path)
+
+            # Still not writable while degraded even after directory is gone.
+            self.assertFalse(audit.is_writable())
+
+            # Subsequent successful write clears degraded state.
+            audit.write_event(
+                {
+                    "request_id": "recover-1",
+                    "tool": "s3_list",
+                    "phase": "completed",
+                    "status": "ok",
+                }
+            )
+            self.assertFalse(audit.degraded)
+            self.assertTrue(audit.is_writable())
+            audit.close()
+
+            # Broken symlink fails is_writable.
+            os.unlink(log_path)
+            os.symlink(os.path.join(self._tmp.name, "missing-target"), log_path)
+            self.assertFalse(audit.is_writable())
+        finally:
+            if os.path.isdir(log_path):
+                os.rmdir(log_path)
+            elif os.path.islink(log_path):
+                os.unlink(log_path)
+            audit.close()
+
+    def test_unreadable_audit_file_sets_degraded(self) -> None:
+        audit = AuditLogger(self._tmp.name, self.scrubber)
+        log_path = os.path.join(self._tmp.name, "audit.jsonl")
+        try:
+            audit.write_event(
+                {
+                    "request_id": "perm-1",
+                    "tool": "s3_list",
+                    "phase": "completed",
+                    "status": "ok",
+                }
+            )
+            audit.close()
+            os.chmod(log_path, 0o000)
+            res = audit.query(limit=10)
+            self.assertEqual(res["entries"], [])
+            self.assertTrue(res["audit_degraded"])
+        finally:
+            if os.path.exists(log_path):
+                os.chmod(log_path, 0o600)
+            audit.close()
+
+    def test_oversized_non_summary_fields_respect_8kib_cap(self) -> None:
+        audit = AuditLogger(self._tmp.name, self.scrubber)
+        log_path = os.path.join(self._tmp.name, "audit.jsonl")
+        try:
+            audit.write_event(
+                {
+                    "request_id": "r" * 9004,
+                    "tool": "execute_code",
+                    "phase": "completed",
+                    "status": "error",
+                    "error_class": "e" * 5000,
+                    "summary": {"note": "small"},
+                }
+            )
+            with open(log_path, "rb") as fh:
+                lines = [ln.rstrip(b"\n") for ln in fh if ln.strip()]
+            self.assertEqual(len(lines), 1)
+            self.assertLessEqual(len(lines[0]), RECORD_CAP_BYTES)
+            entry = json.loads(lines[0].decode("utf-8"))
+            self.assertTrue(entry["truncated"])
+            for key in (
+                "schema_version",
+                "ts",
+                "request_id",
+                "tool",
+                "phase",
+                "status",
+                "truncated",
+                "summary",
+            ):
+                self.assertIn(key, entry)
         finally:
             audit.close()

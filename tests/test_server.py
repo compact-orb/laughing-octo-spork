@@ -847,7 +847,69 @@ class TestServer(unittest.TestCase):
         self.assertEqual(status, 503)
         self.assertFalse(body["ok"])
         self.assertFalse(body["audit_log_writable"])
+        self.assertFalse(body["audit_degraded"])
         app.audit.close()
+
+    def test_healthz_reflects_degraded_audit_and_recovers(self) -> None:
+        app = BrokerApp(_cfg(self._tmp.name))
+        srv, th, port = self._start_server(app)
+        log_path = os.path.join(self._tmp.name, "audit.jsonl")
+        try:
+            st, _, raw = _http_req(port, "GET", "/healthz")
+            self.assertEqual(st, 200)
+            hz = json.loads(raw)
+            self.assertTrue(hz["ok"])
+            self.assertTrue(hz["audit_log_writable"])
+            self.assertFalse(hz["audit_degraded"])
+
+            os.mkdir(log_path)
+            with self.assertRaises(AuditWriteError):
+                app.audit.write_event(
+                    {
+                        "request_id": "fail-1",
+                        "tool": "s3_list",
+                        "phase": "started",
+                        "status": "pending",
+                    }
+                )
+            self.assertTrue(app.audit.degraded)
+
+            st, _, raw = _http_req(port, "GET", "/healthz")
+            self.assertEqual(st, 503)
+            hz = json.loads(raw)
+            self.assertFalse(hz["ok"])
+            self.assertFalse(hz["audit_log_writable"])
+            self.assertTrue(hz["audit_degraded"])
+
+            os.rmdir(log_path)
+            # Still degraded until a subsequent write succeeds.
+            st, _, raw = _http_req(port, "GET", "/healthz")
+            self.assertEqual(st, 503)
+            self.assertTrue(json.loads(raw)["audit_degraded"])
+
+            app.audit.write_event(
+                {
+                    "request_id": "ok-1",
+                    "tool": "s3_list",
+                    "phase": "completed",
+                    "status": "ok",
+                }
+            )
+            self.assertFalse(app.audit.degraded)
+
+            st, _, raw = _http_req(port, "GET", "/healthz")
+            self.assertEqual(st, 200)
+            hz = json.loads(raw)
+            self.assertTrue(hz["ok"])
+            self.assertTrue(hz["audit_log_writable"])
+            self.assertFalse(hz["audit_degraded"])
+        finally:
+            if os.path.isdir(log_path):
+                os.rmdir(log_path)
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=5)
+            app.audit.close()
 
     def test_lane_isolation_and_delete_runtime_unblocked(self) -> None:
         release = threading.Event()
