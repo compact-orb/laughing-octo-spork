@@ -44,7 +44,11 @@ class FakeUpstreamServer:
     def url(self) -> str:
         assert self._server is not None
         host, port = self._server.server_address[:2]
-        return f"http://{host}:{port}"
+        if isinstance(host, (bytes, bytearray)):
+            host_str = host.decode("ascii")
+        else:
+            host_str = host
+        return f"http://{host_str}:{port}"
 
     def add_route(
         self, method: str, path: str, handler: RouteHandler

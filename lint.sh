@@ -40,21 +40,26 @@ check_line_length() {
 run_lint() {
     local -a py_files=()
     mapfile -t py_files < <(find src tests -type f -name '*.py' | sort)
+    echo "==> Checking shell syntax (bash -n)"
     bash -n lint.sh
+    echo "==> Checking 80-column line length"
     check_line_length lint.sh "${py_files[@]}"
+    echo "==> Running shellcheck"
     require_cmd shellcheck
     shellcheck lint.sh
+    echo "==> Running flake8"
     require_cmd flake8
     flake8 --max-line-length=80 src tests
+    echo "==> Running mypy --strict"
     require_cmd mypy
-    mypy --strict src
+    mypy --strict src tests
 }
 
 run_tests() {
     PYTHONPATH=src python3 -m unittest discover \
-        -s tests \
-        -p "test_*.py" \
-        -v
+        --pattern "test_*.py" \
+        --start-directory tests \
+        --verbose
 }
 
 case "${MODE}" in
