@@ -13,6 +13,7 @@ import urllib.parse
 from typing import Any
 from unittest import mock
 
+from colab_mcp import audit_reader
 from colab_mcp.audit import (
     AuditLogger,
     AuditWriteError,
@@ -22,7 +23,10 @@ from colab_mcp.audit import (
     _decode_cursor,
     _encode_cursor,
 )
+from colab_mcp.config import AppConfig, ColabAdcConfig
+from colab_mcp.dispatch import BrokerApp
 from colab_mcp.scrub import SecretScrubber
+from colab_mcp.sse import process_sse_frame
 
 
 class TestScrubAndAudit(unittest.TestCase):
@@ -813,3 +817,702 @@ class TestScrubAndAudit(unittest.TestCase):
                 }
             )
         self.assertIsNone(audit._handler)
+
+    def test_is_writable_false_after_close_and_healthz_503(self) -> None:
+        cfg = AppConfig(
+            host="127.0.0.1",
+            port=8003,
+            credentials_dir=self._tmp.name,
+            state_dir=self._tmp.name,
+            colab_adc=ColabAdcConfig(
+                client_id="cid",
+                client_secret="csec",
+                refresh_token="rtok",
+                quota_project_id="proj-1",
+            ),
+            gcp_sa=None,
+            github_app=None,
+            bunny_s3=None,
+        )
+        app = BrokerApp(cfg, scrubber=self.scrubber)
+        try:
+            self.assertTrue(app.audit.is_writable())
+            code, body = app.healthz()
+            self.assertEqual(code, 200)
+            self.assertTrue(body["ok"])
+            self.assertTrue(body["audit_log_writable"])
+
+            app.audit.close()
+            self.assertFalse(app.audit.is_writable())
+            code2, body2 = app.healthz()
+            self.assertEqual(code2, 503)
+            self.assertFalse(body2["ok"])
+            self.assertFalse(body2["audit_log_writable"])
+        finally:
+            app.audit.close()
+
+        # Verify broken symlink check on an open AuditLogger.
+        open_audit = AuditLogger(self._tmp.name, self.scrubber)
+        log_path = os.path.join(self._tmp.name, "audit.jsonl")
+        try:
+            if os.path.lexists(log_path):
+                os.unlink(log_path)
+            os.symlink(os.path.join(self._tmp.name, "no-such-file"), log_path)
+            self.assertFalse(open_audit.is_writable())
+        finally:
+            if os.path.islink(log_path):
+                os.unlink(log_path)
+            open_audit.close()
+
+    def test_cursor_and_until_across_rotated_files_uses_bsearch(self) -> None:
+        audit = AuditLogger(
+            self._tmp.name,
+            self.scrubber,
+            max_bytes=2000,
+            backup_count=4,
+            scan_budget_bytes=2000,
+        )
+        try:
+            base = dt.datetime(2026, 12, 29, 8, 0, 0, tzinfo=dt.timezone.utc)
+            for i in range(40):
+                ts = (base + dt.timedelta(seconds=i * 30)).strftime(
+                    "%Y-%m-%dT%H:%M:%S.%fZ"
+                )
+                audit.write_event(
+                    {
+                        "ts": ts,
+                        "request_id": f"rot-{i:02d}",
+                        "tool": "s3_list",
+                        "phase": "completed",
+                        "status": "ok",
+                        "summary": {"pad": "r" * 180},
+                    }
+                )
+            self.assertTrue(
+                os.path.exists(os.path.join(self._tmp.name, "audit.jsonl.1"))
+            )
+            self.assertTrue(
+                os.path.exists(os.path.join(self._tmp.name, "audit.jsonl.2"))
+            )
+
+            # Anchor cursor in audit.jsonl (active file).
+            page1 = audit.query(limit=1)
+            cur = str(page1["next_cursor"])
+            self.assertEqual(page1["entries"][0]["request_id"], "rot-39")
+
+            # Pick an until timestamp inside audit.jsonl.1 (older rotated file).
+            with open(
+                os.path.join(self._tmp.name, "audit.jsonl.1"), "rb"
+            ) as fh:
+                rot1_entries = [
+                    json.loads(ln.decode("utf-8"))
+                    for ln in fh.read().splitlines()
+                    if ln
+                ]
+            mid_entry = rot1_entries[len(rot1_entries) // 2]
+            until_ts = str(mid_entry["ts"])
+            since_ts = str(rot1_entries[0]["ts"])
+
+            bsearch_calls = 0
+            orig_bsearch = audit_reader._bsearch_upper_offset
+
+            def _spy_bsearch(*args: Any, **kwargs: Any) -> int:
+                nonlocal bsearch_calls
+                bsearch_calls += 1
+                return orig_bsearch(*args, **kwargs)
+
+            with mock.patch.object(
+                audit_reader, "_bsearch_upper_offset", side_effect=_spy_bsearch
+            ):
+                res = audit.query(
+                    since=since_ts, until=until_ts, limit=50, cursor=cur
+                )
+            self.assertGreaterEqual(bsearch_calls, 1)
+            got_ids = [e["request_id"] for e in res["entries"]]
+            expected_ids = [
+                e["request_id"]
+                for e in reversed(rot1_entries)
+                if e["ts"] <= until_ts
+            ]
+            self.assertEqual(got_ids, expected_ids)
+            self.assertIsNone(res["next_cursor"])
+        finally:
+            audit.close()
+
+    def test_corrupt_budget_exhaustion_with_and_without_newlines(self) -> None:
+        for mode in ("with_newlines", "without_newlines", "exact_budget"):
+            with self.subTest(mode=mode):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    budget = 1024
+                    audit = AuditLogger(
+                        tmpdir,
+                        self.scrubber,
+                        max_bytes=100_000,
+                        backup_count=2,
+                        scan_budget_bytes=budget,
+                    )
+                    try:
+                        # Write valid entries in rotated backup audit.jsonl.1.
+                        rot1 = os.path.join(tmpdir, "audit.jsonl.1")
+                        valid_lines = [
+                            json.dumps(
+                                {
+                                    "schema_version": SCHEMA_VERSION,
+                                    "ts": f"2026-12-29T07:00:0{i}.000000Z",
+                                    "request_id": f"ok-old-{i}",
+                                    "tool": "s3_list",
+                                    "phase": "completed",
+                                    "status": "ok",
+                                }
+                            )
+                            for i in range(3)
+                        ]
+                        with open(rot1, "w", encoding="utf-8") as fh:
+                            fh.write("\n".join(valid_lines) + "\n")
+
+                        active = os.path.join(tmpdir, "audit.jsonl")
+                        if mode == "with_newlines":
+                            payload = b"{bad-json\n" * 260
+                        elif mode == "without_newlines":
+                            payload = b"X" * (budget * 2 + 300)
+                        else:
+                            payload = b"Y" * budget
+                        with open(active, "wb") as fh:
+                            fh.write(payload)
+
+                        page1 = audit.query(limit=10)
+                        self.assertEqual(page1["entries"], [])
+                        self.assertTrue(page1["audit_degraded"])
+                        self.assertIsNotNone(page1["next_cursor"])
+
+                        collected: list[str] = []
+                        cur: str | None = page1["next_cursor"]
+                        pages = 0
+                        while cur is not None:
+                            pages += 1
+                            self.assertLess(pages, 10)
+                            nxt = audit.query(limit=10, cursor=cur)
+                            collected.extend(
+                                e["request_id"] for e in nxt["entries"]
+                            )
+                            cur = nxt["next_cursor"]
+                        self.assertEqual(
+                            collected, ["ok-old-2", "ok-old-1", "ok-old-0"]
+                        )
+                    finally:
+                        audit.close()
+
+        # Invalid position-only cursors raise InvalidCursorError.
+        audit2 = AuditLogger(self._tmp.name, self.scrubber)
+        try:
+            for bad in (["pos", "", 0], ["pos", "abc", -1], ["pos", "a", True]):
+                tok = base64.urlsafe_b64encode(
+                    json.dumps(bad).encode("utf-8")
+                ).decode("ascii")
+                with self.assertRaises(InvalidCursorError):
+                    audit2.query(cursor=tok)
+        finally:
+            audit2.close()
+
+    def test_since_cutoff_stops_early_and_skips_older_rotated_files(
+        self,
+    ) -> None:
+        audit = AuditLogger(
+            self._tmp.name,
+            self.scrubber,
+            max_bytes=2000,
+            backup_count=4,
+            scan_budget_bytes=1200,
+        )
+        try:
+            base = dt.datetime(2026, 12, 29, 6, 0, 0, tzinfo=dt.timezone.utc)
+            for i in range(45):
+                ts = (base + dt.timedelta(seconds=i * 10)).strftime(
+                    "%Y-%m-%dT%H:%M:%S.%fZ"
+                )
+                audit.write_event(
+                    {
+                        "ts": ts,
+                        "request_id": f"sc-{i:02d}",
+                        "tool": "execute_code",
+                        "phase": "completed",
+                        "status": "ok",
+                        "summary": {"pad": "s" * 160},
+                    }
+                )
+            self.assertTrue(
+                os.path.exists(os.path.join(self._tmp.name, "audit.jsonl.1"))
+            )
+            # Only the last 2 entries match since.
+            since_s = (base + dt.timedelta(seconds=430)).strftime(
+                "%Y-%m-%dT%H:%M:%S.%fZ"
+            )
+            scanned_files: list[str] = []
+            orig_iter = audit._iter_lines_reverse
+
+            def _spy_iter(
+                snap: Any, start_pos: int, state: Any
+            ) -> Any:
+                scanned_files.append(snap.file_id)
+                return orig_iter(snap, start_pos, state)
+
+            with mock.patch.object(
+                audit, "_iter_lines_reverse", side_effect=_spy_iter
+            ):
+                res = audit.query(since=since_s, limit=50)
+            self.assertEqual(
+                [e["request_id"] for e in res["entries"]], ["sc-44", "sc-43"]
+            )
+            self.assertIsNone(res["next_cursor"])
+            self.assertFalse(res["audit_degraded"])
+            # Must stop in active file without scanning rotated backups.
+            self.assertEqual(len(scanned_files), 1)
+        finally:
+            audit.close()
+
+    def test_since_cutoff_safety_margin_and_multipage_since(self) -> None:
+        audit = AuditLogger(
+            self._tmp.name,
+            self.scrubber,
+            max_bytes=100_000,
+            backup_count=2,
+            scan_budget_bytes=900,
+        )
+        log_path = os.path.join(self._tmp.name, "audit.jsonl")
+        try:
+            # Out-of-order entry within 5s safety margin must not stop scan.
+            rows = [
+                ("2026-12-29T10:00:00.000000Z", "too-old", "target"),
+                ("2026-12-29T10:01:02.000000Z", "in-window-before", "target"),
+                ("2026-12-29T10:00:57.000000Z", "within-margin", "target"),
+                ("2026-12-29T10:01:05.000000Z", "in-window-after", "target"),
+            ]
+            with open(log_path, "w", encoding="utf-8") as fh:
+                for ts, rid, tool in rows:
+                    fh.write(
+                        json.dumps(
+                            {
+                                "schema_version": SCHEMA_VERSION,
+                                "ts": ts,
+                                "request_id": rid,
+                                "tool": tool,
+                                "phase": "completed",
+                                "status": "ok",
+                            }
+                        )
+                        + "\n"
+                    )
+            res = audit.query(since="2026-12-29T10:01:00.000000Z", limit=10)
+            self.assertEqual(
+                [e["request_id"] for e in res["entries"]],
+                ["in-window-after", "in-window-before"],
+            )
+            self.assertIsNone(res["next_cursor"])
+
+            # Multi-page since query exceeding scan_budget_bytes with noise.
+            for i in range(8):
+                audit.write_event(
+                    {
+                        "ts": f"2026-12-29T10:02:0{i}.000000Z",
+                        "request_id": f"noise-since-{i}",
+                        "tool": "other_tool",
+                        "phase": "completed",
+                        "status": "ok",
+                        "summary": {"pad": "n" * 140},
+                    }
+                )
+            found: list[str] = []
+            cur: str | None = None
+            pages = 0
+            while True:
+                pages += 1
+                self.assertLess(pages, 15)
+                page = audit.query(
+                    since="2026-12-29T10:01:00.000000Z",
+                    tool="target",
+                    limit=1,
+                    cursor=cur,
+                )
+                found.extend(e["request_id"] for e in page["entries"])
+                cur = page["next_cursor"]
+                if cur is None:
+                    break
+            self.assertEqual(found, ["in-window-after", "in-window-before"])
+            self.assertGreater(pages, 1)
+        finally:
+            audit.close()
+
+    def test_audit_writer_and_reader_edge_branches(self) -> None:
+        audit = AuditLogger(self._tmp.name, self.scrubber)
+        log_path = os.path.join(self._tmp.name, "audit.jsonl")
+        try:
+            # Validation errors in write_event.
+            with self.assertRaises(ValueError):
+                audit.write_event({"phase": "bad", "status": "ok"})
+            with self.assertRaises(ValueError):
+                audit.write_event({"phase": "completed", "status": "bad"})
+            # Invalid limit type.
+            with self.assertRaises(InvalidCursorError):
+                audit.query(limit=True)
+            # Explicit non-RFC3339 ts still writes without crashing.
+            audit.write_event(
+                {
+                    "ts": "not-rfc3339",
+                    "request_id": "bad-ts",
+                    "tool": "s3_list",
+                    "phase": "completed",
+                    "status": "ok",
+                }
+            )
+            # Trigger all _serialize_bounded cascade stages (extra keys + caps).
+            huge_rec: dict[str, Any] = {
+                "request_id": "r" * 4000,
+                "tool": "t" * 4000,
+                "phase": "completed",
+                "status": "ok",
+                "error_class": "e" * 4000,
+                "runtime_id": "u" * 4000,
+                "execution_id": "x" * 4000,
+                "summary": {f"k{i}": "v" * 200 for i in range(60)},
+                "extra_unlisted": "z" * 4000,
+            }
+            audit.write_event(huge_rec)
+            # Trigger stage 2 (summary omitted) directly.
+            audit.write_event(
+                {
+                    "request_id": "stage2",
+                    "tool": "s3_list",
+                    "phase": "completed",
+                    "status": "ok",
+                    "summary": {f"k{i}": "v" * 200 for i in range(60)},
+                }
+            )
+            with open(log_path, "rb") as fh:
+                for raw in fh.read().splitlines():
+                    self.assertLessEqual(len(raw), RECORD_CAP_BYTES)
+
+            # Corrupt head, corrupt tail, non-dict JSON, and bsearch OSError.
+            with open(log_path, "w", encoding="utf-8") as fh:
+                fh.write("[1,2,3]\n")
+                fh.write(
+                    json.dumps(
+                        {
+                            "schema_version": 1,
+                            "ts": "2026-12-29T10:00:00Z",
+                            "phase": "invalid",
+                        }
+                    )
+                    + "\n"
+                )
+            res = audit.query(until="2026-12-29T10:05:00Z", limit=10)
+            self.assertTrue(res["audit_degraded"])
+            self.assertEqual(res["entries"], [])
+
+            # Inverted timestamps (first_ts > last_ts) fall back cleanly.
+            with open(log_path, "w", encoding="utf-8") as fh:
+                fh.write(
+                    json.dumps(
+                        {
+                            "schema_version": 1,
+                            "ts": "2026-12-29T12:00:00Z",
+                            "request_id": "hi",
+                            "tool": "s3_list",
+                            "phase": "completed",
+                            "status": "ok",
+                        }
+                    )
+                    + "\n"
+                    + json.dumps(
+                        {
+                            "schema_version": 1,
+                            "ts": "2026-12-29T11:00:00Z",
+                            "request_id": "lo",
+                            "tool": "s3_list",
+                            "phase": "completed",
+                            "status": "ok",
+                        }
+                    )
+                    + "\n"
+                )
+            inv = audit.query(until="2026-12-29T11:30:00Z", limit=10)
+            self.assertEqual([e["request_id"] for e in inv["entries"]], ["lo"])
+        finally:
+            audit.close()
+
+    def test_bounded_cascade_extra_keys_and_reader_error_paths(self) -> None:
+        from colab_mcp.audit import _serialize_bounded, utc_now_rfc3339
+
+        self.assertTrue(utc_now_rfc3339().endswith("Z"))
+
+        # Stage 4: non-str extra key survives _truncate_fields(256), dropped.
+        stage4_rec: dict[str, Any] = {
+            "schema_version": SCHEMA_VERSION,
+            "ts": "2026-12-29T10:00:00Z",
+            "request_id": "s4",
+            "tool": "s3_list",
+            "phase": "completed",
+            "status": "ok",
+            "truncated": False,
+            "summary": {},
+            "extra_blob": [1] * 5000,
+        }
+        s4_out = json.loads(_serialize_bounded(stage4_rec))
+        self.assertTrue(s4_out["truncated"])
+        self.assertNotIn("extra_blob", s4_out)
+
+        # Stage 5: multi-byte UTF-8 envelope fields exceed 8 KiB at 256 chars.
+        stage5_rec: dict[str, Any] = {
+            "schema_version": SCHEMA_VERSION,
+            "ts": "2026-12-29T10:00:00Z",
+            "request_id": "\U0001f525" * 400,
+            "tool": "\U0001f525" * 400,
+            "phase": "completed",
+            "status": "ok",
+            "truncated": False,
+            "summary": {},
+            "error_class": "\U0001f525" * 400,
+            "runtime_id": "\U0001f525" * 400,
+            "execution_id": "\U0001f525" * 400,
+            "upstream_status": "\U0001f525" * 400,
+            "bytes_in": "\U0001f525" * 400,
+            "bytes_out": "\U0001f525" * 400,
+            "duration_ms": "\U0001f525" * 400,
+        }
+        s5_line = _serialize_bounded(stage5_rec)
+        self.assertLessEqual(len(s5_line.encode("utf-8")), RECORD_CAP_BYTES)
+
+        # Cursor and timestamp validation branches.
+        with self.assertRaises(InvalidCursorError):
+            audit_reader._parse_rfc3339("", "since")
+        with self.assertRaises(InvalidCursorError):
+            _decode_cursor("   ")
+        bad_phase = base64.urlsafe_b64encode(
+            json.dumps(["2026-12-29T10:00:00Z", "r1", "bogus"]).encode("utf-8")
+        ).decode("ascii")
+        with self.assertRaises(InvalidCursorError):
+            _decode_cursor(bad_phase)
+
+        # _decode_entry with valid phase but bad timestamp.
+        self.assertIsNone(
+            audit_reader._decode_entry(
+                b'{"phase":"completed","ts":"not-a-ts","request_id":"r"}'
+            )
+        )
+
+        # Direct _read_line_at, _probe_file_bounds, _bsearch_upper_offset,
+        # _resolve_fallback_start, and _locate_cursor_start edge cases.
+        log_path = os.path.join(self._tmp.name, "edge.jsonl")
+        valid_line = (
+            b'{"schema_version":1,"ts":"2026-12-29T10:00:00Z",'
+            b'"request_id":"r0","tool":"t","phase":"completed","status":"ok"}'
+        )
+        with open(log_path, "wb") as fh:
+            fh.write(valid_line)
+        with open(log_path, "rb") as fh:
+            end_pos = len(valid_line)
+            self.assertIsNone(audit_reader._read_line_at(fh, -1, end_pos))
+            self.assertIsNone(audit_reader._read_line_at(fh, 5, end_pos))
+            dec = audit_reader._read_line_at(fh, 0, end_pos)
+            self.assertIsNotNone(dec)
+
+        # Binary search hitting corrupt mid-line and OSError paths.
+        bsearch_path = os.path.join(self._tmp.name, "bsearch.jsonl")
+        rows = [
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "ts": "2026-12-29T10:00:00Z",
+                    "request_id": "b0",
+                    "phase": "completed",
+                }
+            ),
+            "{corrupt-mid-line",
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "ts": "2026-12-29T10:05:00Z",
+                    "request_id": "b2",
+                    "phase": "completed",
+                }
+            ),
+        ]
+        with open(bsearch_path, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(rows) + "\n")
+        with open(bsearch_path, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            snap = audit_reader._FileSnapshot(
+                fh=fh, end_pos=st.st_size, file_id="fid1"
+            )
+            state = audit_reader._ScanState(remaining_bytes=10_000)
+            target = audit_reader._parse_rfc3339(
+                "2026-12-29T10:02:00Z", "until"
+            )
+            off = audit_reader._resolve_fallback_start(
+                snap, snap.end_pos, target, None, state
+            )
+            self.assertEqual(off, snap.end_pos)
+            self.assertTrue(state.corrupt_seen)
+
+            # Empty max_end returns None.
+            self.assertIsNone(
+                audit_reader._resolve_fallback_start(
+                    snap, 0, target, None, state
+                )
+            )
+
+            # OSError during _probe_file_bounds, _bsearch_upper_offset,
+            # and _locate_cursor_start sets read_error.
+            with mock.patch.object(
+                audit_reader, "_probe_file_bounds", side_effect=OSError("io")
+            ):
+                s_err = audit_reader._ScanState(remaining_bytes=10_000)
+                self.assertIsNone(
+                    audit_reader._resolve_fallback_start(
+                        snap, snap.end_pos, target, None, s_err
+                    )
+                )
+                self.assertTrue(s_err.read_error)
+
+            with mock.patch.object(
+                audit_reader,
+                "_bsearch_upper_offset",
+                side_effect=OSError("io"),
+            ):
+                s_err2 = audit_reader._ScanState(remaining_bytes=10_000)
+                self.assertIsNone(
+                    audit_reader._resolve_fallback_start(
+                        snap, snap.end_pos, target, None, s_err2
+                    )
+                )
+                self.assertTrue(s_err2.read_error)
+
+            params_cur = audit_reader._QueryParams(
+                since_dt=None,
+                until_dt=None,
+                tool=None,
+                request_id=None,
+                limit=10,
+                cursor_key=(target, "b0", 1),
+                cursor_file_id="fid1",
+                cursor_offset=0,
+            )
+            with mock.patch.object(
+                audit_reader, "_read_line_at", side_effect=OSError("io")
+            ):
+                s_err3 = audit_reader._ScanState(remaining_bytes=10_000)
+                self.assertIsNone(
+                    audit_reader._locate_cursor_start(
+                        [snap], params_cur, s_err3
+                    )
+                )
+                self.assertTrue(s_err3.read_error)
+            # Mismatched key at valid offset returns None.
+            s_mis = audit_reader._ScanState(remaining_bytes=10_000)
+            self.assertIsNone(
+                audit_reader._locate_cursor_start([snap], params_cur, s_mis)
+            )
+
+    def test_scrubber_parity_unicode_casefold_ttl_and_min_len(self) -> None:
+        now = [100.0]
+        sc = SecretScrubber(max_entries=8, ttl_s=10.0, clock=lambda: now[0])
+        sc.register_secret("super-secret-token-123")
+        # Short string (< min_secret_len) skips exact loop and keeps identity.
+        short = "ok"
+        self.assertIs(sc.scrub_text(short), short)
+        self.assertEqual(
+            sc.scrub_text("tok=super-secret-token-123"), "tok=[REDACTED]"
+        )
+
+        # TTL expiration invalidates cached snapshot precisely at now >= exp.
+        now[0] = 109.9
+        self.assertEqual(
+            sc.scrub_text("super-secret-token-123"), "[REDACTED]"
+        )
+        now[0] = 110.0
+        self.assertEqual(
+            sc.scrub_text("super-secret-token-123"), "super-secret-token-123"
+        )
+
+        # Mixed-case headers and AWS query params.
+        mixed = (
+            "bEaReR tok123\n"
+            "aUtHoRiZaTiOn: aWs4-HmAc-ShA256 Credential=abc\n"
+            "x-CoLaB-rUnTiMe-PrOxY-tOkEn=ptok\n"
+            "https://s3?AWSAccessKeyId=AKIA123&X-Amz-Signature=sig999"
+        )
+        scrubbed = sc.scrub_text(mixed)
+        for leak in ("tok123", "Credential=abc", "ptok", "AKIA123", "sig999"):
+            self.assertNotIn(leak, scrubbed)
+        self.assertIn("AWSAccessKeyId=[REDACTED]", scrubbed)
+        self.assertIn("X-Amz-Signature=[REDACTED]", scrubbed)
+
+        # Unicode case-folding edge cases (\u017f long s, \u212a Kelvin sign).
+        uni_aws = "Authorization: AW\u017f4-HMAC-\u017fHA256 Credential=uni"
+        self.assertNotIn("Credential=uni", sc.scrub_text(uni_aws))
+        uni_tok = "X-Colab-Runtime-Proxy-To\u212aen: secret-uni-tok"
+        self.assertNotIn("secret-uni-tok", sc.scrub_text(uni_tok))
+
+        # Already-redacted string returns original string identity.
+        already = "Bearer [REDACTED]"
+        self.assertIs(sc.scrub_text(already), already)
+
+    def test_scrub_obj_identity_tuple_and_single_lock(self) -> None:
+        sc = SecretScrubber()
+        sc.register_secret("secret-value-999")
+
+        class _CountingLock:
+            def __init__(self, inner: threading.Lock) -> None:
+                self._inner = inner
+                self.acquires = 0
+
+            def __enter__(self) -> bool:
+                self.acquires += 1
+                return self._inner.__enter__()
+
+            def __exit__(self, *args: Any) -> None:
+                self._inner.__exit__(*args)
+
+        counter = _CountingLock(sc._lock)
+        sc._lock = counter  # type: ignore[assignment]
+
+        clean_payload: dict[str, Any] = {
+            "a": "hello",
+            "b": [1, "world", {"c": "Bearer [REDACTED]", "d": ["x", "y"]}],
+            "e": {"nested": "clean"},
+        }
+        out_clean = sc.scrub_obj(clean_payload)
+        self.assertIs(out_clean, clean_payload)
+        self.assertIs(out_clean["b"], clean_payload["b"])
+        self.assertIs(out_clean["e"], clean_payload["e"])
+        self.assertEqual(counter.acquires, 1)
+
+        # Dirty nested object allocates only along changed path & keeps sibling.
+        dirty_payload: dict[str, Any] = {
+            "keep": {"same": "clean"},
+            "items": ["clean", "has secret-value-999 here"],
+        }
+        counter.acquires = 0
+        out_dirty = sc.scrub_obj(dirty_payload)
+        self.assertIsNot(out_dirty, dirty_payload)
+        self.assertIs(out_dirty["keep"], dirty_payload["keep"])
+        self.assertEqual(out_dirty["items"], ["clean", "has [REDACTED] here"])
+        self.assertEqual(counter.acquires, 1)
+
+        # Tuple converts to list for JSON compatibility.
+        self.assertEqual(sc.scrub_obj(("a", "b")), ["a", "b"])
+
+        # process_sse_frame preserves original frame bytes on clean JSON frame.
+        clean_frame = b'event: message\ndata: {"result":{"stdout":"ok"}}'
+        out_frame, parsed, did_trunc = process_sse_frame(
+            clean_frame, is_execute_code=True, scrubber=sc
+        )
+        self.assertIs(out_frame, clean_frame)
+        self.assertEqual(parsed, {"result": {"stdout": "ok"}})
+        self.assertFalse(did_trunc)
+
+        dirty_frame = b'data: {"result":{"stdout":"secret-value-999"}}'
+        out_dirty_f, parsed_d, _ = process_sse_frame(
+            dirty_frame, is_execute_code=True, scrubber=sc
+        )
+        self.assertNotIn(b"secret-value-999", out_dirty_f)
+        self.assertEqual(parsed_d, {"result": {"stdout": "[REDACTED]"}})
