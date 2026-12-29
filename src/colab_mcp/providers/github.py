@@ -95,7 +95,10 @@ def build_app_jwt(
         "exp": now + 540,
     }
     return sign_rs256_jwt(
-        claims, cfg.private_key_pem, scrubber, key_label="github"
+        claims,
+        cfg.private_key or cfg.private_key_pem,
+        scrubber,
+        key_label="github",
     )
 
 
@@ -151,6 +154,18 @@ def _check_token_error(
             "GitHub installation or repository not found (HTTP 404; "
             f"check installation_id and repositories): {msg}",
             404,
+        )
+    if status == 429:
+        raise BrokerError(
+            "quota_exceeded",
+            f"GitHub token rate limited (HTTP 429): {msg}",
+            429,
+        )
+    if status == 504:
+        raise BrokerError(
+            "upstream_timeout",
+            f"GitHub token endpoint timed out (HTTP 504): {msg}",
+            504,
         )
     raise BrokerError(
         "upstream_error",

@@ -6,6 +6,9 @@ import os
 import tempfile
 import unittest
 
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
+
 from colab_mcp.config import ConfigError, load_config
 from tests.helpers import cached_rsa_keypair_pem, write_json
 
@@ -147,3 +150,32 @@ class TestConfig(unittest.TestCase):
         self.assertIsNotNone(cfg.gcp_sa)
         self.assertIsNotNone(cfg.github_app)
         self.assertIsNotNone(cfg.bunny_s3)
+        assert cfg.gcp_sa is not None
+        assert cfg.github_app is not None
+        self.assertIsInstance(cfg.gcp_sa.private_key, rsa.RSAPrivateKey)
+        self.assertIsInstance(cfg.github_app.private_key, rsa.RSAPrivateKey)
+
+    def test_non_rsa_key_raises_config_error(self) -> None:
+        ec_pem = (
+            ec.generate_private_key(ec.SECP256R1())
+            .private_bytes(
+                encoding=serialization.Encoding.PEM,
+                format=serialization.PrivateFormat.PKCS8,
+                encryption_algorithm=serialization.NoEncryption(),
+            )
+            .decode("ascii")
+        )
+        write_json(os.path.join(self.creds, "colab_adc.json"), _valid_adc())
+        write_json(
+            os.path.join(self.creds, "gcp_sa.json"),
+            {
+                "type": "service_account",
+                "project_id": "p",
+                "client_email": "a@b.iam.gserviceaccount.com",
+                "private_key": ec_pem,
+                "token_uri": "https://oauth2.googleapis.com/token",
+            },
+        )
+        with self.assertRaises(ConfigError) as ctx:
+            load_config(self._env())
+        self.assertIn("private key must be RSA", str(ctx.exception))

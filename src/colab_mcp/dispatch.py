@@ -666,7 +666,7 @@ class BrokerApp:
                     error_class=err.error_class,
                     upstream_status=err.http_status,
                     bytes_in=bytes_in,
-                    summary={},
+                    summary=err.audit_summary or {},
                 ),
                 tool,
             )

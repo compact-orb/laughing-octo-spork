@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Mapping
 
 from cryptography.hazmat.primitives.asymmetric import rsa
-from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
 
 class ConfigError(Exception):
@@ -23,11 +22,13 @@ class BrokerError(Exception):
         error_class: str,
         message: str,
         http_status: int | None = None,
+        audit_summary: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(message)
         self.error_class = error_class
         self.message = message
         self.http_status = http_status
+        self.audit_summary = audit_summary
 
 
 @dataclass(frozen=True)
@@ -44,6 +45,9 @@ class GcpSaConfig:
     client_email: str
     private_key_pem: str
     token_uri: str
+    private_key: rsa.RSAPrivateKey | None = field(
+        default=None, repr=False, compare=False
+    )
 
 
 @dataclass(frozen=True)
@@ -51,6 +55,9 @@ class GitHubAppConfig:
     app_id: str
     installation_id: str
     private_key_pem: str
+    private_key: rsa.RSAPrivateKey | None = field(
+        default=None, repr=False, compare=False
+    )
 
 
 @dataclass(frozen=True)
@@ -102,13 +109,18 @@ def _req_digits(data: Mapping[str, Any], key: str, fname: str) -> str:
     raise ConfigError(f"{fname}: '{key}' must be a positive integer or digits")
 
 
-def _validate_rsa_pem(pem_text: str, label: str) -> None:
+def _validate_rsa_pem(pem_text: str, label: str) -> rsa.RSAPrivateKey:
+    from .providers._common import load_rsa_private_key
+
     try:
-        key = load_pem_private_key(pem_text.encode("utf-8"), password=None)
-    except (TypeError, ValueError) as exc:
-        raise ConfigError(f"{label}: invalid private key PEM: {exc}")
-    if not isinstance(key, rsa.RSAPrivateKey):
-        raise ConfigError(f"{label}: private key must be RSA")
+        return load_rsa_private_key(pem_text, key_label=label)
+    except BrokerError as exc:
+        if exc.message == f"{label} private key must be RSA":
+            raise ConfigError(f"{label}: private key must be RSA") from exc
+        detail = exc.message.removeprefix(f"{label} invalid private key PEM: ")
+        raise ConfigError(
+            f"{label}: invalid private key PEM: {detail}"
+        ) from exc
 
 
 def _load_colab_adc(path: str) -> ColabAdcConfig:
@@ -149,12 +161,13 @@ def _load_gcp_sa(path: str) -> GcpSaConfig | None:
     if not token_uri.startswith("https://"):
         raise ConfigError(f"{fname}: 'token_uri' must use https://")
     pem = _req_str(data, "private_key", fname)
-    _validate_rsa_pem(pem, fname)
+    private_key = _validate_rsa_pem(pem, fname)
     return GcpSaConfig(
         project_id=_req_str(data, "project_id", fname),
         client_email=_req_str(data, "client_email", fname),
         private_key_pem=pem,
         token_uri=token_uri,
+        private_key=private_key,
     )
 
 
@@ -178,11 +191,12 @@ def _load_github_app(json_path: str, pem_path: str) -> GitHubAppConfig | None:
             pem = fh.read()
     except OSError as exc:
         raise ConfigError(f"failed reading github_app.pem: {exc}")
-    _validate_rsa_pem(pem, "github_app.pem")
+    private_key = _validate_rsa_pem(pem, "github_app.pem")
     return GitHubAppConfig(
         app_id=_req_digits(data, "app_id", fname),
         installation_id=_req_digits(data, "installation_id", fname),
         private_key_pem=pem,
+        private_key=private_key,
     )
 
 

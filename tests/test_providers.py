@@ -12,13 +12,17 @@ import urllib.parse
 from typing import Any
 from unittest import mock
 
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
+
 from colab_mcp.config import (
     BrokerError,
     BunnyS3Config,
     GcpSaConfig,
     GitHubAppConfig,
+    _validate_rsa_pem,
 )
-from colab_mcp.providers import bunny_s3, gcp, github
+from colab_mcp.providers import _common, bunny_s3, gcp, github
 from colab_mcp.scrub import SecretScrubber
 from tests.helpers import FakeUpstreamServer, cached_rsa_keypair_pem
 
@@ -73,7 +77,8 @@ class TestProviders(unittest.TestCase):
         claims = _decode_jwt_claims(jwt_str)
         self.assertEqual(claims["iss"], cfg.client_email)
         self.assertEqual(claims["scope"], gcp.GCP_COMPUTE_SCOPE)
-        self.assertEqual(claims["exp"], 4600)
+        self.assertEqual(claims["iat"], 940)
+        self.assertEqual(claims["exp"], 4540)
 
         with FakeUpstreamServer() as srv:
             srv.add_json_route(
@@ -138,6 +143,8 @@ class TestProviders(unittest.TestCase):
                 (400, "auth_error"),
                 (401, "auth_error"),
                 (403, "policy_rejected"),
+                (429, "quota_exceeded"),
+                (504, "upstream_timeout"),
                 (500, "upstream_error"),
             ):
                 srv.add_json_route("POST", "/token", code, {"err": code})
@@ -169,6 +176,12 @@ class TestProviders(unittest.TestCase):
                 b'{"expires_in": 3600}',
                 b'{"access_token": "ya29.ok", "expires_in": "nan"}',
                 b'{"access_token": "ya29.ok", "expires_in": true}',
+                b'{"access_token": "ya29.ok", "expires_in": Infinity}',
+                b'{"access_token": "ya29.ok", "expires_in": NaN}',
+                b'{"access_token": "ya29.ok", "expires_in": 0}',
+                b'{"access_token": "ya29.ok", "expires_in": -5}',
+                b'{"access_token": "ya29.ok", "expires_in": 86401}',
+                b'{"access_token": "ya29.ok", "expires_in": 10000000000000000}',
             ):
                 srv.add_route("POST", "/token", _raw_handler(bad_body))
                 with self.assertRaises(BrokerError) as b_ctx:
@@ -272,6 +285,8 @@ class TestProviders(unittest.TestCase):
                 (401, "auth_error"),
                 (403, "policy_rejected"),
                 (404, "runtime_not_found"),
+                (429, "quota_exceeded"),
+                (504, "upstream_timeout"),
                 (500, "upstream_error"),
             ):
                 srv.add_json_route("POST", path, code, {"message": "fail"})
@@ -602,6 +617,130 @@ class TestProviders(unittest.TestCase):
                     s3_cfg, self.scrubber, endpoint_override=srv.url
                 )
             self.assertEqual(ctx.exception.error_class, "upstream_error")
+
+    def test_rsa_key_caching_preparsed_and_error_wrapping(self) -> None:
+        _common._load_rsa_private_key_cached.cache_clear()
+        with mock.patch(
+            "colab_mcp.providers._common.load_pem_private_key",
+            wraps=serialization.load_pem_private_key,
+        ) as load_spy:
+            key = _validate_rsa_pem(self.priv_pem, "test.pem")
+            self.assertIsInstance(key, rsa.RSAPrivateKey)
+            self.assertEqual(load_spy.call_count, 1)
+
+            # Repeated PEM signing reuses cached key without reparsing.
+            tok1 = _common.sign_rs256_jwt({"sub": "1"}, self.priv_pem)
+            tok2 = _common.sign_rs256_jwt({"sub": "2"}, self.priv_pem)
+            self.assertTrue(tok1 and tok2)
+            self.assertEqual(load_spy.call_count, 1)
+
+            # Pre-parsed configs sign directly without load_pem_private_key.
+            gcp_cfg = GcpSaConfig(
+                project_id="sandbox-1",
+                client_email="sa@sandbox-1.iam.gserviceaccount.com",
+                private_key_pem=self.priv_pem,
+                token_uri="https://oauth2.googleapis.com/token",
+                private_key=key,
+            )
+            gh_cfg = GitHubAppConfig(
+                app_id="12345",
+                installation_id="67890",
+                private_key_pem=self.priv_pem,
+                private_key=key,
+            )
+            self.assertEqual(
+                len(gcp.build_jwt_assertion(gcp_cfg).split(".")), 3
+            )
+            self.assertEqual(len(github.build_app_jwt(gh_cfg).split(".")), 3)
+            self.assertEqual(load_spy.call_count, 1)
+
+        # Malformed PEM, encrypted PEM, and non-RSA key -> auth_error.
+        enc_pem = key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.BestAvailableEncryption(
+                b"secret-pass"
+            ),
+        ).decode("ascii")
+        ec_pem = (
+            ec.generate_private_key(ec.SECP256R1())
+            .private_bytes(
+                encoding=serialization.Encoding.PEM,
+                format=serialization.PrivateFormat.PKCS8,
+                encryption_algorithm=serialization.NoEncryption(),
+            )
+            .decode("ascii")
+        )
+        for bad_pem in ("not-a-pem", enc_pem, ec_pem):
+            with self.assertRaises(BrokerError) as ctx:
+                _common.sign_rs256_jwt({"sub": "x"}, bad_pem, key_label="test")
+            self.assertEqual(ctx.exception.error_class, "auth_error")
+
+    def test_bunny_namespaced_xml_oversized_and_status_fallbacks(self) -> None:
+        sc = self.scrubber
+        ns = "http://s3.amazonaws.com/doc/2006-03-01/"
+        for status, xml_code, expected_cls, hint_part in (
+            (403, "AccessDenied", "policy_rejected", "access_key_id"),
+            (404, "NoSuchBucket", "runtime_not_found", "bucket and region"),
+            (503, "SlowDown", "quota_exceeded", "retry with backoff"),
+        ):
+            default_ns = (
+                f'<Error xmlns="{ns}"><Code>{xml_code}</Code>'
+                "<Message>denied</Message></Error>"
+            ).encode("utf-8")
+            prefixed_ns = (
+                f'<s3:Error xmlns:s3="{ns}"><s3:Code>{xml_code}</s3:Code>'
+                "<s3:Message>denied</s3:Message></s3:Error>"
+            ).encode("utf-8")
+            plain = (
+                f"<Error><Code>{xml_code}</Code>"
+                "<Message>denied</Message></Error>"
+            ).encode("utf-8")
+            e_def = bunny_s3._parse_xml_error(default_ns, status, sc)
+            e_pre = bunny_s3._parse_xml_error(prefixed_ns, status, sc)
+            e_pln = bunny_s3._parse_xml_error(plain, status, sc)
+            self.assertEqual(e_def.error_class, expected_cls)
+            self.assertEqual(e_def.message, e_pln.message)
+            self.assertEqual(e_pre.message, e_pln.message)
+            self.assertIn(hint_part, e_def.message)
+
+        # Oversized message is scrubbed and truncated to 300 chars.
+        sc.register_secret("top-s3-secret")
+        long_msg = "top-s3-secret " + ("x" * 500)
+        long_xml = (
+            f'<Error xmlns="{ns}"><Code>AccessDenied</Code>'
+            f"<Message>{long_msg}</Message></Error>"
+        ).encode("utf-8")
+        err_long = bunny_s3._parse_xml_error(long_xml, 403, sc)
+        self.assertEqual(err_long.error_class, "policy_rejected")
+        self.assertNotIn("top-s3-secret", err_long.message)
+        self.assertIn("[REDACTED]", err_long.message)
+        self.assertIn("access_key_id", err_long.message)
+        # Prefix "S3 HTTP 403 AccessDenied: " + 300 chars + " (<hint>)"
+        prefix = "S3 HTTP 403 AccessDenied: "
+        suffix = f" ({bunny_s3._XML_ERROR_HINTS['AccessDenied']})"
+        self.assertTrue(err_long.message.startswith(prefix))
+        self.assertTrue(err_long.message.endswith(suffix))
+        mid = err_long.message[len(prefix):-len(suffix)]
+        self.assertEqual(len(mid), 300)
+
+        # Non-XML / malformed 429, 504, and 500 fallbacks.
+        for status, expected_cls in (
+            (429, "quota_exceeded"),
+            (504, "upstream_timeout"),
+            (500, "upstream_error"),
+        ):
+            e_raw = bunny_s3._parse_xml_error(b"<html>proxy</html>", status, sc)
+            self.assertEqual(e_raw.error_class, expected_cls)
+            self.assertEqual(e_raw.message, f"S3 HTTP {status}")
+
+        # Explicit XML <Code> keeps priority over HTTP 429 status fallback.
+        e_prio = bunny_s3._parse_xml_error(
+            b"<Error><Code>AccessDenied</Code><Message>m</Message></Error>",
+            429,
+            sc,
+        )
+        self.assertEqual(e_prio.error_class, "policy_rejected")
 
     def test_provider_http_request_enforces_max_response_bytes(self) -> None:
         from colab_mcp.providers._common import http_request

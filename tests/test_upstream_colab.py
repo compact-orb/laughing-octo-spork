@@ -11,6 +11,7 @@ import ssl
 import threading
 import time
 import unittest
+import warnings
 from typing import Any
 from unittest import mock
 
@@ -725,9 +726,28 @@ class TestUpstreamColab(unittest.TestCase):
             self.assertEqual(refresh_calls[0], 1)
             self.assertEqual(results, ["ya29.coal-1"] * 4)
 
-            # Leader refresh failure must signal waiters instead of hanging.
+            # Leader refresh failure must share error across waiters (1 call),
+            # emit zero ResourceWarnings, and allow subsequent recovery.
             client._invalidate_access_token("ya29.coal-1")
-            srv.add_json_route("POST", "/token", 500, {"error": "down"})
+            fail_calls = [0]
+            fail_started = threading.Event()
+            fail_release = threading.Event()
+
+            def _fail_token(
+                req: http.server.BaseHTTPRequestHandler, _raw: bytes
+            ) -> None:
+                with refresh_lock:
+                    fail_calls[0] += 1
+                fail_started.set()
+                fail_release.wait(timeout=3.0)
+                body = b'{"error":"down"}'
+                req.send_response(500)
+                req.send_header("Content-Type", "application/json")
+                req.send_header("Content-Length", str(len(body)))
+                req.end_headers()
+                req.wfile.write(body)
+
+            srv.add_route("POST", "/token", _fail_token)
             fail_errors: list[BrokerError] = []
 
             def _fail_worker() -> None:
@@ -736,18 +756,102 @@ class TestUpstreamColab(unittest.TestCase):
                 except BrokerError as exc:
                     fail_errors.append(exc)
 
-            fail_threads = [
-                threading.Thread(target=_fail_worker) for _ in range(2)
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", ResourceWarning)
+                fail_threads = [
+                    threading.Thread(target=_fail_worker) for _ in range(3)
+                ]
+                for t in fail_threads:
+                    t.start()
+                self.assertTrue(fail_started.wait(timeout=2.0))
+                # Give sibling threads time to join the in-flight refresh.
+                time.sleep(0.05)
+                fail_release.set()
+                for t in fail_threads:
+                    t.join(timeout=3.0)
+                    self.assertFalse(t.is_alive())
+            res_warnings = [
+                w for w in caught if issubclass(w.category, ResourceWarning)
             ]
-            for t in fail_threads:
-                t.start()
-            for t in fail_threads:
-                t.join(timeout=3.0)
-                self.assertFalse(t.is_alive())
-            self.assertEqual(len(fail_errors), 2)
+            self.assertEqual(res_warnings, [])
+            self.assertEqual(fail_calls[0], 1)
+            self.assertEqual(len(fail_errors), 3)
             self.assertTrue(
                 all(e.error_class == "auth_error" for e in fail_errors)
             )
+            self.assertEqual(len({id(e) for e in fail_errors}), 3)
+
+            # Subsequent call starts a fresh refresh and recovers.
+            srv.add_json_route(
+                "POST",
+                "/token",
+                200,
+                {"access_token": "ya29.recovered", "expires_in": 3600},
+            )
+            self.assertEqual(client.get_access_token(), "ya29.recovered")
+
+    def test_401_retry_drains_body_before_close(self) -> None:
+        scrubber = SecretScrubber()
+        client = UpstreamColabClient(
+            _adc(),
+            scrubber,
+            mcp_url="http://127.0.0.1:9/mcp",
+            token_url="http://127.0.0.1:9/token",
+        )
+        events: list[str] = []
+
+        resp_401 = mock.MagicMock()
+        resp_401.status = 401
+        resp_401.getheaders.return_value = [
+            ("Content-Type", "application/json")
+        ]
+
+        def _drain(amt: int = -1) -> bytes:
+            events.append(f"read:{amt}")
+            return b'{"error":"expired"}'
+
+        def _close_401() -> None:
+            events.append("close")
+
+        resp_401.read.side_effect = _drain
+        resp_401.close.side_effect = _close_401
+
+        resp_200 = mock.MagicMock()
+        resp_200.status = 200
+        resp_200.will_close = True
+        resp_200.getheaders.return_value = [
+            ("Content-Type", "application/json")
+        ]
+        body_200 = b'{"jsonrpc":"2.0","id":1,"result":{"ok":true}}'
+        resp_200.length = len(body_200)
+        resp_200.read.return_value = body_200
+
+        conn1 = mock.MagicMock()
+        conn1.getresponse.return_value = resp_401
+        conn2 = mock.MagicMock()
+        conn2.getresponse.return_value = resp_200
+
+        with (
+            mock.patch.object(
+                client,
+                "get_access_token",
+                side_effect=["ya29.old", "ya29.new"],
+            ),
+            mock.patch(
+                "colab_mcp.upstream_colab.open_connection",
+                side_effect=[(conn1, "/mcp"), (conn2, "/mcp")],
+            ),
+        ):
+            status, _, body, _, _ = client.forward_jsonrpc(
+                {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+                request_id="req-drain-401",
+            )
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            body, {"jsonrpc": "2.0", "id": 1, "result": {"ok": True}}
+        )
+        self.assertEqual(events, ["read:2048", "close"])
+        client.close()
 
     def test_connection_pool_reuses_socket_and_respects_close_and_sse(
         self,

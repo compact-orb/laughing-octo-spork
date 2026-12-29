@@ -23,6 +23,9 @@ class ProviderAdapters:
     s3_presign: Callable[..., dict[str, Any]] = bunny_s3.presign
     contents_ensure_dir: Callable[..., None] = contents_api.ensure_dir
     contents_put_file: Callable[..., bool] = contents_api.put_file
+    contents_ensure_dir_and_put_file: Callable[..., bool] = (
+        contents_api.ensure_dir_and_put_file
+    )
 
 
 @dataclass(frozen=True)
@@ -64,24 +67,30 @@ class ToolSpec:
         }
 
 
-def _inject_runtime_token(
+def _write_runtime_token(
     ctx: ToolContext,
-    runtime_id: str,
-    request_id: str,
-    minted_token: str,
+    rt_url: str,
+    rt_tok: str,
+    minted: dict[str, Any],
     token_filename: str,
 ) -> bool:
     """Write a minted token into /content/.colab-broker/<token_filename>."""
-    rt_url, rt_tok = ctx.upstream.get_runtime_connection_info(
-        runtime_id, request_id
-    )
-    ctx.providers.contents_ensure_dir(
-        rt_url, rt_tok, contents_api.CONTENT_PREFIX, ctx.scrubber
-    )
     rel_path = f"{contents_api.CONTENT_PREFIX}/{token_filename}"
-    return ctx.providers.contents_put_file(
-        rt_url, rt_tok, rel_path, minted_token, ctx.scrubber
-    )
+    try:
+        return ctx.providers.contents_ensure_dir_and_put_file(
+            rt_url,
+            rt_tok,
+            contents_api.CONTENT_PREFIX,
+            rel_path,
+            minted["token"],
+            ctx.scrubber,
+        )
+    except BrokerError as err:
+        err.audit_summary = {
+            "token_fingerprint": minted["token_fingerprint"],
+            "expires_at": minted["expires_at"],
+        }
+        raise
 
 
 def _precheck_gcp(cfg: AppConfig, _args: dict[str, Any]) -> None:
@@ -123,14 +132,15 @@ def _run_inject_gcp_token(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     assert ctx.config.gcp_sa is not None
     rt_id = str(args["runtime_id"])
+    rt_url, rt_tok = ctx.upstream.get_runtime_connection_info(
+        rt_id, request_id
+    )
     minted = ctx.providers.mint_gcp_token(
         ctx.config.gcp_sa,
         ctx.scrubber,
         token_uri_override=ctx.gcp_token_uri_override,
     )
-    mode_ok = _inject_runtime_token(
-        ctx, rt_id, request_id, minted["token"], "gcp-token"
-    )
+    mode_ok = _write_runtime_token(ctx, rt_url, rt_tok, minted, "gcp-token")
     out = {
         "path": gcp.GCP_TOKEN_VM_PATH,
         "project_id": minted["project_id"],
@@ -154,6 +164,9 @@ def _run_inject_github_token(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     assert ctx.config.github_app is not None
     rt_id = str(args["runtime_id"])
+    rt_url, rt_tok = ctx.upstream.get_runtime_connection_info(
+        rt_id, request_id
+    )
     minted = ctx.providers.mint_github_token(
         ctx.config.github_app,
         ctx.scrubber,
@@ -161,8 +174,8 @@ def _run_inject_github_token(
         permissions=args.get("permissions"),
         api_base=ctx.github_api_base,
     )
-    mode_ok = _inject_runtime_token(
-        ctx, rt_id, request_id, minted["token"], "github-token"
+    mode_ok = _write_runtime_token(
+        ctx, rt_url, rt_tok, minted, "github-token"
     )
     out = {
         "path": github.GITHUB_TOKEN_VM_PATH,
