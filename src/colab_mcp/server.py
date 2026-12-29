@@ -32,6 +32,8 @@ RATE_LIMITS: dict[str, int] = {
     "token_inject": 10,
     "s3_presign": 30,
 }
+# Mutating and token-minting tools abort on pre-flight audit write failure;
+# teardown and audit reads stay unblocked so operators can recover or inspect.
 FAIL_CLOSED_TOOLS = frozenset(
     {
         "create_runtime",
@@ -800,6 +802,8 @@ class McpRequestHandler(http.server.BaseHTTPRequestHandler):
     def setup(self) -> None:
         super().setup()
         self.connection.settimeout(REQUEST_TIMEOUT_S)
+        # Disable HTTP/1.1 keep-alive so idle sockets cannot starve the
+        # bounded 8-worker thread pool.
         self.close_connection = True
 
     def log_message(self, format: str, *args: Any) -> None:
@@ -932,6 +936,8 @@ class McpRequestHandler(http.server.BaseHTTPRequestHandler):
                     _jsonrpc_error(rpc_id, -32602, "missing tool name"),
                 )
                 return
+            # Validate schemas only for broker-defined custom tools; upstream
+            # Colab tools pass through so upstream schema changes do not break.
             if tname in CUSTOM_TOOL_MAP:
                 err_msg = _validate_tool_schema(tname, targs)
                 if err_msg is not None:
@@ -1011,6 +1017,7 @@ def main() -> int:
         return 1
 
     def _on_signal(_signum: int, _frame: Any) -> None:
+        # Calling server.shutdown() on the main thread deadlocks serve_forever.
         threading.Thread(target=server.shutdown, daemon=True).start()
 
     signal.signal(signal.SIGTERM, _on_signal)
