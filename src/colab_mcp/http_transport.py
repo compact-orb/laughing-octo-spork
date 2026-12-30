@@ -198,6 +198,7 @@ def abort_http_conn(conn: http.client.HTTPConnection) -> None:
     sock = getattr(conn, "sock", None)
     if sock is not None:
         try:
+            # SHUT_RDWR wakes threads blocked in read/write before close().
             sock.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
@@ -238,10 +239,26 @@ def is_reusable_response(
     )
 
 
+def _is_http_conn_idle(conn: http.client.HTTPConnection) -> bool:
+    """Return False if a real HTTPConnection is mid-request or unread."""
+    if not isinstance(conn, http.client.HTTPConnection):
+        return True
+    state = getattr(conn, "_HTTPConnection__state", None)
+    idle_state = getattr(http.client, "_CS_IDLE", None)
+    if state is not None and idle_state is not None and state != idle_state:
+        return False
+    resp = getattr(conn, "_HTTPConnection__response", None)
+    if resp is not None and not resp.isclosed():
+        return False
+    return True
+
+
 def is_connection_alive(conn: http.client.HTTPConnection) -> bool:
     """Probe whether an idle pooled connection is still open and clean."""
     sock = getattr(conn, "sock", None)
     if sock is None:
+        return False
+    if not _is_http_conn_idle(conn):
         return False
     # Preserve compatibility with mock sockets in unit tests.
     if not isinstance(sock, socket.socket):
@@ -251,6 +268,8 @@ def is_connection_alive(conn: http.client.HTTPConnection) -> bool:
             return False
     except OSError:
         return False
+    # Any buffered TLS bytes or readable OS socket on an idle connection means
+    # either a peer FIN or unexpected unread bytes (desynchronized stream).
     pending = getattr(sock, "pending", None)
     if pending is not None:
         try:
@@ -291,6 +310,8 @@ class HttpConnectionPool:
             collections.deque[tuple[http.client.HTTPConnection, float]],
         ] = collections.OrderedDict()
         self._active_conns: set[http.client.HTTPConnection] = set()
+        # _closed permanently rejects checkouts when reject_after_close is set;
+        # _abort_gen increments on every abort/close to suppress retries.
         self._closed = False
         self._abort_gen = 0
 
@@ -356,6 +377,7 @@ class HttpConnectionPool:
                     del self._hosts[key]
                 else:
                     self._hosts.move_to_end(key)
+        # Close discarded sockets outside _lock to avoid stalling callers.
         for old in discarded:
             close_quietly(old)
         return conn
@@ -368,10 +390,11 @@ class HttpConnectionPool:
     ) -> None:
         """Return a reusable socket to the pool or close it immediately."""
         now = self._clock()
+        can_pool = reusable and is_connection_alive(conn)
         to_close: list[http.client.HTTPConnection] = []
         with self._lock:
             self._active_conns.discard(conn)
-            if reusable and not self._closed:
+            if can_pool and not self._closed:
                 dq = self._hosts.get(key)
                 if dq is None:
                     dq = collections.deque()
@@ -387,6 +410,7 @@ class HttpConnectionPool:
                     to_close.extend(c for c, _ in evicted)
             else:
                 to_close.append(conn)
+        # Close evicted or dead sockets outside _lock.
         for old in to_close:
             close_quietly(old)
 
@@ -394,6 +418,7 @@ class HttpConnectionPool:
         """Shutdown and close all currently active connections."""
         with self._lock:
             self._abort_gen += 1
+            # Snapshot without clearing so callers still discard on exit.
             active = list(self._active_conns)
         for conn in active:
             abort_http_conn(conn)
@@ -410,7 +435,9 @@ class HttpConnectionPool:
                 for conn, _ in dq
             ]
             self._hosts.clear()
+            # Snapshot without clearing so callers still discard on exit.
             active = list(self._active_conns)
+        # Close/abort outside _lock to avoid blocking concurrent releases.
         for conn in idle:
             close_quietly(conn)
         for conn in active:

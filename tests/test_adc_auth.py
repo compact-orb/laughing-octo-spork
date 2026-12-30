@@ -311,3 +311,55 @@ class TestAdcAuth(unittest.TestCase):
                     exp_ctx.exception.error_class, "auth_error"
                 )
                 self.assertIn("expires_in", exp_ctx.exception.message)
+
+    def test_adc_error_wording_by_status_and_transport(self) -> None:
+        scrubber = SecretScrubber()
+        with FakeUpstreamServer() as srv:
+            cache = AdcTokenCache(
+                _adc(),
+                scrubber,
+                token_url=f"{srv.url}/token",
+            )
+            for status in (400, 401, 403):
+                srv.add_raw_route("POST", "/token", status, b"invalid_grant")
+                with self.assertRaises(BrokerError) as ctx:
+                    cache.get_access_token()
+                self.assertEqual(ctx.exception.error_class, "auth_error")
+                self.assertEqual(ctx.exception.http_status, status)
+                self.assertIn(
+                    "(re-authenticate colab_adc.json)", ctx.exception.message
+                )
+
+            for status in (429, 500, 503):
+                srv.add_raw_route("POST", "/token", status, b"try again")
+                with self.assertRaises(BrokerError) as ctx:
+                    cache.get_access_token()
+                self.assertEqual(ctx.exception.error_class, "auth_error")
+                self.assertEqual(ctx.exception.http_status, status)
+                self.assertNotIn(
+                    "(re-authenticate colab_adc.json)", ctx.exception.message
+                )
+                self.assertIn("retry", ctx.exception.message.lower())
+
+        # Timeout and transport errors omit re-authentication guidance while
+        # preserving error_class == "auth_error".
+        cache2 = AdcTokenCache(
+            _adc(), scrubber, token_url="http://127.0.0.1:9999/token"
+        )
+        for exc, expected_substr in (
+            (TimeoutError("read timed out"), "timed out"),
+            (OSError("connection refused"), "transport error"),
+        ):
+            fake_conn = mock.MagicMock()
+            fake_conn.request.side_effect = exc
+            with mock.patch(
+                "colab_mcp.adc_auth.open_connection",
+                return_value=(fake_conn, "/token"),
+            ):
+                with self.assertRaises(BrokerError) as ctx:
+                    cache2.get_access_token()
+            self.assertEqual(ctx.exception.error_class, "auth_error")
+            self.assertNotIn(
+                "(re-authenticate colab_adc.json)", ctx.exception.message
+            )
+            self.assertIn(expected_substr, ctx.exception.message)

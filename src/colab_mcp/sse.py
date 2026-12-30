@@ -136,24 +136,10 @@ def truncate_execute_code_message(
     return msg, False
 
 
-def extract_sse_data(frame_text: str) -> tuple[list[str], list[str]]:
-    """Split an SSE frame into (non_data_lines, data_payload_lines)."""
-    other_lines: list[str] = []
-    data_lines: list[str] = []
-    for line in frame_text.split("\n"):
-        if line.startswith("data:"):
-            idx = 5
-            line_len = len(line)
-            while idx < line_len and line[idx].isspace():
-                idx += 1
-            data_lines.append(line[idx:])
-        else:
-            other_lines.append(line)
-    return other_lines, data_lines
-
-
 def _skip_leading_ws_bytes(frame: bytes, start: int, end: int) -> int:
     """Return offset past leading whitespace in frame[start:end]."""
+    # Inspect UTF-8 lead bytes directly so ASCII/Unicode whitespace is skipped
+    # without decoding the entire SSE line.
     while start < end:
         byte = frame[start]
         if byte < 0x80:
@@ -204,6 +190,8 @@ def _parse_sse_frame_bytes(
     if not data_spans:
         return other_spans, False, None
 
+    # Decode single-line data spans directly from a memoryview slice to avoid
+    # an extra byte copy before JSON parsing.
     with memoryview(frame) as mv:
         if len(data_spans) == 1:
             start, end = data_spans[0]
@@ -221,18 +209,6 @@ def _parse_sse_frame_bytes(
     except json.JSONDecodeError:
         return other_spans, True, None
     return other_spans, True, parsed if isinstance(parsed, dict) else None
-
-
-def decode_sse_json(data_lines: list[str]) -> dict[str, Any] | None:
-    """Decode joined SSE data lines as a JSON object, or None."""
-    payload_str = "\n".join(data_lines).strip()
-    if not payload_str:
-        return None
-    try:
-        parsed = json.loads(payload_str)
-    except json.JSONDecodeError:
-        return None
-    return parsed if isinstance(parsed, dict) else None
 
 
 def parse_sse_events(raw: bytes) -> list[dict[str, Any]]:
@@ -319,6 +295,8 @@ class SseFrameBuffer:
         """Feed decoded body bytes and return any complete SSE frames."""
         if not chunk:
             return []
+        # Carry a trailing CR in _pending_cr so CRLF split across chunks
+        # normalizes to a single LF instead of two newlines.
         data = (b"\r" + chunk) if self._pending_cr else chunk
         self._pending_cr = data.endswith(b"\r")
         if self._pending_cr:
@@ -328,6 +306,8 @@ class SseFrameBuffer:
         self._buf.extend(norm)
         frames: list[bytes] = []
         start = 0
+        # Start scanning 1 byte before the new data so "\n\n" split across
+        # chunks is found while keeping total boundary scanning O(n).
         search_from = (
             max(self._scan_pos, prev_len - 1) if prev_len > 0 else 0
         )

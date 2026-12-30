@@ -187,12 +187,62 @@ class TestConcurrentTokenInjection(unittest.TestCase):
                 ctx, {"runtime_id": "runtimes/1"}, "req-partial-1"
             )
         self.assertEqual(err_ctx.exception.error_class, "runtime_not_found")
+        self.assertEqual(
+            err_ctx.exception.audit_summary,
+            {
+                "token_fingerprint": "sha256:gcp123456789",
+                "expires_at": "2026-12-29T11:00:00Z",
+            },
+        )
         self.assertTrue(mint_done.is_set())
         writer.assert_not_called()
         scrubbed = self.scrubber.scrub_text(
             "leaked ya29.MUST_BE_SCRUBBED_SECRET here"
         )
         self.assertNotIn("ya29.MUST_BE_SCRUBBED_SECRET", scrubbed)
+
+        # Partial minted dict copies only present keys without KeyError, and
+        # non-BrokerError exceptions pass through untouched.
+        upstream_part = mock.MagicMock()
+        upstream_part.get_runtime_connection_info.side_effect = BrokerError(
+            "runtime_not_found", "missing", 404
+        )
+        ctx_part = self._ctx(
+            upstream_part,
+            ProviderAdapters(
+                mint_gcp_token=mock.MagicMock(
+                    return_value={
+                        "token": "ya29.partial",
+                        "token_fingerprint": "sha256:onlyfp",
+                    }
+                ),
+                contents_ensure_dir_and_put_file=writer,
+            ),
+        )
+        with self.assertRaises(BrokerError) as part_ctx:
+            _run_inject_gcp_token(
+                ctx_part, {"runtime_id": "runtimes/1"}, "req-partial-fp"
+            )
+        self.assertEqual(
+            part_ctx.exception.audit_summary,
+            {"token_fingerprint": "sha256:onlyfp"},
+        )
+
+        upstream_rt = mock.MagicMock()
+        upstream_rt.get_runtime_connection_info.side_effect = RuntimeError(
+            "boom"
+        )
+        ctx_rt = self._ctx(
+            upstream_rt,
+            ProviderAdapters(
+                mint_gcp_token=mock.MagicMock(return_value=_fake_gcp_minted()),
+                contents_ensure_dir_and_put_file=writer,
+            ),
+        )
+        with self.assertRaises(RuntimeError):
+            _run_inject_gcp_token(
+                ctx_rt, {"runtime_id": "runtimes/1"}, "req-partial-rt"
+            )
 
         # Case 2: mint fails while runtime lookup succeeds -> runtime proxy
         # token must be registered in scrubber and write skipped.

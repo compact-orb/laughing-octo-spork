@@ -117,6 +117,8 @@ def _send_put(
     )
     resp = conn.getresponse()
     try:
+        # Drain up to 64 KiB + 1 byte; bodies over the cap close the socket
+        # rather than buffering unbounded bytes to keep keep-alive clean.
         drained = resp.read(MAX_RESPONSE_DRAIN_BYTES + 1)
         reusable = (
             len(drained) <= MAX_RESPONSE_DRAIN_BYTES
@@ -162,7 +164,7 @@ def _put_on_conn(
 ) -> tuple[http.client.HTTPConnection, int, bool]:
     if not reusable:
         if _CONTENTS_POOL.was_aborted(abort_gen):
-            raise ConnectionAbortedError("Contents API connection aborted")
+            raise ConnectionAbortedError("connection aborted")
         return _reconnect_and_put(
             conn, parsed, pool_key, target, proxy_token, payload
         )
@@ -170,6 +172,8 @@ def _put_on_conn(
         status, next_reusable = _send_put(conn, target, proxy_token, payload)
         return conn, status, next_reusable
     except STALE_SOCKET_ERRORS:
+        # Contents PUT is idempotent, so retry once on a stale socket unless
+        # shutdown aborted the pool since this call started.
         if _CONTENTS_POOL.was_aborted(abort_gen):
             raise
         return _reconnect_and_put(
@@ -197,6 +201,8 @@ def _put_json(
         try:
             status, reusable = _send_put(conn, target, proxy_token, payload)
         except STALE_SOCKET_ERRORS:
+            # Contents PUT is idempotent; retry once on reused sockets only
+            # when no shutdown abort occurred.
             if not reused or _CONTENTS_POOL.was_aborted(abort_gen):
                 raise
             conn, status, reusable = _reconnect_and_put(
@@ -313,6 +319,8 @@ def ensure_dir_and_put_file(
                 conn, file_target, proxy_token, file_payload
             )
         except STALE_SOCKET_ERRORS:
+            # Contents PUT is idempotent; retry once on reused sockets only
+            # when no shutdown abort occurred.
             if not reused or _CONTENTS_POOL.was_aborted(abort_gen):
                 raise
             conn, status, reusable = _reconnect_and_put(
@@ -323,9 +331,11 @@ def ensure_dir_and_put_file(
         if status != 404:
             _check_status(status, (200, 201), "put")
 
+        prev_reusable = reusable
+        reusable = False
         conn, dir_status, reusable = _put_on_conn(
             conn,
-            reusable,
+            prev_reusable,
             parsed,
             pool_key,
             dir_target,
@@ -335,9 +345,11 @@ def ensure_dir_and_put_file(
         )
         _check_status(dir_status, (200, 201, 409), "mkdir")
 
+        prev_reusable = reusable
+        reusable = False
         conn, retry_status, reusable = _put_on_conn(
             conn,
-            reusable,
+            prev_reusable,
             parsed,
             pool_key,
             file_target,

@@ -38,6 +38,7 @@ def _response_socket(
 ) -> socket.socket | None:
     if conn.sock is not None:
         return conn.sock
+    # Fall back to resp.fp.raw._sock when HTTPConnection detaches conn.sock.
     raw = getattr(resp.fp, "raw", None)
     sock = getattr(raw, "_sock", None)
     return sock if isinstance(sock, socket.socket) else None
@@ -172,6 +173,8 @@ class _SseFrameEmitter:
         if did_trunc:
             self._any_truncated = True
         try:
+            # Defer SSE response headers until the first frame is ready so
+            # pre-stream errors can still return a regular JSON error body.
             if not self._started and self._on_sse_start is not None:
                 self._on_sse_start(self._resp_hdrs)
                 self._started = True
@@ -303,6 +306,8 @@ def _setup_sse_relay(
     if up_sock is not None:
         up_sock.setblocking(False)
         sel.register(up_sock, selectors.EVENT_READ, "up")
+        # Drain bytes already buffered in resp.fp's BufferedReader before
+        # selectors waits on OS socket readiness.
         initial = _drain_fp_nonblocking(resp)
         if initial and emitter.feed(body_reader.feed(initial)):
             return True
@@ -345,6 +350,8 @@ def _pump_sse_loop(
             continue
         if eof:
             break
+        # Gate body_reader on up_sock: the resp.read1()/read() fallback path
+        # already de-chunks the HTTP response body.
         decoded = (
             body_reader.feed(raw_chunk) if up_sock is not None else raw_chunk
         )
@@ -401,6 +408,7 @@ def relay_sse(
             shutdown_event,
         ):
             return (*emitter.result(resp.status, dropped=True), False)
+        # Only verify chunk/length completion when reading raw up_sock bytes.
         if up_sock is not None:
             body_reader.finish()
         dropped = emitter.flush()
@@ -415,6 +423,8 @@ def relay_sse(
             stream_reusable,
         )
     finally:
+        # Restore blocking/timeout mode before returning so reused pooled
+        # sockets are not left non-blocking.
         _restore_socket_timeout(up_sock, orig_timeout, has_settimeout)
         sel.close()
         resp.close()

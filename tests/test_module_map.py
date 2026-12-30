@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import configparser
 import pathlib
 import re
@@ -13,6 +14,10 @@ TESTS_DIR = REPO_ROOT / "tests"
 AGENTS_MD = REPO_ROOT / "AGENTS.md"
 DESIGN_MD = REPO_ROOT / "docs" / "designs" / "colab-broker-mcp.md"
 FLAKE8_INI = REPO_ROOT / ".flake8"
+LINT_SH = REPO_ROOT / "lint.sh"
+HELPERS_PY = TESTS_DIR / "helpers.py"
+SCRUB_PY = SRC_PKG_DIR / "scrub.py"
+SERVER_PY = SRC_PKG_DIR / "server.py"
 
 _SRC_MOD_RE = re.compile(r"src/colab_mcp/[A-Za-z0-9_./-]+\.py")
 _TEST_FILE_RE = re.compile(r"tests/test_[A-Za-z0-9_]+\.py")
@@ -207,4 +212,142 @@ class TestModuleMapDrift(unittest.TestCase):
                 _STALE_FLAKE8_FLAG,
                 text,
                 f"{label} still cites stale {_STALE_FLAKE8_FLAG!r}",
+            )
+
+    def test_design_doc_unittest_commands_include_pythonpath(self) -> None:
+        lint_text = LINT_SH.read_text(encoding="utf-8")
+        self.assertIn(
+            "PYTHONPATH=src python3 -W error::ResourceWarning "
+            "-m unittest discover",
+            lint_text,
+        )
+        normalized = re.sub(
+            r"\s+", " ", DESIGN_MD.read_text(encoding="utf-8")
+        )
+        matches = list(
+            re.finditer(
+                r"(PYTHONPATH=src )?python3 -W error::ResourceWarning "
+                r"-m unittest discover",
+                normalized,
+            )
+        )
+        self.assertGreaterEqual(len(matches), 2)
+        for match in matches:
+            self.assertEqual(
+                match.group(1),
+                "PYTHONPATH=src ",
+                f"unittest discover command missing PYTHONPATH=src: "
+                f"{match.group(0)!r}",
+            )
+
+    def test_design_doc_helpers_inventory_matches_tests_helpers(self) -> None:
+        tree = ast.parse(HELPERS_PY.read_text(encoding="utf-8"))
+        public_helpers = {
+            node.name
+            for node in tree.body
+            if isinstance(node, (ast.FunctionDef, ast.ClassDef))
+            and not node.name.startswith("_")
+        }
+        self.assertTrue(public_helpers)
+        phase_1b = _extract_section(
+            DESIGN_MD.read_text(encoding="utf-8"), "### Phase 1b:", level=3
+        )
+        match = re.search(
+            r"^\d+\.\s+`tests/helpers\.py`.*?(?=^\d+\.\s+|\Z)",
+            phase_1b,
+            re.MULTILINE | re.DOTALL,
+        )
+        self.assertIsNotNone(match, "tests/helpers.py entry missing")
+        assert match is not None
+        entry = match.group(0)
+        for name in sorted(public_helpers):
+            self.assertIn(
+                name,
+                entry,
+                f"docs/designs/colab-broker-mcp.md missing helper {name!r}",
+            )
+        self.assertNotIn("credential fixture builders", entry)
+
+    def test_design_doc_github_scrub_prefixes_match_scrub_py(self) -> None:
+        scrub_src = SCRUB_PY.read_text(encoding="utf-8")
+        m_gh = re.search(r"gh\[([a-z]+)\]_", scrub_src)
+        self.assertIsNotNone(m_gh, "gh[...]_ regex not found in scrub.py")
+        assert m_gh is not None
+        self.assertIn("github_pat_", scrub_src)
+        expected_class = f"gh[{m_gh.group(1)}]_*"
+        expected_prefixes = [f"gh{ch}_" for ch in m_gh.group(1)]
+
+        design_text = DESIGN_MD.read_text(encoding="utf-8")
+        audit_sec = _extract_section(
+            design_text, "### Audit Log Schema, Rotation & Secret Scrubbing", 3
+        )
+        phase_1b = _extract_section(design_text, "### Phase 1b:", level=3)
+        m_scrub = re.search(
+            r"^\d+\.\s+`src/colab_mcp/scrub\.py`.*?(?=^\d+\.\s+|\Z)",
+            phase_1b,
+            re.MULTILINE | re.DOTALL,
+        )
+        self.assertIsNotNone(m_scrub, "scrub.py entry missing in Phase 1b")
+        assert m_scrub is not None
+        for label, sec in (
+            ("Audit Log scrubbing", audit_sec),
+            ("Phase 1b scrub.py", m_scrub.group(0)),
+        ):
+            self.assertIn(expected_class, sec, f"{label} missing pattern")
+            self.assertIn("github_pat_*", sec, f"{label} missing github_pat_*")
+            for prefix in expected_prefixes:
+                self.assertIn(prefix, sec, f"{label} missing {prefix!r}")
+
+    def test_design_doc_shutdown_pool_order_matches_server_py(self) -> None:
+        server_src = SERVER_PY.read_text(encoding="utf-8")
+        tree = ast.parse(server_src)
+        main_calls: list[str] = []
+        close_calls: list[str] = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.name == "main":
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.Call) and isinstance(
+                        sub.func, ast.Name
+                    ):
+                        main_calls.append(sub.func.id)
+            elif (
+                isinstance(node, ast.FunctionDef)
+                and node.name == "server_close"
+            ):
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.Call) and isinstance(
+                        sub.func, ast.Attribute
+                    ):
+                        close_calls.append(sub.func.attr)
+
+        prov_idx = main_calls.index("close_provider_pool")
+        cont_idx = main_calls.index("close_contents_pool")
+        self.assertLess(prov_idx, cont_idx)
+        self.assertIn("_wait_for_active_requests", close_calls)
+
+        design_text = DESIGN_MD.read_text(encoding="utf-8")
+        phase_1b = _extract_section(design_text, "### Phase 1b:", level=3)
+        m_srv = re.search(
+            r"^\d+\.\s+`src/colab_mcp/server\.py`.*?(?=^\d+\.\s+|\Z)",
+            phase_1b,
+            re.MULTILINE | re.DOTALL,
+        )
+        self.assertIsNotNone(m_srv, "server.py entry missing in Phase 1b")
+        assert m_srv is not None
+        arch_sec = _extract_section(
+            design_text, "### Runtime Architecture & Concurrency Lanes", 3
+        )
+        for label, sec in (
+            ("Runtime Architecture", arch_sec),
+            ("Phase 1b server.py", m_srv.group(0)),
+        ):
+            self.assertIn("_wait_for_active_requests(0.5)", sec, label)
+            p_pos = sec.find("close_provider_pool()")
+            c_pos = sec.find("close_contents_pool()")
+            self.assertNotEqual(p_pos, -1, f"{label} missing provider pool")
+            self.assertNotEqual(c_pos, -1, f"{label} missing contents pool")
+            self.assertLess(
+                p_pos,
+                c_pos,
+                f"{label} closes contents pool before provider pool",
             )

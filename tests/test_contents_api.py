@@ -388,6 +388,7 @@ class TestContentsApi(unittest.TestCase):
         self.assertNotIn("ghs_tok-leak-2", ctx2.exception.message)
         c3.close.assert_called()
         c4.close.assert_called_once()
+        self.assertEqual(len(contents_api._CONTENTS_POOL), 0)
 
     def test_cross_call_keep_alive_pooling_and_close_eviction(self) -> None:
         sc = SecretScrubber()
@@ -536,3 +537,114 @@ class TestContentsApi(unittest.TestCase):
         self.assertEqual(calls[0], 1)
         self.assertEqual(len(err_holder), 1)
         self.assertEqual(err_holder[0].error_class, "upstream_error")
+
+    def test_ensure_dir_and_put_file_timeout_recovery_mkdir_and_retry(
+        self,
+    ) -> None:
+        sc = SecretScrubber()
+        for timeout_phase in ("mkdir", "retry_put"):
+            contents_api.close_contents_pool()
+            dir_created = [False]
+            file_calls = [0]
+            dir_calls = [0]
+            release_hang = threading.Event()
+            with FakeUpstreamServer(keep_alive=True) as srv:
+                def _send_json(
+                    req: http.server.BaseHTTPRequestHandler, status: int
+                ) -> None:
+                    body = b"{}"
+                    req.send_response(status)
+                    req.send_header("Content-Type", "application/json")
+                    req.send_header("Content-Length", str(len(body)))
+                    req.end_headers()
+                    req.wfile.write(body)
+
+                def _put_file(
+                    req: http.server.BaseHTTPRequestHandler, _raw: bytes
+                ) -> None:
+                    file_calls[0] += 1
+                    if not dir_created[0]:
+                        _send_json(req, 404)
+                        return
+                    if timeout_phase == "retry_put" and file_calls[0] == 2:
+                        release_hang.wait(timeout=3.0)
+                        return
+                    _send_json(req, 201)
+
+                def _put_dir(
+                    req: http.server.BaseHTTPRequestHandler, _raw: bytes
+                ) -> None:
+                    dir_calls[0] += 1
+                    if timeout_phase == "mkdir" and dir_calls[0] == 1:
+                        release_hang.wait(timeout=3.0)
+                        return
+                    dir_created[0] = True
+                    _send_json(req, 201)
+
+                srv.add_route(
+                    "PUT",
+                    "/api/contents/content/.colab-broker/gcp-token",
+                    _put_file,
+                )
+                srv.add_route(
+                    "PUT", "/api/contents/content/.colab-broker", _put_dir
+                )
+                try:
+                    with mock.patch.object(
+                        contents_api, "READ_TIMEOUT_S", 0.15
+                    ):
+                        with self.assertRaises(BrokerError) as t_ctx:
+                            contents_api.ensure_dir_and_put_file(
+                                srv.url,
+                                "ptok-timeout",
+                                "content/.colab-broker",
+                                "content/.colab-broker/gcp-token",
+                                "ya29.timeout-tok",
+                                sc,
+                            )
+                    self.assertEqual(
+                        t_ctx.exception.error_class, "upstream_timeout"
+                    )
+                    self.assertEqual(len(contents_api._CONTENTS_POOL), 0)
+
+                    # Subsequent call recovers cleanly on a fresh connection.
+                    verified = contents_api.ensure_dir_and_put_file(
+                        srv.url,
+                        "ptok-timeout",
+                        "content/.colab-broker",
+                        "content/.colab-broker/gcp-token",
+                        "ya29.timeout-tok",
+                        sc,
+                    )
+                    self.assertFalse(verified)
+                finally:
+                    release_hang.set()
+
+    def test_put_on_conn_abort_message_has_single_prefix(self) -> None:
+        sc = SecretScrubber()
+        c1 = mock.MagicMock()
+        r1 = mock.MagicMock(status=404, will_close=True)
+        r1.read.return_value = b"{}"
+
+        def _abort_on_first_resp() -> mock.MagicMock:
+            contents_api.abort_contents_connections()
+            return r1
+
+        c1.getresponse.side_effect = _abort_on_first_resp
+        with mock.patch(
+            "colab_mcp.contents_api.open_host_connection",
+            return_value=c1,
+        ):
+            with self.assertRaises(BrokerError) as ctx:
+                contents_api.ensure_dir_and_put_file(
+                    "http://127.0.0.1:9999",
+                    "ptok-abort",
+                    "content/.colab-broker",
+                    "content/.colab-broker/gcp-token",
+                    "ya29.abort-tok",
+                    sc,
+                )
+        self.assertEqual(ctx.exception.error_class, "upstream_error")
+        self.assertEqual(
+            ctx.exception.message, "Contents API error: connection aborted"
+        )
