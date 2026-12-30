@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import json
 from typing import Any
 
@@ -10,6 +11,7 @@ from .scrub import SecretScrubber
 OUTPUT_CAP_BYTES = 65536
 MAX_SSE_FRAME_BYTES = 4 * 1024 * 1024
 _EXECUTE_TEXT_FIELDS = ("stdout", "stderr", "result")
+_ASCII_WS_BYTES = frozenset(b" \t\r\n\v\f")
 
 
 def truncate_text(text: str, cap: int = OUTPUT_CAP_BYTES) -> tuple[str, bool]:
@@ -140,10 +142,85 @@ def extract_sse_data(frame_text: str) -> tuple[list[str], list[str]]:
     data_lines: list[str] = []
     for line in frame_text.split("\n"):
         if line.startswith("data:"):
-            data_lines.append(line[5:].lstrip())
+            idx = 5
+            line_len = len(line)
+            while idx < line_len and line[idx].isspace():
+                idx += 1
+            data_lines.append(line[idx:])
         else:
             other_lines.append(line)
     return other_lines, data_lines
+
+
+def _skip_leading_ws_bytes(frame: bytes, start: int, end: int) -> int:
+    """Return offset past leading whitespace in frame[start:end]."""
+    while start < end:
+        byte = frame[start]
+        if byte < 0x80:
+            if byte not in _ASCII_WS_BYTES:
+                break
+            start += 1
+            continue
+        if byte < 0xC2:
+            break
+        if byte < 0xE0:
+            seq_len = 2
+        elif byte < 0xF0:
+            seq_len = 3
+        elif byte < 0xF5:
+            seq_len = 4
+        else:
+            break
+        if start + seq_len > end:
+            break
+        ch = frame[start:start + seq_len].decode("utf-8", errors="replace")
+        if len(ch) == 1 and ch.isspace():
+            start += seq_len
+            continue
+        break
+    return start
+
+
+def _parse_sse_frame_bytes(
+    frame: bytes,
+) -> tuple[list[tuple[int, int]], bool, dict[str, Any] | None]:
+    """Split SSE frame bytes into non-data spans and parsed JSON payload."""
+    other_spans: list[tuple[int, int]] = []
+    data_spans: list[tuple[int, int]] = []
+    pos = 0
+    frame_len = len(frame)
+    while True:
+        nl = frame.find(b"\n", pos)
+        end = frame_len if nl == -1 else nl
+        if frame.startswith(b"data:", pos, end):
+            data_start = _skip_leading_ws_bytes(frame, pos + 5, end)
+            data_spans.append((data_start, end))
+        else:
+            other_spans.append((pos, end))
+        if nl == -1:
+            break
+        pos = nl + 1
+
+    if not data_spans:
+        return other_spans, False, None
+
+    with memoryview(frame) as mv:
+        if len(data_spans) == 1:
+            start, end = data_spans[0]
+            payload_str = codecs.utf_8_decode(mv[start:end], "replace")[0]
+        else:
+            payload_str = b"\n".join(mv[s:e] for s, e in data_spans).decode(
+                "utf-8", errors="replace"
+            )
+
+    payload_str = payload_str.strip()
+    if not payload_str:
+        return other_spans, True, None
+    try:
+        parsed = json.loads(payload_str)
+    except json.JSONDecodeError:
+        return other_spans, True, None
+    return other_spans, True, parsed if isinstance(parsed, dict) else None
 
 
 def decode_sse_json(data_lines: list[str]) -> dict[str, Any] | None:
@@ -167,13 +244,17 @@ def parse_sse_events(raw: bytes) -> list[dict[str, Any]]:
         frames.append(tail)
     events: list[dict[str, Any]] = []
     for frame in frames:
-        _, data_lines = extract_sse_data(
-            frame.decode("utf-8", errors="replace")
-        )
-        parsed = decode_sse_json(data_lines)
+        _, _, parsed = _parse_sse_frame_bytes(frame)
         if parsed is not None:
             events.append(parsed)
     return events
+
+
+def _decode_spans(
+    frame: bytes, spans: list[tuple[int, int]]
+) -> list[str]:
+    """Decode non-data byte spans from an SSE frame."""
+    return [frame[s:e].decode("utf-8", errors="replace") for s, e in spans]
 
 
 def process_sse_frame(
@@ -182,32 +263,28 @@ def process_sse_frame(
     scrubber: SecretScrubber | None = None,
 ) -> tuple[bytes, dict[str, Any] | None, bool]:
     """Decode one SSE frame, scrub secrets, and truncate execute_code output."""
-    text = frame.decode("utf-8", errors="replace")
-    other_lines, data_lines = extract_sse_data(text)
+    other_spans, has_data, parsed = _parse_sse_frame_bytes(frame)
     # Identity (`is not`) checks below rely on scrub.py returning unchanged
     # inputs by reference so clean SSE frames skip re-encoding.
-    if not data_lines:
+    if not has_data or parsed is None:
         if scrubber is not None:
-            scrubbed = scrubber.scrub_text(text)
-            if scrubbed is not text:
-                return scrubbed.encode("utf-8"), None, False
-        return frame, None, False
-    parsed = decode_sse_json(data_lines)
-    if parsed is None:
-        if scrubber is not None:
+            text = frame.decode("utf-8", errors="replace")
             scrubbed = scrubber.scrub_text(text)
             if scrubbed is not text:
                 return scrubbed.encode("utf-8"), None, False
         return frame, None, False
 
     rebuilt_needed = False
+    other_lines: list[str] | None = None
     if scrubber is not None:
-        scrubbed_other = [scrubber.scrub_text(ln) for ln in other_lines]
-        if any(
-            s is not orig for s, orig in zip(scrubbed_other, other_lines)
-        ):
-            other_lines = scrubbed_other
-            rebuilt_needed = True
+        if other_spans:
+            other_lines = _decode_spans(frame, other_spans)
+            scrubbed_other = [scrubber.scrub_text(ln) for ln in other_lines]
+            if any(
+                s is not orig for s, orig in zip(scrubbed_other, other_lines)
+            ):
+                other_lines = scrubbed_other
+                rebuilt_needed = True
         scrubbed_parsed = scrubber.scrub_obj(parsed)
         if scrubbed_parsed is not parsed:
             parsed = scrubbed_parsed
@@ -220,6 +297,8 @@ def process_sse_frame(
             rebuilt_needed = True
 
     if rebuilt_needed:
+        if other_lines is None:
+            other_lines = _decode_spans(frame, other_spans)
         rebuilt = other_lines + [
             f"data: {json.dumps(parsed, ensure_ascii=False)}"
         ]

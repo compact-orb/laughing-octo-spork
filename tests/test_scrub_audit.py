@@ -8,6 +8,7 @@ import json
 import os
 import tempfile
 import threading
+import tracemalloc
 import unittest
 import urllib.parse
 from typing import Any
@@ -25,7 +26,7 @@ from colab_mcp.audit import (
 )
 from colab_mcp.config import AppConfig, ColabAdcConfig
 from colab_mcp.dispatch import BrokerApp
-from colab_mcp.scrub import SecretScrubber
+from colab_mcp.scrub import _CI_CUE_CHUNK_CHARS, SecretScrubber
 from colab_mcp.sse import process_sse_frame
 
 
@@ -1516,3 +1517,59 @@ class TestScrubAndAudit(unittest.TestCase):
         )
         self.assertNotIn(b"secret-value-999", out_dirty_f)
         self.assertEqual(parsed_d, {"result": {"stdout": "[REDACTED]"}})
+
+    def test_ci_regex_cues_across_chunk_boundaries_and_unicode(self) -> None:
+        sc = SecretScrubber()
+        cases = [
+            ("bEaReR tok-boundary", "tok-boundary", 3),
+            (
+                "Authorization: aWs4-HmAc-ShA256 Credential=bndry",
+                "Credential=bndry",
+                22,
+            ),
+            (
+                "Authorization: AW\u017f4-HMAC-\u017fHA256 Credential=uni",
+                "Credential=uni",
+                22,
+            ),
+            (
+                "x-CoLaB-rUnTiMe-PrOxY-tOkEn=ptok-bndry",
+                "ptok-bndry",
+                14,
+            ),
+            (
+                "X-Colab-Runtime-Proxy-To\u212aen: uni-ptok",
+                "uni-ptok",
+                24,
+            ),
+        ]
+        for snippet, leak, split_offset in cases:
+            pad = "x" * (_CI_CUE_CHUNK_CHARS - split_offset)
+            text = pad + snippet + " tail"
+            scrubbed = sc.scrub_text(text)
+            self.assertNotIn(leak, scrubbed, msg=snippet)
+            self.assertIn("[REDACTED]", scrubbed, msg=snippet)
+
+        # Clean multi-chunk ASCII and non-ASCII strings preserve identity.
+        clean_ascii = "a" * (_CI_CUE_CHUNK_CHARS * 2 + 17)
+        self.assertIs(sc.scrub_text(clean_ascii), clean_ascii)
+        clean_uni = ("a" * (_CI_CUE_CHUNK_CHARS * 2)) + "\U0001f600"
+        self.assertIs(sc.scrub_text(clean_uni), clean_uni)
+
+    def test_scrub_text_large_non_ascii_bounded_memory(self) -> None:
+        sc = SecretScrubber()
+        clean_big = ("a" * (2 * 1024 * 1024 - 1)) + "\U0001f600"
+
+        tracemalloc.start()
+        try:
+            out_clean = sc.scrub_text(clean_big)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertIs(out_clean, clean_big)
+        self.assertLess(peak, 1024 * 1024)
+
+        dirty_big = clean_big + " Bearer secret-at-end"
+        out_dirty = sc.scrub_text(dirty_big)
+        self.assertNotIn("secret-at-end", out_dirty)
+        self.assertTrue(out_dirty.endswith(" Bearer [REDACTED]"))
