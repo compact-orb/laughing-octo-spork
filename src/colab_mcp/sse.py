@@ -184,6 +184,8 @@ def process_sse_frame(
     """Decode one SSE frame, scrub secrets, and truncate execute_code output."""
     text = frame.decode("utf-8", errors="replace")
     other_lines, data_lines = extract_sse_data(text)
+    # Identity (`is not`) checks below rely on scrub.py returning unchanged
+    # inputs by reference so clean SSE frames skip re-encoding.
     if not data_lines:
         if scrubber is not None:
             scrubbed = scrubber.scrub_text(text)

@@ -1,18 +1,24 @@
-"""Drift checks for documented src/colab_mcp module maps."""
+"""Drift checks for documented module maps, tests, and lint config."""
 
 from __future__ import annotations
 
+import configparser
 import pathlib
 import re
 import unittest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SRC_PKG_DIR = REPO_ROOT / "src" / "colab_mcp"
+TESTS_DIR = REPO_ROOT / "tests"
 AGENTS_MD = REPO_ROOT / "AGENTS.md"
 DESIGN_MD = REPO_ROOT / "docs" / "designs" / "colab-broker-mcp.md"
+FLAKE8_INI = REPO_ROOT / ".flake8"
 
 _SRC_MOD_RE = re.compile(r"src/colab_mcp/[A-Za-z0-9_./-]+\.py")
+_TEST_FILE_RE = re.compile(r"tests/test_[A-Za-z0-9_]+\.py")
+_TOP_NUM_RE = re.compile(r"^(\d+)\.\s+")
 _TREE_ENTRY_RE = re.compile(r"^(\s*)([A-Za-z0-9_]+(?:\.py|/))(?:\s|$)")
+_STALE_FLAKE8_FLAG = "flake8 --max-line-length=80"
 
 
 def _discover_pkg_modules() -> set[str]:
@@ -22,6 +28,13 @@ def _discover_pkg_modules() -> set[str]:
             continue
         modules.add(path.relative_to(REPO_ROOT).as_posix())
     return modules
+
+
+def _discover_test_files() -> set[str]:
+    return {
+        path.relative_to(REPO_ROOT).as_posix()
+        for path in TESTS_DIR.glob("test_*.py")
+    }
 
 
 def _extract_section(text: str, heading: str, level: int) -> str:
@@ -51,6 +64,32 @@ def _extract_src_paths(section: str) -> set[str]:
         for m in _SRC_MOD_RE.finditer(section)
         if not m.group(0).endswith("/__init__.py")
     }
+
+
+def _extract_test_paths(section: str) -> set[str]:
+    return {m.group(0) for m in _TEST_FILE_RE.finditer(section)}
+
+
+def _extract_top_level_numbers(section: str) -> list[int]:
+    in_fence = False
+    numbers: list[int] = []
+    for line in section.splitlines():
+        if line.startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        match = _TOP_NUM_RE.match(line)
+        if match:
+            numbers.append(int(match.group(1)))
+    return numbers
+
+
+def _load_flake8_limits() -> tuple[str, str]:
+    parser = configparser.ConfigParser()
+    parser.read(FLAKE8_INI, encoding="utf-8")
+    section = parser["flake8"]
+    return section["max-line-length"].strip(), section["max-complexity"].strip()
 
 
 def _extract_core_modules_tree(design_text: str) -> set[str]:
@@ -123,3 +162,49 @@ class TestModuleMapDrift(unittest.TestCase):
             phase_1b_documented,
             "docs/designs/colab-broker-mcp.md (Phase 1b inventory)",
         )
+
+    def test_design_doc_phase_1b_test_inventory_matches_tests_dir(
+        self,
+    ) -> None:
+        expected = _discover_test_files()
+        phase_1b = _extract_section(
+            DESIGN_MD.read_text(encoding="utf-8"), "### Phase 1b:", level=3
+        )
+        documented = _extract_test_paths(phase_1b)
+        self._assert_matches(
+            expected,
+            documented,
+            "docs/designs/colab-broker-mcp.md (Phase 1b test suite)",
+        )
+
+    def test_design_doc_phase_1b_numbering_is_sequential(self) -> None:
+        phase_1b = _extract_section(
+            DESIGN_MD.read_text(encoding="utf-8"), "### Phase 1b:", level=3
+        )
+        numbers = _extract_top_level_numbers(phase_1b)
+        self.assertGreater(len(numbers), 0)
+        self.assertEqual(numbers, list(range(1, len(numbers) + 1)))
+
+    def test_docs_match_flake8_config(self) -> None:
+        max_len, max_complexity = _load_flake8_limits()
+        line_setting = f"max-line-length = {max_len}"
+        complexity_setting = f"max-complexity = {max_complexity}"
+        for path in (AGENTS_MD, DESIGN_MD):
+            text = path.read_text(encoding="utf-8")
+            label = path.relative_to(REPO_ROOT).as_posix()
+            self.assertIn(line_setting, text, f"{label} missing {line_setting}")
+            self.assertIn(
+                complexity_setting,
+                text,
+                f"{label} missing {complexity_setting}",
+            )
+            self.assertIn(
+                "flake8 src tests",
+                text,
+                f"{label} missing 'flake8 src tests'",
+            )
+            self.assertNotIn(
+                _STALE_FLAKE8_FLAG,
+                text,
+                f"{label} still cites stale {_STALE_FLAKE8_FLAG!r}",
+            )

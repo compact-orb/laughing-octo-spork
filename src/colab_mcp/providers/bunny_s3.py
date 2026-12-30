@@ -111,6 +111,8 @@ def _sign_v4(
     return sig
 
 
+# Override http_transport defaults so non-XML S3 401/403/404 responses map
+# to upstream_error instead of Colab-specific auth/runtime error classes.
 _S3_FALLBACK_OVERRIDES: dict[int, str] = {
     401: "upstream_error",
     403: "upstream_error",

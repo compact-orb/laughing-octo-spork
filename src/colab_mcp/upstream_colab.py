@@ -290,6 +290,8 @@ def _is_reusable_response(
     )
 
 
+# Retry a stale pooled socket at most once and only before writing or for
+# idempotent payloads so non-idempotent requests cannot double-submit.
 def _can_retry_stale(
     reused: bool,
     stale_retried: bool,
@@ -844,6 +846,8 @@ class UpstreamColabClient:
                 raise BrokerError(
                     "upstream_error", f"Colab MCP SSE error: {msg}"
                 ) from exc
+            # Never retry timeouts to avoid timeout amplification and
+            # double-submitting requests already in flight.
             except (
                 socket.timeout,
                 TimeoutError,
