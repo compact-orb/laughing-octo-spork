@@ -666,3 +666,52 @@ class TestContentsApi(unittest.TestCase):
         self.assertEqual(
             ctx.exception.message, "Contents API error: connection aborted"
         )
+
+    def test_encode_target_rejects_traversal_and_control_chars(self) -> None:
+        for bad in ("", "/", "a/../b", "a/./b", "a//b", "a/\x00b", "a/\nb"):
+            with self.assertRaises(BrokerError) as ctx:
+                contents_api._encode_target("", bad)
+            self.assertEqual(ctx.exception.error_class, "policy_rejected")
+
+    def test_reconnect_failure_releases_old_conn_only_once(self) -> None:
+        sc = SecretScrubber()
+        old_conn = mock.MagicMock(spec=http.client.HTTPConnection)
+        released: list[http.client.HTTPConnection] = []
+
+        def _track_release(
+            _key: Any, conn: http.client.HTTPConnection, _reusable: bool
+        ) -> None:
+            released.append(conn)
+
+        with (
+            mock.patch.object(
+                contents_api,
+                "_acquire_conn",
+                return_value=(old_conn, True),
+            ),
+            mock.patch.object(
+                contents_api,
+                "_send_put",
+                side_effect=http.client.RemoteDisconnected("gone"),
+            ),
+            mock.patch.object(
+                contents_api,
+                "_open_connected",
+                side_effect=OSError("reconnect failed"),
+            ),
+            mock.patch.object(
+                contents_api,
+                "_release_conn",
+                side_effect=_track_release,
+            ),
+        ):
+            with self.assertRaises(BrokerError):
+                contents_api.ensure_dir_and_put_file(
+                    "http://127.0.0.1:9999",
+                    "ptok-once",
+                    "content/.laughing-octo-spork",
+                    "content/.laughing-octo-spork/gcp-token",
+                    "ya29.once-tok",
+                    sc,
+                )
+        self.assertEqual(released, [old_conn])

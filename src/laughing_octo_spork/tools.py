@@ -113,6 +113,7 @@ def _precheck_github(cfg: AppConfig, args: dict[str, Any]) -> None:
             "restart laughing-octo-spork",
         )
     github.validate_permissions(args.get("permissions"))
+    github.validate_repositories(args.get("repositories"))
 
 
 def _precheck_s3_list(cfg: AppConfig, _args: dict[str, Any]) -> None:

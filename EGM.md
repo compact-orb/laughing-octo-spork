@@ -54,8 +54,9 @@ return `auth_error` when called.
   upstream JSON-RPC error objects with their original code on HTTP `200` and
   returns `-32603` for broker-originated or malformed errors.
 - `GET /healthz` returns `200` when Colab ADC is configured, the audit log is
-  writable, and live `audit_degraded` is `false`; otherwise `503` (recovers to
-  `200` once a subsequent audit write succeeds).
+  writable, and live `audit_degraded` (`AuditLogger.degraded`) is `false`;
+  otherwise `503` (recovers to `200` once a subsequent audit write succeeds,
+  unlike `read_audit_log`'s sticky write-failure flag).
 - Custom tools (`additionalProperties: false`): `inject_gcp_token`,
   `inject_github_token`, `s3_list`, `s3_presign`, `read_audit_log`.
 - Non-blocking lanes: `EXECUTE_CONCURRENCY = 2`, `CONTROL_CONCURRENCY = 4`;
@@ -78,9 +79,9 @@ return `auth_error` when called.
   modified.
 - `SecretScrubber` maintains dual 64-entry 90-minute TTL rings — primary
   (`register_secret()`) for runtime/OAuth tokens and ephemeral
-  (`register_ephemeral_secret()`) for S3 presigned signatures — with each ring
-  capping raw and URL-encoded forms independently (up to 32 distinct secrets
-  per ring when both forms differ), alongside linear-pass PEM scrubbing
+  (`register_ephemeral_secret()`) for S3 presigned signatures — with each
+  ring's 64-entry cap shared by raw and URL-encoded forms (up to 32 distinct
+  secrets per ring when both forms differ), alongside linear-pass PEM scrubbing
   (`_scrub_pem()`), string dict-key scrubbing (`_scrub_dict_with_snapshot()`),
   and regex backstops for Google/GitHub/Bearer/SigV4/Colab tokens and AWS query
   params.
@@ -91,5 +92,6 @@ return `auth_error` when called.
   under lock, scans backward in 64 KiB chunks up to 4 MiB per call across
   rotated files using a positioned opaque cursor (with legacy
   `[ts, request_id, phase]` and timestamp binary-search fallback), and reports
-  `audit_degraded: true` on any prior write failure since startup (sticky until
-  restart), corrupt JSONL, or file read error.
+  sticky `audit_degraded: true` on any prior write failure since startup
+  (`_ever_write_failed`, latched until restart), corrupt JSONL, or file read
+  error.

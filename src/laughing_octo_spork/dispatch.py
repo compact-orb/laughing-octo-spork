@@ -305,8 +305,11 @@ class BrokerApp:
         spec = CUSTOM_TOOL_SPEC_MAP.get(tool)
         if spec is not None and spec.precheck is not None:
             spec.precheck(self.config, args)
+        sem = self._acquire_lane(tool)
         bucket = rate_bucket_for(tool)
         if bucket and not self.rate_limiter.allow(bucket):
+            if sem is not None:
+                sem.release()
             lim = self.rate_limiter.limit_for(bucket)
             win = int(self.rate_limiter.window_s)
             raise BrokerError(
@@ -314,7 +317,7 @@ class BrokerApp:
                 f"rate limit exceeded for '{bucket}' "
                 f"({lim} requests per {win}s); retry later",
             )
-        return self._acquire_lane(tool)
+        return sem
 
     def _initial_summary(
         self, tool: str, args: dict[str, Any]
@@ -357,6 +360,16 @@ class BrokerApp:
             return 202, None, {}
 
         rpc_id = msg.get("id")
+        if not isinstance(method, str) or not method:
+            return (
+                400,
+                _jsonrpc_error(
+                    rpc_id,
+                    -32600,
+                    "invalid JSON-RPC request: missing string 'method'",
+                ),
+                {},
+            )
         params = msg.get("params")
         if params is None:
             params = {}
@@ -669,9 +682,7 @@ class BrokerApp:
             else {"jsonrpc": "2.0", "id": rpc_id, "result": {}}
         )
         if degraded:
-            res_part = resp_obj.get("result")
-            if isinstance(res_part, dict):
-                res_part["audit_degraded"] = True
+            _mark_audit_degraded(resp_obj)
             return resp_obj, resp_hdrs
         if raw_bytes is not None:
             return PreSerializedJson(resp_obj, json_bytes=raw_bytes), resp_hdrs
@@ -796,6 +807,20 @@ class BrokerApp:
         finally:
             if sem is not None:
                 sem.release()
+
+
+def _mark_audit_degraded(resp_obj: dict[str, Any]) -> None:
+    res_part = resp_obj.get("result")
+    if isinstance(res_part, dict):
+        res_part["audit_degraded"] = True
+        return
+    err_part = resp_obj.get("error")
+    if isinstance(err_part, dict):
+        err_data = err_part.get("data")
+        if isinstance(err_data, dict):
+            err_data["audit_degraded"] = True
+        elif err_data is None:
+            err_part["data"] = {"audit_degraded": True}
 
 
 def _is_upstream_error_body(body: Any) -> bool:

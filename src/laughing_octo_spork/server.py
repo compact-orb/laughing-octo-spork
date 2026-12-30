@@ -480,6 +480,12 @@ class McpRequestHandler(http.server.BaseHTTPRequestHandler):
             )
             return
         request_id = self.headers.get("X-Request-ID") or str(uuid.uuid4())
+        if not _is_safe_header_text(request_id):
+            self._send_json(
+                400,
+                _jsonrpc_error(None, -32600, "invalid X-Request-ID header"),
+            )
+            return
         session_id = self.headers.get("Mcp-Session-Id")
         if session_id is not None and not _is_safe_header_text(session_id):
             self._send_json(

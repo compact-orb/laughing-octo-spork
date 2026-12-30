@@ -398,11 +398,17 @@ class HttpConnectionPool:
     ) -> None:
         """Return a reusable socket to the pool or close it immediately."""
         now = self._clock()
+        pre_gen = self._abort_gen
         can_pool = reusable and is_connection_alive(conn)
         to_close: list[http.client.HTTPConnection] = []
         with self._lock:
             self._active_conns.discard(conn)
-            if can_pool and not self._closed:
+            if (
+                can_pool
+                and not self._closed
+                and self._abort_gen == pre_gen
+                and getattr(conn, "sock", None) is not None
+            ):
                 dq = self._hosts.get(key)
                 if dq is None:
                     dq = collections.deque()

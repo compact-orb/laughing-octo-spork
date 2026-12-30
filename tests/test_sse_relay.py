@@ -830,3 +830,60 @@ class TestSseRelay(unittest.TestCase):
             tracemalloc.stop()
         self.assertEqual(len(events), 1)
         self.assertLess(peak_parse, 16 * 1024 * 1024)
+
+    def test_truncate_text_multibyte_respects_tight_caps(self) -> None:
+        sample = "\U0001f600" * 50
+        for cap in range(20, 60):
+            out, did = truncate_text(sample, cap=cap)
+            self.assertTrue(did)
+            self.assertLessEqual(len(out.encode("utf-8")), cap)
+
+    def test_streamed_sse_redacts_connection_info_token(self) -> None:
+        sc = SecretScrubber()
+        tok = "streamed-runtime-proxy-secret-99999"
+        inner = json.dumps(
+            {"connectionInfo": {"url": "https://x", "token": tok}}
+        )
+        ev = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {"content": [{"type": "text", "text": inner}]},
+        }
+        payload = f"data: {json.dumps(ev)}\n\n".encode("utf-8")
+        with FakeUpstreamServer() as srv:
+            srv.add_json_route(
+                "POST", "/token", 200, {"access_token": "ya29.a"}
+            )
+            srv.add_raw_route(
+                "POST",
+                "/mcp",
+                200,
+                payload,
+                content_type="text/event-stream",
+            )
+            client = UpstreamColabClient(
+                _adc(),
+                sc,
+                mcp_url=f"{srv.url}/mcp",
+                token_url=f"{srv.url}/token",
+            )
+            chunks: list[bytes] = []
+            try:
+                _, _, msg, _, _ = client.forward_jsonrpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {"name": "execute_code", "arguments": {}},
+                    },
+                    request_id="req-sse-redact",
+                    on_sse_event=chunks.append,
+                    is_execute_code=True,
+                )
+            finally:
+                client.close()
+        joined = b"".join(chunks).decode("utf-8")
+        self.assertNotIn(tok, joined)
+        self.assertIn("[REDACTED]", joined)
+        self.assertIsNotNone(msg)
+        self.assertEqual(sc.scrub_text(tok), "[REDACTED]")

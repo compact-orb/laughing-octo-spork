@@ -8,6 +8,7 @@ import json
 import socket
 import urllib.parse
 
+from .config import BrokerError
 from .http_transport import (
     STALE_SOCKET_ERRORS,
     HostKey,
@@ -48,9 +49,20 @@ atexit.register(close_contents_pool)
 
 
 def _encode_target(prefix: str, rel_path: str) -> str:
+    cleaned = rel_path.lstrip("/")
+    if not cleaned or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise BrokerError(
+            "policy_rejected",
+            "Contents API path must be non-empty without control characters",
+        )
+    parts = cleaned.split("/")
+    if any(seg in ("", ".", "..") for seg in parts):
+        raise BrokerError(
+            "policy_rejected",
+            "Contents API path must not contain empty or '.'/'..' segments",
+        )
     encoded_path = "/".join(
-        urllib.parse.quote(seg, safe="-_.~")
-        for seg in rel_path.lstrip("/").split("/")
+        urllib.parse.quote(seg, safe="-_.~") for seg in parts
     )
     return f"{prefix}/api/contents/{encoded_path}"
 
@@ -133,14 +145,12 @@ def _send_put(
 
 
 def _reconnect_and_put(
-    conn: http.client.HTTPConnection,
     parsed: urllib.parse.ParseResult,
     pool_key: HostKey | None,
     target: str,
     proxy_token: str,
     payload: dict[str, str],
 ) -> tuple[http.client.HTTPConnection, int, bool]:
-    _release_conn(pool_key, conn, False)
     new_conn = _open_connected(parsed)
     try:
         status, next_reusable = _send_put(
@@ -163,22 +173,27 @@ def _put_on_conn(
     abort_gen: int,
 ) -> tuple[http.client.HTTPConnection, int, bool]:
     if not reusable:
+        _release_conn(pool_key, conn, False)
         if _CONTENTS_POOL.was_aborted(abort_gen):
             raise ConnectionAbortedError("connection aborted")
         return _reconnect_and_put(
-            conn, parsed, pool_key, target, proxy_token, payload
+            parsed, pool_key, target, proxy_token, payload
         )
     try:
         status, next_reusable = _send_put(conn, target, proxy_token, payload)
         return conn, status, next_reusable
     except STALE_SOCKET_ERRORS:
+        _release_conn(pool_key, conn, False)
         # Contents PUT is idempotent, so retry once on a stale socket unless
         # shutdown aborted the pool since this call started.
         if _CONTENTS_POOL.was_aborted(abort_gen):
             raise
         return _reconnect_and_put(
-            conn, parsed, pool_key, target, proxy_token, payload
+            parsed, pool_key, target, proxy_token, payload
         )
+    except Exception:
+        _release_conn(pool_key, conn, False)
+        raise
 
 
 def _put_json(
@@ -205,8 +220,11 @@ def _put_json(
             # when no shutdown abort occurred.
             if not reused or _CONTENTS_POOL.was_aborted(abort_gen):
                 raise
+            old_conn = conn
+            conn = None
+            _release_conn(pool_key, old_conn, False)
             conn, status, reusable = _reconnect_and_put(
-                conn, parsed, pool_key, target, proxy_token, payload
+                parsed, pool_key, target, proxy_token, payload
             )
         return status
     except (
@@ -323,20 +341,25 @@ def ensure_dir_and_put_file(
             # when no shutdown abort occurred.
             if not reused or _CONTENTS_POOL.was_aborted(abort_gen):
                 raise
+            old_conn = conn
+            conn = None
+            _release_conn(pool_key, old_conn, False)
             conn, status, reusable = _reconnect_and_put(
-                conn, parsed, pool_key, file_target, proxy_token, file_payload
+                parsed, pool_key, file_target, proxy_token, file_payload
             )
         if status in (200, 201):
             return SUPPORTS_POSIX_MODE
         if status != 404:
             _check_status(status, (200, 201), "put")
 
-        # Clear reusable before _put_on_conn so finally closes a broken or
-        # mid-request socket instead of returning it to _CONTENTS_POOL.
+        # Hand ownership of conn to _put_on_conn so finally never double-
+        # releases the old socket if reconnect or PUT raises.
+        prev_conn = conn
+        conn = None
         prev_reusable = reusable
         reusable = False
         conn, dir_status, reusable = _put_on_conn(
-            conn,
+            prev_conn,
             prev_reusable,
             parsed,
             pool_key,
@@ -347,12 +370,12 @@ def ensure_dir_and_put_file(
         )
         _check_status(dir_status, (200, 201, 409), "mkdir")
 
-        # Clear reusable before _put_on_conn so finally closes a broken or
-        # mid-request socket instead of returning it to _CONTENTS_POOL.
+        prev_conn = conn
+        conn = None
         prev_reusable = reusable
         reusable = False
         conn, retry_status, reusable = _put_on_conn(
-            conn,
+            prev_conn,
             prev_reusable,
             parsed,
             pool_key,

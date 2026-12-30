@@ -255,3 +255,34 @@ class TestHttpTransport(unittest.TestCase):
         finally:
             s3.close()
             s4.close()
+
+    def test_release_does_not_pool_socket_aborted_during_liveness_probe(
+        self,
+    ) -> None:
+        s1, s2 = socket.socketpair()
+        try:
+            pool = http_transport.HttpConnectionPool()
+            key = ("http", "127.0.0.1", 8080)
+            conn = http.client.HTTPConnection("127.0.0.1", 8080)
+            conn.sock = s1
+            pool.register_active(conn)
+
+            orig_alive = http_transport.is_connection_alive
+
+            def _alive_with_concurrent_abort(
+                c: http.client.HTTPConnection,
+            ) -> bool:
+                ok = orig_alive(c)
+                pool.abort_active()
+                return ok
+
+            with mock.patch.object(
+                http_transport,
+                "is_connection_alive",
+                side_effect=_alive_with_concurrent_abort,
+            ):
+                pool.release(key, conn, True)
+            self.assertEqual(len(pool), 0)
+        finally:
+            s1.close()
+            s2.close()

@@ -113,20 +113,28 @@ def build_setup_snippet(path: str = GITHUB_TOKEN_VM_PATH) -> str:
     )
 
 
+def validate_repositories(repositories: Any) -> list[str] | None:
+    """Validate optional GitHub App repository scope list."""
+    if repositories is None:
+        return None
+    if not isinstance(repositories, list) or not all(
+        isinstance(r, str) and r.strip() for r in repositories
+    ):
+        raise BrokerError(
+            "policy_rejected", "repositories must be non-empty strings"
+        )
+    return [r.strip() for r in repositories]
+
+
 def _build_request_body(
     permissions: dict[str, Any] | None,
     repositories: list[str] | None,
 ) -> tuple[dict[str, str], dict[str, Any]]:
     perms = validate_permissions(permissions)
     req_body: dict[str, Any] = {"permissions": perms}
-    if repositories is not None:
-        if not isinstance(repositories, list) or not all(
-            isinstance(r, str) and r.strip() for r in repositories
-        ):
-            raise BrokerError(
-                "policy_rejected", "repositories must be non-empty strings"
-            )
-        req_body["repositories"] = [r.strip() for r in repositories]
+    cleaned_repos = validate_repositories(repositories)
+    if cleaned_repos is not None:
+        req_body["repositories"] = cleaned_repos
     return perms, req_body
 
 

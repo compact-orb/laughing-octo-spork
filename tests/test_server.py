@@ -2839,3 +2839,102 @@ class TestServer(unittest.TestCase):
                 th.join(timeout=5)
                 upstream.close()
                 app.audit.close()
+
+    def test_round2_dispatch_header_precheck_and_degraded_error_fixes(
+        self,
+    ) -> None:
+        with FakeUpstreamServer() as up:
+            up.add_json_route(
+                "POST", "/token", 200, {"access_token": "ya29.a"}
+            )
+            up.add_json_route(
+                "POST",
+                "/mcp",
+                200,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "error": {"code": -32000, "message": "boom"},
+                },
+            )
+            cfg = _cfg(self._tmp.name)
+            sc = SecretScrubber()
+            upstream = UpstreamColabClient(
+                cfg.colab_adc,
+                sc,
+                mcp_url=f"{up.url}/mcp",
+                token_url=f"{up.url}/token",
+            )
+            app = BrokerApp(cfg, upstream=upstream, scrubber=sc)
+            srv, th, port = self._start_server(app)
+            try:
+                # 1. Missing or non-string method -> HTTP 400 / -32600.
+                for bad_msg in (
+                    {"jsonrpc": "2.0", "id": 1},
+                    {"jsonrpc": "2.0", "id": 1, "method": 123},
+                ):
+                    st, body_obj, _ = app.dispatch_jsonrpc(bad_msg, "req-m")
+                    self.assertEqual(st, 400)
+                    assert body_obj is not None
+                    self.assertEqual(body_obj["error"]["code"], -32600)
+
+                # 2. Unsafe X-Request-ID -> HTTP 400 / -32600.
+                st_hdr, _, txt_hdr = _http_req(
+                    port,
+                    "POST",
+                    "/mcp",
+                    b'{"jsonrpc":"2.0","id":1,"method":"ping"}',
+                    headers={"X-Request-ID": "bad\x00id"},
+                )
+                self.assertEqual(st_hdr, 400)
+                self.assertIn("invalid X-Request-ID", txt_hdr)
+
+                # 3. Full lane does not consume rate-limit quota.
+                app.control_sem.acquire()
+                app.control_sem.acquire()
+                app.control_sem.acquire()
+                app.control_sem.acquire()
+                try:
+                    resp_full, _ = app.handle_tool_call(
+                        2, "create_runtime", {}, "req-full", None, 10
+                    )
+                    self.assertTrue(resp_full["result"]["isError"])
+                    self.assertEqual(
+                        len(app.rate_limiter._hits["runtime_create"]), 0
+                    )
+                finally:
+                    for _ in range(4):
+                        app.control_sem.release()
+
+                # 4. Invalid repositories fail in precheck without audit/quota.
+                resp_gh, _ = app.handle_tool_call(
+                    3,
+                    "inject_github_token",
+                    {"runtime_id": "rt-1", "repositories": ["  "]},
+                    "req-gh-bad",
+                    None,
+                    10,
+                )
+                self.assertTrue(resp_gh["result"]["isError"])
+                self.assertEqual(
+                    len(app.rate_limiter._hits["token_inject"]), 0
+                )
+
+                # 5. Degraded post-call audit marks upstream error.data.
+                with mock.patch.object(
+                    app.audit,
+                    "write_event",
+                    side_effect=AuditWriteError("disk full"),
+                ):
+                    resp_err, _ = app.handle_tool_call(
+                        7, "list_runtimes", {}, "req-deg-err", None, 10
+                    )
+                self.assertTrue(
+                    resp_err["error"]["data"]["audit_degraded"]
+                )
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                th.join(timeout=5)
+                upstream.close()
+                app.audit.close()

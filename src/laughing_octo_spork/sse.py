@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import codecs
 import json
-from typing import Any
+from typing import Any, Callable
 
 from .scrub import SecretScrubber
 
@@ -27,20 +27,25 @@ def truncate_text(text: str, cap: int = OUTPUT_CAP_BYTES) -> tuple[str, bool]:
     remain = cap - len(marker_b)
     head_len = remain // 2
     tail_len = remain - head_len
-    head = raw[:head_len].decode("utf-8", errors="replace")
-    tail = raw[-tail_len:].decode("utf-8", errors="replace") if tail_len else ""
-    actual_omitted = max(0, len(raw) - head_len - tail_len)
-    marker = f"\n...[truncated {actual_omitted} bytes]...\n"
-    result = head + marker + tail
-    while len(result.encode("utf-8")) > cap and tail_len > 0:
-        tail_len = max(0, tail_len - 16)
+    while True:
+        head = raw[:head_len].decode("utf-8", errors="replace")
         tail = (
             raw[-tail_len:].decode("utf-8", errors="replace")
             if tail_len
             else ""
         )
+        actual_omitted = max(0, len(raw) - head_len - tail_len)
+        marker = f"\n...[truncated {actual_omitted} bytes]...\n"
         result = head + marker + tail
-    return result, True
+        if len(result.encode("utf-8")) <= cap:
+            return result, True
+        if tail_len > 0:
+            tail_len = max(0, tail_len - 16)
+        elif head_len > 0:
+            step = 16 if head_len > 16 else 1
+            head_len = max(0, head_len - step)
+        else:
+            return marker[:cap], True
 
 
 def _truncate_fields(
@@ -233,10 +238,35 @@ def _decode_spans(
     return [frame[s:e].decode("utf-8", errors="replace") for s, e in spans]
 
 
+def _scrub_sse_payload(
+    frame: bytes,
+    other_spans: list[tuple[int, int]],
+    parsed: dict[str, Any],
+    scrubber: SecretScrubber,
+    redact_payload: Callable[[dict[str, Any]], bool] | None,
+) -> tuple[list[str] | None, dict[str, Any], bool]:
+    rebuilt_needed = False
+    other_lines: list[str] | None = None
+    if other_spans:
+        other_lines = _decode_spans(frame, other_spans)
+        scrubbed_other = [scrubber.scrub_text(ln) for ln in other_lines]
+        if any(s is not orig for s, orig in zip(scrubbed_other, other_lines)):
+            other_lines = scrubbed_other
+            rebuilt_needed = True
+    if redact_payload is not None and redact_payload(parsed):
+        rebuilt_needed = True
+    scrubbed_parsed = scrubber.scrub_obj(parsed)
+    if scrubbed_parsed is not parsed:
+        parsed = scrubbed_parsed
+        rebuilt_needed = True
+    return other_lines, parsed, rebuilt_needed
+
+
 def process_sse_frame(
     frame: bytes,
     is_execute_code: bool,
     scrubber: SecretScrubber | None = None,
+    redact_payload: Callable[[dict[str, Any]], bool] | None = None,
 ) -> tuple[bytes, dict[str, Any] | None, bool]:
     """Decode one SSE frame, scrub secrets, and truncate execute_code output."""
     other_spans, has_data, parsed = _parse_sse_frame_bytes(frame)
@@ -253,18 +283,9 @@ def process_sse_frame(
     rebuilt_needed = False
     other_lines: list[str] | None = None
     if scrubber is not None:
-        if other_spans:
-            other_lines = _decode_spans(frame, other_spans)
-            scrubbed_other = [scrubber.scrub_text(ln) for ln in other_lines]
-            if any(
-                s is not orig for s, orig in zip(scrubbed_other, other_lines)
-            ):
-                other_lines = scrubbed_other
-                rebuilt_needed = True
-        scrubbed_parsed = scrubber.scrub_obj(parsed)
-        if scrubbed_parsed is not parsed:
-            parsed = scrubbed_parsed
-            rebuilt_needed = True
+        other_lines, parsed, rebuilt_needed = _scrub_sse_payload(
+            frame, other_spans, parsed, scrubber, redact_payload
+        )
 
     did_trunc = False
     if is_execute_code and "result" in parsed:

@@ -153,12 +153,14 @@ class _SseFrameEmitter:
         on_sse_start: Callable[[dict[str, str]], None] | None,
         on_sse_event: Callable[[bytes], None],
         scrubber: SecretScrubber | None = None,
+        redact_payload: Callable[[dict[str, Any]], bool] | None = None,
     ) -> None:
         self._resp_hdrs = resp_hdrs
         self._is_execute_code = is_execute_code
         self._on_sse_start = on_sse_start
         self._on_sse_event = on_sse_event
         self._scrubber = scrubber
+        self._redact_payload = redact_payload
         self._frame_buf = SseFrameBuffer()
         self._last_msg: dict[str, Any] | None = None
         self._any_truncated = False
@@ -166,7 +168,10 @@ class _SseFrameEmitter:
 
     def _emit(self, frame: bytes) -> bool:
         out_frame, msg, did_trunc = _process_sse_frame(
-            frame, self._is_execute_code, self._scrubber
+            frame,
+            self._is_execute_code,
+            self._scrubber,
+            redact_payload=self._redact_payload,
         )
         if msg is not None:
             self._last_msg = msg
@@ -373,6 +378,7 @@ def relay_sse(
     on_sse_start: Callable[[dict[str, str]], None] | None = None,
     shutdown_event: threading.Event | None = None,
     scrubber: SecretScrubber | None = None,
+    redact_payload: Callable[[dict[str, Any]], bool] | None = None,
 ) -> tuple[int, dict[str, str], dict[str, Any] | None, bool, bool, bool]:
     """Stream SSE frames from upstream to client with disconnect detection."""
     up_sock = _response_socket(conn, resp)
@@ -388,6 +394,7 @@ def relay_sse(
         on_sse_start,
         on_sse_event,
         scrubber=scrubber,
+        redact_payload=redact_payload,
     )
     body_reader = _SseBodyReader(resp)
     sel = selectors.DefaultSelector()

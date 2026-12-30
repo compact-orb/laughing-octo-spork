@@ -352,6 +352,11 @@ class UpstreamColabClient:
             self._raise_upstream_http_error(resp)
 
         if "text/event-stream" in ctype and on_sse_event is not None:
+            redact_cb = (
+                (lambda obj: _redact_connection_tokens(obj, self._scrubber))
+                if scrub_response
+                else None
+            )
             st, hdrs, msg, trunc, dropped, stream_reusable = relay_sse(
                 conn,
                 resp,
@@ -364,6 +369,7 @@ class UpstreamColabClient:
                 on_sse_start=on_sse_start,
                 shutdown_event=shutdown_event,
                 scrubber=self._scrubber if scrub_response else None,
+                redact_payload=redact_cb,
             )
             return (st, hdrs, msg, trunc, dropped), stream_reusable, False
 
