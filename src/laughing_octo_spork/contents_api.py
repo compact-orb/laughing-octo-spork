@@ -312,7 +312,7 @@ def ensure_dir_and_put_file(
     content: str,
     scrubber: SecretScrubber,
 ) -> bool:
-    """Optimistically PUT file, falling back to mkdir+PUT on HTTP 404.
+    """Optimistically PUT file, falling back to mkdir+PUT on HTTP 404 or 500.
 
     Reuses pooled keep-alive connections when possible and returns
     mode_verified (False while SUPPORTS_POSIX_MODE is False).
@@ -349,7 +349,8 @@ def ensure_dir_and_put_file(
             )
         if status in (200, 201):
             return SUPPORTS_POSIX_MODE
-        if status != 404:
+        # Jupyter FileContentsManager returns HTTP 500 on missing parent dir.
+        if status not in (404, 500):
             _check_status(status, (200, 201), "put")
 
         # Hand ownership of conn to _put_on_conn so finally never double-

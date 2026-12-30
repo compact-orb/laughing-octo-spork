@@ -217,6 +217,91 @@ class TestContentsApi(unittest.TestCase):
             self.assertEqual(len(srv.requests), 3)
             self.assertEqual(len(set(client_ports)), 1)
 
+    def test_ensure_dir_and_put_file_cold_500_recovers_and_real_500_raises(
+        self,
+    ) -> None:
+        sc = SecretScrubber()
+        dir_created = [False]
+        client_ports: list[int] = []
+
+        with FakeUpstreamServer(keep_alive=True) as srv:
+            def _put_file_recover(
+                req: http.server.BaseHTTPRequestHandler, _raw: bytes
+            ) -> None:
+                client_ports.append(req.client_address[1])
+                status = 201 if dir_created[0] else 500
+                body = b"{}"
+                req.send_response(status)
+                req.send_header("Content-Type", "application/json")
+                req.send_header("Content-Length", str(len(body)))
+                req.end_headers()
+                req.wfile.write(body)
+
+            def _put_dir_ok(
+                req: http.server.BaseHTTPRequestHandler, _raw: bytes
+            ) -> None:
+                client_ports.append(req.client_address[1])
+                dir_created[0] = True
+                body = b"{}"
+                req.send_response(201)
+                req.send_header("Content-Type", "application/json")
+                req.send_header("Content-Length", str(len(body)))
+                req.end_headers()
+                req.wfile.write(body)
+
+            file_route = (
+                "/api/contents/content/.laughing-octo-spork/gcp-token"
+            )
+            dir_route = "/api/contents/content/.laughing-octo-spork"
+            srv.add_route("PUT", file_route, _put_file_recover)
+            srv.add_route("PUT", dir_route, _put_dir_ok)
+            with mock.patch(
+                "laughing_octo_spork.contents_api.open_host_connection",
+                wraps=open_host_connection,
+            ) as open_spy:
+                verified = contents_api.ensure_dir_and_put_file(
+                    srv.url,
+                    "ptok-cold500",
+                    "content/.laughing-octo-spork",
+                    "content/.laughing-octo-spork/gcp-token",
+                    "ya29.cold500-tok",
+                    sc,
+                )
+            self.assertFalse(verified)
+            self.assertEqual(open_spy.call_count, 1)
+            self.assertEqual(len(srv.requests), 3)
+            self.assertEqual(len(set(client_ports)), 1)
+
+            # Persistent 500 on retry after mkdir 409 still raises.
+            srv.add_json_route("PUT", file_route, 500, {})
+            srv.add_json_route("PUT", dir_route, 409, {})
+            with self.assertRaises(BrokerError) as retry_ctx:
+                contents_api.ensure_dir_and_put_file(
+                    srv.url,
+                    "ptok-persist500",
+                    "content/.laughing-octo-spork",
+                    "content/.laughing-octo-spork/gcp-token",
+                    "ya29.persist500-tok",
+                    sc,
+                )
+            self.assertEqual(retry_ctx.exception.error_class, "upstream_error")
+            self.assertEqual(retry_ctx.exception.http_status, 500)
+
+            # 500 from mkdir itself also raises.
+            srv.add_json_route("PUT", file_route, 500, {})
+            srv.add_json_route("PUT", dir_route, 500, {})
+            with self.assertRaises(BrokerError) as mkdir_ctx:
+                contents_api.ensure_dir_and_put_file(
+                    srv.url,
+                    "ptok-mkdir500",
+                    "content/.laughing-octo-spork",
+                    "content/.laughing-octo-spork/gcp-token",
+                    "ya29.mkdir500-tok",
+                    sc,
+                )
+            self.assertEqual(mkdir_ctx.exception.error_class, "upstream_error")
+            self.assertEqual(mkdir_ctx.exception.http_status, 500)
+
     def test_ensure_dir_and_put_file_reconnects_on_close_and_reset(
         self,
     ) -> None:
