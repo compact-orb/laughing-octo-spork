@@ -22,9 +22,11 @@ from colab_mcp.http_transport import ChunkedDecoder
 from colab_mcp.scrub import SecretScrubber
 from colab_mcp.sse import SseFrameBuffer, process_sse_frame
 from colab_mcp.upstream_colab import (
+    MAX_TOKEN_RESPONSE_BYTES,
     OUTPUT_CAP_BYTES,
     UpstreamColabClient,
     _client_disconnected,
+    _SseBodyReader,
     truncate_execute_code_message,
     truncate_text,
 )
@@ -1351,7 +1353,7 @@ class TestUpstreamColab(unittest.TestCase):
                 "colab_mcp.upstream_colab.selectors.DefaultSelector",
                 _RecordingSelector,
             ):
-                st, _, last_msg, _, dropped = client._relay_sse(
+                st, _, last_msg, _, dropped, _ = client._relay_sse(
                     fake_conn,
                     fake_resp,
                     {"content-type": "text/event-stream"},
@@ -1487,3 +1489,334 @@ class TestUpstreamColab(unittest.TestCase):
                 self.assertEqual(unraisable, [])
             finally:
                 sys.unraisablehook = orig_hook
+
+    def test_sse_buffered_and_streaming_keep_alive_reuse(self) -> None:
+        scrubber = SecretScrubber()
+        client_ports: list[int] = []
+        ev = b'data: {"jsonrpc":"2.0","id":1,"result":{"ok":true}}\n\n'
+        with FakeUpstreamServer(keep_alive=True) as srv:
+            srv.add_json_route(
+                "POST", "/token", 200, {"access_token": "ya29.sse-ka"}
+            )
+
+            def _sse_ka(
+                req: http.server.BaseHTTPRequestHandler, _raw: bytes
+            ) -> None:
+                client_ports.append(int(req.client_address[1]))
+                req.send_response(200)
+                req.send_header("Content-Type", "text/event-stream")
+                req.send_header("Transfer-Encoding", "chunked")
+                req.end_headers()
+                req.wfile.write(_chunk(ev) + b"0\r\n\r\n")
+                req.wfile.flush()
+
+            srv.add_route("POST", "/mcp", _sse_ka)
+            client = UpstreamColabClient(
+                _adc(),
+                scrubber,
+                mcp_url=f"{srv.url}/mcp",
+                token_url=f"{srv.url}/token",
+            )
+            try:
+                # Buffered SSE keep-alive reuse.
+                for i in range(3):
+                    st, _, body, _, dropped = client.forward_jsonrpc(
+                        {"jsonrpc": "2.0", "id": i, "method": "tools/list"},
+                        request_id=f"req-buf-{i}",
+                    )
+                    self.assertEqual(st, 200)
+                    self.assertFalse(dropped)
+                    self.assertEqual(body, {"jsonrpc": "2.0", "id": 1,
+                                            "result": {"ok": True}})
+                self.assertEqual(len(client._pool), 1)
+
+                # Streaming SSE keep-alive reuse on the same socket.
+                for i in range(3):
+                    events: list[bytes] = []
+                    st, _, body, _, dropped = client.forward_jsonrpc(
+                        {"jsonrpc": "2.0", "id": i, "method": "tools/call"},
+                        request_id=f"req-stream-{i}",
+                        on_sse_event=events.append,
+                    )
+                    self.assertEqual(st, 200)
+                    self.assertFalse(dropped)
+                    self.assertEqual(len(events), 1)
+                self.assertEqual(len(client._pool), 1)
+                self.assertEqual(len(client_ports), 6)
+                self.assertEqual(len(set(client_ports)), 1)
+            finally:
+                client.close()
+
+    def test_sse_pool_not_reused_on_disconnect_truncation_timeout_shutdown(
+        self,
+    ) -> None:
+        scrubber = SecretScrubber()
+        ev = b'data: {"jsonrpc":"2.0","id":1,"result":{"ok":true}}\n\n'
+        mode = ["trunc_chunked"]
+        with FakeUpstreamServer(keep_alive=True) as srv:
+            srv.add_json_route(
+                "POST", "/token", 200, {"access_token": "ya29.sse-neg"}
+            )
+
+            def _mcp(
+                req: http.server.BaseHTTPRequestHandler, _raw: bytes
+            ) -> None:
+                req.send_response(200)
+                req.send_header("Content-Type", "text/event-stream")
+                req.send_header("Transfer-Encoding", "chunked")
+                req.end_headers()
+                if mode[0] == "trunc_chunked":
+                    req.wfile.write(_chunk(ev))
+                    req.wfile.flush()
+                    req.close_connection = True
+                    return
+                req.wfile.write(_chunk(ev))
+                req.wfile.flush()
+                srv.shutdown_event.wait(timeout=1.5)
+                req.close_connection = True
+
+            srv.add_route("POST", "/mcp", _mcp)
+            client = UpstreamColabClient(
+                _adc(),
+                scrubber,
+                mcp_url=f"{srv.url}/mcp",
+                token_url=f"{srv.url}/token",
+                timeout_s=0.2,
+            )
+            try:
+                # Truncated chunked EOF -> upstream_error, pool empty.
+                with self.assertRaises(BrokerError) as err_ctx:
+                    client.forward_jsonrpc(
+                        {"jsonrpc": "2.0", "id": 1, "method": "tools/call"},
+                        request_id="req-trunc-c",
+                        on_sse_event=lambda _b: None,
+                    )
+                self.assertEqual(err_ctx.exception.error_class,
+                                 "upstream_error")
+                self.assertEqual(len(client._pool), 0)
+
+                # Client disconnect -> dropped=True, pool empty.
+                mode[0] = "slow"
+                c_local, c_remote = socket.socketpair()
+                try:
+                    c_remote.close()
+                    _, _, _, _, dropped = client.forward_jsonrpc(
+                        {"jsonrpc": "2.0", "id": 2, "method": "tools/call"},
+                        request_id="req-disc",
+                        client_sock=c_local,
+                        on_sse_event=lambda _b: None,
+                    )
+                    self.assertTrue(dropped)
+                    self.assertEqual(len(client._pool), 0)
+                finally:
+                    c_local.close()
+
+                # Shutdown event -> server_shutdown, pool empty.
+                sd = threading.Event()
+                sd.set()
+                with self.assertRaises(BrokerError) as sd_ctx:
+                    client.forward_jsonrpc(
+                        {"jsonrpc": "2.0", "id": 3, "method": "tools/call"},
+                        request_id="req-sd",
+                        on_sse_event=lambda _b: None,
+                        shutdown_event=sd,
+                    )
+                self.assertEqual(sd_ctx.exception.error_class,
+                                 "server_shutdown")
+                self.assertEqual(len(client._pool), 0)
+
+                # Timeout -> upstream_timeout, pool empty.
+                with self.assertRaises(BrokerError) as to_ctx:
+                    client.forward_jsonrpc(
+                        {"jsonrpc": "2.0", "id": 4, "method": "tools/call"},
+                        request_id="req-to",
+                        on_sse_event=lambda _b: None,
+                    )
+                self.assertEqual(to_ctx.exception.error_class,
+                                 "upstream_timeout")
+                self.assertEqual(len(client._pool), 0)
+            finally:
+                client.close()
+
+    def test_sse_content_length_truncated_complete_and_close_delimited(
+        self,
+    ) -> None:
+        # Unit check on _SseBodyReader.finish().
+        resp_trunc = mock.MagicMock(chunked=False, length=100)
+        reader_trunc = _SseBodyReader(resp_trunc)
+        reader_trunc.feed(b"hello")
+        with self.assertRaises(http.client.IncompleteRead) as ir_ctx:
+            reader_trunc.finish()
+        self.assertEqual(ir_ctx.exception.expected, 95)
+
+        resp_none = mock.MagicMock(chunked=False, length=None)
+        reader_none = _SseBodyReader(resp_none)
+        reader_none.feed(b"hello")
+        reader_none.finish()  # Close-delimited stream finishes cleanly.
+
+        # Loopback check: truncated Content-Length raises upstream_error,
+        # complete Content-Length reuses socket, close-delimited finishes OK.
+        scrubber = SecretScrubber()
+        ev = b'data: {"jsonrpc":"2.0","id":1,"result":{"ok":true}}\n\n'
+        mode = ["truncated"]
+        with FakeUpstreamServer(keep_alive=True) as srv:
+            srv.add_json_route(
+                "POST", "/token", 200, {"access_token": "ya29.cl"}
+            )
+
+            def _mcp(
+                req: http.server.BaseHTTPRequestHandler, _raw: bytes
+            ) -> None:
+                req.send_response(200)
+                req.send_header("Content-Type", "text/event-stream")
+                if mode[0] == "truncated":
+                    req.send_header("Content-Length", "500")
+                    req.end_headers()
+                    req.wfile.write(ev)
+                    req.wfile.flush()
+                    req.close_connection = True
+                elif mode[0] == "complete":
+                    req.send_header("Content-Length", str(len(ev)))
+                    req.end_headers()
+                    req.wfile.write(ev)
+                    req.wfile.flush()
+                else:
+                    req.send_header("Connection", "close")
+                    req.end_headers()
+                    req.wfile.write(ev)
+                    req.wfile.flush()
+                    req.close_connection = True
+
+            srv.add_route("POST", "/mcp", _mcp)
+            client = UpstreamColabClient(
+                _adc(),
+                scrubber,
+                mcp_url=f"{srv.url}/mcp",
+                token_url=f"{srv.url}/token",
+            )
+            try:
+                with self.assertRaises(BrokerError) as err_ctx:
+                    client.forward_jsonrpc(
+                        {"jsonrpc": "2.0", "id": 1, "method": "tools/call"},
+                        request_id="req-cl-trunc",
+                        on_sse_event=lambda _b: None,
+                    )
+                self.assertEqual(err_ctx.exception.error_class,
+                                 "upstream_error")
+                self.assertEqual(len(client._pool), 0)
+
+                mode[0] = "complete"
+                events: list[bytes] = []
+                st, _, _, _, dropped = client.forward_jsonrpc(
+                    {"jsonrpc": "2.0", "id": 2, "method": "tools/call"},
+                    request_id="req-cl-ok",
+                    on_sse_event=events.append,
+                )
+                self.assertEqual(st, 200)
+                self.assertFalse(dropped)
+                self.assertEqual(len(events), 1)
+                self.assertEqual(len(client._pool), 1)
+
+                mode[0] = "close_delim"
+                events2: list[bytes] = []
+                st2, _, _, _, dropped2 = client.forward_jsonrpc(
+                    {"jsonrpc": "2.0", "id": 3, "method": "tools/call"},
+                    request_id="req-cl-none",
+                    on_sse_event=events2.append,
+                )
+                self.assertEqual(st2, 200)
+                self.assertFalse(dropped2)
+                self.assertEqual(len(events2), 1)
+                self.assertEqual(len(client._pool), 0)
+            finally:
+                client.close()
+
+    def test_oauth2_abort_post_close_bounded_read_and_expires_in(
+        self,
+    ) -> None:
+        scrubber = SecretScrubber()
+
+        # 1) abort_active() interrupts a hanging OAuth2 token refresh.
+        entered = threading.Event()
+        with FakeUpstreamServer() as srv:
+            def _hang_tok(
+                _req: http.server.BaseHTTPRequestHandler, _raw: bytes
+            ) -> None:
+                entered.set()
+                srv.shutdown_event.wait(timeout=5.0)
+
+            srv.add_route("POST", "/token", _hang_tok)
+            client = UpstreamColabClient(
+                _adc(),
+                scrubber,
+                mcp_url=f"{srv.url}/mcp",
+                token_url=f"{srv.url}/token",
+            )
+            err_box: list[BrokerError] = []
+
+            def _fetch() -> None:
+                try:
+                    client.get_access_token()
+                except BrokerError as exc:
+                    err_box.append(exc)
+
+            th = threading.Thread(target=_fetch)
+            th.start()
+            self.assertTrue(entered.wait(timeout=3.0))
+            client.abort_active()
+            th.join(timeout=3.0)
+            self.assertFalse(th.is_alive())
+            self.assertEqual(len(err_box), 1)
+            self.assertEqual(err_box[0].error_class, "auth_error")
+
+            # 2) Post-close _acquire_conn() and get_access_token() open zero
+            # sockets and raise BrokerError("server_shutdown", ...).
+            client.close()
+            with mock.patch(
+                "colab_mcp.upstream_colab.open_connection"
+            ) as open_spy:
+                with self.assertRaises(BrokerError) as acq_ctx:
+                    client._acquire_conn()
+                self.assertEqual(acq_ctx.exception.error_class,
+                                 "server_shutdown")
+                with self.assertRaises(BrokerError) as tok_ctx:
+                    client.get_access_token()
+                self.assertEqual(tok_ctx.exception.error_class,
+                                 "server_shutdown")
+                open_spy.assert_not_called()
+
+        # 3) Oversized ADC token response (> MAX_TOKEN_RESPONSE_BYTES) and
+        # invalid expires_in (0, -60, 86401) raise auth_error.
+        with FakeUpstreamServer() as srv:
+            big = b'{"access_token":"' + (b"a" * MAX_TOKEN_RESPONSE_BYTES)
+            big += b'"}'
+            srv.add_raw_route("POST", "/token", 200, big)
+            client2 = UpstreamColabClient(
+                _adc(),
+                scrubber,
+                mcp_url=f"{srv.url}/mcp",
+                token_url=f"{srv.url}/token",
+            )
+            try:
+                with self.assertRaises(BrokerError) as big_ctx:
+                    client2.get_access_token()
+                self.assertEqual(big_ctx.exception.error_class, "auth_error")
+                self.assertIn(
+                    str(MAX_TOKEN_RESPONSE_BYTES), big_ctx.exception.message
+                )
+
+                for bad_exp in (0, -60, 86401):
+                    srv.add_json_route(
+                        "POST",
+                        "/token",
+                        200,
+                        {"access_token": "ya29.badexp", "expires_in": bad_exp},
+                    )
+                    with self.assertRaises(BrokerError) as exp_ctx:
+                        client2.get_access_token()
+                    self.assertEqual(
+                        exp_ctx.exception.error_class, "auth_error"
+                    )
+                    self.assertIn("expires_in", exp_ctx.exception.message)
+            finally:
+                client2.close()

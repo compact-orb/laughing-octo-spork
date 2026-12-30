@@ -314,3 +314,69 @@ class TestContentsApi(unittest.TestCase):
         self.assertEqual(ctx.exception.error_class, "runtime_not_found")
         self.assertNotIn("ya29.dead-secret", ctx.exception.message)
         self.assertNotIn("ptok-dead-secret", ctx.exception.message)
+
+    def test_ensure_dir_and_put_file_closes_replacement_on_reconnect_error(
+        self,
+    ) -> None:
+        sc = SecretScrubber()
+
+        # Branch 1: non-reusable first response (will_close=True), then
+        # replacement connection fails during _send_put.
+        c1 = mock.MagicMock()
+        c2 = mock.MagicMock()
+        r1 = mock.MagicMock(status=404, will_close=True)
+        r1.read.return_value = b"{}"
+        c1.getresponse.return_value = r1
+        c2.getresponse.side_effect = ConnectionResetError(
+            "reset ptok-leak-1 ya29.tok-leak-1"
+        )
+        with mock.patch(
+            "colab_mcp.contents_api.open_host_connection",
+            side_effect=[c1, c2],
+        ):
+            with self.assertRaises(BrokerError) as ctx1:
+                contents_api.ensure_dir_and_put_file(
+                    "http://127.0.0.1:9999",
+                    "ptok-leak-1",
+                    "content/.colab-broker",
+                    "content/.colab-broker/gcp-token",
+                    "ya29.tok-leak-1",
+                    sc,
+                )
+        self.assertEqual(ctx1.exception.error_class, "upstream_error")
+        self.assertNotIn("ptok-leak-1", ctx1.exception.message)
+        self.assertNotIn("ya29.tok-leak-1", ctx1.exception.message)
+        c1.close.assert_called()
+        c2.close.assert_called_once()
+
+        # Branch 2: reusable first response, stale-socket retry opens a
+        # replacement connection which also fails during _send_put.
+        c3 = mock.MagicMock()
+        c4 = mock.MagicMock()
+        r3 = mock.MagicMock(status=404, will_close=False)
+        r3.read.return_value = b"{}"
+        c3.getresponse.side_effect = [
+            r3,
+            http.client.RemoteDisconnected("stale"),
+        ]
+        c4.getresponse.side_effect = BrokenPipeError(
+            "broken ptok-leak-2 ghs_tok-leak-2"
+        )
+        with mock.patch(
+            "colab_mcp.contents_api.open_host_connection",
+            side_effect=[c3, c4],
+        ):
+            with self.assertRaises(BrokerError) as ctx2:
+                contents_api.ensure_dir_and_put_file(
+                    "http://127.0.0.1:9999",
+                    "ptok-leak-2",
+                    "content/.colab-broker",
+                    "content/.colab-broker/github-token",
+                    "ghs_tok-leak-2",
+                    sc,
+                )
+        self.assertEqual(ctx2.exception.error_class, "upstream_error")
+        self.assertNotIn("ptok-leak-2", ctx2.exception.message)
+        self.assertNotIn("ghs_tok-leak-2", ctx2.exception.message)
+        c3.close.assert_called()
+        c4.close.assert_called_once()

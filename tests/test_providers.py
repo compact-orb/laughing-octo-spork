@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import datetime as dt
+import http.client
 import http.server
 import json
 import socket
@@ -47,6 +48,8 @@ class TestProviders(unittest.TestCase):
 
     def setUp(self) -> None:
         self.scrubber = SecretScrubber()
+        _common.close_provider_pool()
+        self.addCleanup(_common.close_provider_pool)
 
     def _gcp_cfg(self) -> GcpSaConfig:
         return GcpSaConfig(
@@ -654,6 +657,175 @@ class TestProviders(unittest.TestCase):
                 )
             self.assertEqual(ctx.exception.error_class, "upstream_error")
             self.assertIn("128", ctx.exception.message)
+
+    def test_host_connection_pool_lifo_eviction_ttl_and_close(self) -> None:
+        now = [100.0]
+        pool = _common._HostConnectionPool(
+            max_per_host=2,
+            max_hosts=2,
+            idle_ttl_s=60.0,
+            clock=lambda: now[0],
+        )
+        key_a = ("https", "a.example", 443)
+        key_b = ("https", "b.example", 443)
+        key_c = ("https", "c.example", 443)
+        c1, c2, c3 = mock.MagicMock(), mock.MagicMock(), mock.MagicMock()
+
+        # LIFO acquire and FIFO per-host cap eviction.
+        pool.release(key_a, c1, True)
+        now[0] = 101.0
+        pool.release(key_a, c2, True)
+        now[0] = 102.0
+        pool.release(key_a, c3, True)
+        c1.close.assert_called_once()
+        self.assertIs(pool.acquire(key_a), c3)
+        self.assertIs(pool.acquire(key_a), c2)
+        self.assertIsNone(pool.acquire(key_a))
+
+        # Idle TTL expiry closes stale sockets.
+        c4 = mock.MagicMock()
+        now[0] = 200.0
+        pool.release(key_a, c4, True)
+        now[0] = 260.0
+        self.assertIsNone(pool.acquire(key_a))
+        c4.close.assert_called_once()
+
+        # Max-hosts LRU eviction and close().
+        cb, cc = mock.MagicMock(), mock.MagicMock()
+        ca = mock.MagicMock()
+        pool.release(key_a, ca, True)
+        pool.release(key_b, cb, True)
+        pool.release(key_c, cc, True)
+        ca.close.assert_called_once()
+        pool.close()
+        cb.close.assert_called_once()
+        cc.close.assert_called_once()
+
+    def test_provider_pool_non_reusable_and_stale_retry_rules(self) -> None:
+        # Connection: close and overflow never pool sockets.
+        with FakeUpstreamServer(keep_alive=True) as srv:
+            def _close_route(
+                req: http.server.BaseHTTPRequestHandler, _raw: bytes
+            ) -> None:
+                req.send_response(200)
+                req.send_header("Content-Length", "2")
+                req.send_header("Connection", "close")
+                req.end_headers()
+                req.wfile.write(b"ok")
+
+            srv.add_route("GET", "/close", _close_route)
+            st, body = _common.http_request(
+                "GET", f"{srv.url}/close", headers={}, scrubber=self.scrubber
+            )
+            self.assertEqual((st, body), (200, b"ok"))
+            self.assertEqual(len(_common._PROVIDER_POOL._hosts), 0)
+
+        # Stale reused socket retries once for GET.
+        key = ("http", "stale.invalid", 80)
+        stale_get = mock.MagicMock()
+        stale_get.sock = mock.MagicMock()
+        stale_get.getresponse.side_effect = http.client.RemoteDisconnected(
+            "gone"
+        )
+        fresh_get = mock.MagicMock()
+        fresh_get.sock = mock.MagicMock()
+        fresh_resp = mock.MagicMock(status=200, will_close=True)
+        fresh_resp.length = 2
+        fresh_resp.read.return_value = b"ok"
+        fresh_resp.getheader.return_value = "close"
+        fresh_get.getresponse.return_value = fresh_resp
+        _common._PROVIDER_POOL.release(key, stale_get, True)
+        with mock.patch(
+            "colab_mcp.providers._common.open_connection",
+            return_value=(fresh_get, "/p"),
+        ) as open_spy:
+            st, data = _common.http_request(
+                "GET",
+                "http://stale.invalid/p",
+                headers={},
+                scrubber=self.scrubber,
+            )
+        self.assertEqual((st, data), (200, b"ok"))
+        self.assertEqual(open_spy.call_count, 1)
+        stale_get.close.assert_called_once()
+
+        # Pre-write BrokenPipeError on reused socket retries POST once.
+        stale_pre = mock.MagicMock()
+        stale_pre.sock = mock.MagicMock()
+        stale_pre.request.side_effect = BrokenPipeError("pre-write")
+        _common._PROVIDER_POOL.release(key, stale_pre, True)
+        with mock.patch(
+            "colab_mcp.providers._common.open_connection",
+            return_value=(fresh_get, "/p"),
+        ) as open_spy2:
+            st, data = _common.http_request(
+                "POST",
+                "http://stale.invalid/p",
+                headers={},
+                body=b"{}",
+                scrubber=self.scrubber,
+            )
+        self.assertEqual((st, data), (200, b"ok"))
+        self.assertEqual(open_spy2.call_count, 1)
+        stale_pre.close.assert_called_once()
+
+        # Post-write RemoteDisconnected on POST must NOT retry.
+        stale_post = mock.MagicMock()
+        stale_post.sock = mock.MagicMock()
+        stale_post.getresponse.side_effect = http.client.RemoteDisconnected(
+            "after-write"
+        )
+        _common._PROVIDER_POOL.release(key, stale_post, True)
+        with mock.patch(
+            "colab_mcp.providers._common.open_connection"
+        ) as open_spy3:
+            with self.assertRaises(BrokerError) as err_ctx:
+                _common.http_request(
+                    "POST",
+                    "http://stale.invalid/p",
+                    headers={},
+                    body=b"{}",
+                    scrubber=self.scrubber,
+                )
+        self.assertEqual(err_ctx.exception.error_class, "upstream_error")
+        open_spy3.assert_not_called()
+        stale_post.close.assert_called_once()
+
+    def test_bunny_s3_list_objects_reuses_keep_alive_connection(self) -> None:
+        cfg = self._s3_cfg()
+        client_ports: list[int] = []
+        xml_body = (
+            b'<?xml version="1.0" encoding="UTF-8"?>'
+            b"<ListBucketResult>"
+            b"<IsTruncated>false</IsTruncated>"
+            b"<Contents><Key>a.txt</Key><Size>3</Size>"
+            b"<LastModified>2026-12-29T00:00:00Z</LastModified>"
+            b"<ETag>&quot;abc&quot;</ETag></Contents>"
+            b"</ListBucketResult>"
+        )
+        with FakeUpstreamServer(keep_alive=True) as srv:
+            def _s3_route(
+                req: http.server.BaseHTTPRequestHandler, _raw: bytes
+            ) -> None:
+                client_ports.append(int(req.client_address[1]))
+                req.send_response(200)
+                req.send_header("Content-Type", "application/xml")
+                req.send_header("Content-Length", str(len(xml_body)))
+                req.end_headers()
+                req.wfile.write(xml_body)
+
+            srv.add_route("GET", "/my-zone", _s3_route)
+            for _ in range(5):
+                res = bunny_s3.list_objects(
+                    cfg,
+                    self.scrubber,
+                    endpoint_override=srv.url,
+                )
+                self.assertEqual(len(res["objects"]), 1)
+            self.assertEqual(len(client_ports), 5)
+            self.assertEqual(len(set(client_ports)), 1)
+            _common.close_provider_pool()
+            self.assertEqual(len(_common._PROVIDER_POOL._hosts), 0)
 
     def test_shared_http_status_classifier_and_scrub_error_body(self) -> None:
         from colab_mcp.http_transport import (

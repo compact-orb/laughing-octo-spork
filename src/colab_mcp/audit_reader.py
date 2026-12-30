@@ -12,6 +12,7 @@ READ_CHUNK_BYTES = 64 * 1024
 SCAN_BUDGET_BYTES = 4 * 1024 * 1024
 MAX_QUERY_LIMIT = 200
 VALID_PHASES = ("started", "completed")
+# Tolerate minor clock skew and out-of-order entries during pruning/bsearch.
 _SEEK_SAFETY_MARGIN = dt.timedelta(seconds=5)
 _MAX_BSEARCH_ITERS = 64
 _POS_CURSOR_TAG = "pos"

@@ -1,0 +1,271 @@
+"""Unit tests for concurrent token injection in colab_mcp.tools."""
+
+from __future__ import annotations
+
+import tempfile
+import threading
+import time
+import unittest
+from typing import Any
+from unittest import mock
+
+from colab_mcp.audit import AuditLogger
+from colab_mcp.config import (
+    AppConfig,
+    BrokerError,
+    ColabAdcConfig,
+    GcpSaConfig,
+    GitHubAppConfig,
+)
+from colab_mcp.dispatch import CONTROL_CONCURRENCY
+from colab_mcp.providers import github
+from colab_mcp.scrub import SecretScrubber
+from colab_mcp.tools import (
+    ProviderAdapters,
+    ToolContext,
+    _run_inject_gcp_token,
+    _run_inject_github_token,
+)
+from tests.helpers import cached_rsa_keypair_pem
+
+
+def _make_cfg(state_dir: str) -> AppConfig:
+    priv = cached_rsa_keypair_pem()[0]
+    return AppConfig(
+        host="127.0.0.1",
+        port=0,
+        credentials_dir=state_dir,
+        state_dir=state_dir,
+        colab_adc=ColabAdcConfig("cid", "csec", "rtok", "qp"),
+        gcp_sa=GcpSaConfig(
+            "sandbox-1",
+            "sa@sandbox-1.iam.gserviceaccount.com",
+            priv,
+            "https://oauth2.googleapis.com/token",
+        ),
+        github_app=GitHubAppConfig("1", "2", priv),
+        bunny_s3=None,
+    )
+
+
+def _fake_gcp_minted(tok: str = "ya29.concurrent-gcp") -> dict[str, Any]:
+    return {
+        "token": tok,
+        "project_id": "sandbox-1",
+        "scope": "https://www.googleapis.com/auth/compute",
+        "token_fingerprint": "sha256:gcp123456789",
+        "expires_at": "2026-12-29T11:00:00Z",
+        "env": {"CLOUDSDK_CORE_PROJECT": "sandbox-1"},
+    }
+
+
+def _fake_gh_minted(tok: str = "ghs_concurrent_gh") -> dict[str, Any]:
+    return {
+        "token": tok,
+        "repositories": "all",
+        "permissions": dict(github.DEFAULT_PERMISSIONS),
+        "token_fingerprint": "sha256:gh1234567890",
+        "expires_at": "2026-12-29T11:00:00Z",
+        "setup": "export GH_TOKEN=...",
+    }
+
+
+class TestConcurrentTokenInjection(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.scrubber = SecretScrubber()
+        self.audit = AuditLogger(self._tmp.name, self.scrubber)
+        self.cfg = _make_cfg(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self.audit.close()
+        self._tmp.cleanup()
+
+    def _ctx(
+        self,
+        upstream: Any,
+        providers: ProviderAdapters,
+    ) -> ToolContext:
+        return ToolContext(
+            config=self.cfg,
+            scrubber=self.scrubber,
+            audit=self.audit,
+            upstream=upstream,
+            providers=providers,
+        )
+
+    def test_gcp_and_github_lookup_and_mint_run_concurrently(self) -> None:
+        for is_gcp in (True, False):
+            upstream = mock.MagicMock()
+
+            def _slow_lookup(*_a: Any, **_kw: Any) -> tuple[str, str]:
+                time.sleep(0.08)
+                return "https://rt.example", "rt-proxy-tok"
+
+            def _slow_gcp(*_a: Any, **_kw: Any) -> dict[str, Any]:
+                time.sleep(0.08)
+                return _fake_gcp_minted()
+
+            def _slow_gh(*_a: Any, **_kw: Any) -> dict[str, Any]:
+                time.sleep(0.08)
+                return _fake_gh_minted()
+
+            upstream.get_runtime_connection_info.side_effect = _slow_lookup
+            writer = mock.MagicMock(return_value=False)
+            ctx = self._ctx(
+                upstream,
+                ProviderAdapters(
+                    mint_gcp_token=_slow_gcp,
+                    mint_github_token=_slow_gh,
+                    contents_ensure_dir_and_put_file=writer,
+                ),
+            )
+            t0 = time.monotonic()
+            if is_gcp:
+                out, summary = _run_inject_gcp_token(
+                    ctx, {"runtime_id": "runtimes/1"}, "req-par-gcp"
+                )
+            else:
+                out, summary = _run_inject_github_token(
+                    ctx, {"runtime_id": "runtimes/1"}, "req-par-gh"
+                )
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 0.15)
+            self.assertIn("token_fingerprint", out)
+            self.assertIn("token_fingerprint", summary)
+            writer.assert_called_once()
+
+    def test_error_precedence_runtime_lookup_beats_mint_error(self) -> None:
+        upstream = mock.MagicMock()
+        upstream.get_runtime_connection_info.side_effect = BrokerError(
+            "runtime_not_found", "runtime missing", 404
+        )
+        writer = mock.MagicMock()
+
+        def _fail_mint(*_a: Any, **_kw: Any) -> dict[str, Any]:
+            time.sleep(0.02)
+            raise BrokerError("auth_error", "mint failed", 401)
+
+        ctx = self._ctx(
+            upstream,
+            ProviderAdapters(
+                mint_gcp_token=_fail_mint,
+                mint_github_token=_fail_mint,
+                contents_ensure_dir_and_put_file=writer,
+            ),
+        )
+        for runner in (_run_inject_gcp_token, _run_inject_github_token):
+            with self.assertRaises(BrokerError) as err_ctx:
+                runner(ctx, {"runtime_id": "runtimes/missing"}, "req-both")
+            self.assertEqual(err_ctx.exception.error_class, "runtime_not_found")
+        writer.assert_not_called()
+
+    def test_partial_failure_waits_and_scrubs_surviving_token(self) -> None:
+        # Case 1: runtime lookup fails while mint succeeds -> minted token
+        # must still be registered in scrubber and write skipped.
+        mint_done = threading.Event()
+        upstream = mock.MagicMock()
+        upstream.get_runtime_connection_info.side_effect = BrokerError(
+            "runtime_not_found", "missing runtime", 404
+        )
+        writer = mock.MagicMock()
+
+        def _delayed_mint(*_a: Any, **_kw: Any) -> dict[str, Any]:
+            time.sleep(0.03)
+            mint_done.set()
+            return _fake_gcp_minted("ya29.MUST_BE_SCRUBBED_SECRET")
+
+        ctx = self._ctx(
+            upstream,
+            ProviderAdapters(
+                mint_gcp_token=_delayed_mint,
+                contents_ensure_dir_and_put_file=writer,
+            ),
+        )
+        with self.assertRaises(BrokerError) as err_ctx:
+            _run_inject_gcp_token(
+                ctx, {"runtime_id": "runtimes/1"}, "req-partial-1"
+            )
+        self.assertEqual(err_ctx.exception.error_class, "runtime_not_found")
+        self.assertTrue(mint_done.is_set())
+        writer.assert_not_called()
+        scrubbed = self.scrubber.scrub_text(
+            "leaked ya29.MUST_BE_SCRUBBED_SECRET here"
+        )
+        self.assertNotIn("ya29.MUST_BE_SCRUBBED_SECRET", scrubbed)
+
+        # Case 2: mint fails while runtime lookup succeeds -> runtime proxy
+        # token must be registered in scrubber and write skipped.
+        upstream2 = mock.MagicMock()
+        upstream2.get_runtime_connection_info.return_value = (
+            "https://rt.example",
+            "rt-proxy-MUST-SCRUB",
+        )
+        ctx2 = self._ctx(
+            upstream2,
+            ProviderAdapters(
+                mint_github_token=mock.MagicMock(
+                    side_effect=BrokerError("auth_error", "gh fail", 401)
+                ),
+                contents_ensure_dir_and_put_file=writer,
+            ),
+        )
+        with self.assertRaises(BrokerError) as err_ctx2:
+            _run_inject_github_token(
+                ctx2, {"runtime_id": "runtimes/1"}, "req-partial-2"
+            )
+        self.assertEqual(err_ctx2.exception.error_class, "auth_error")
+        writer.assert_not_called()
+        self.assertNotIn(
+            "rt-proxy-MUST-SCRUB",
+            self.scrubber.scrub_text("err rt-proxy-MUST-SCRUB"),
+        )
+
+    def test_peak_threads_stay_below_tasks_max_under_control_concurrency(
+        self,
+    ) -> None:
+        barrier = threading.Barrier(CONTROL_CONCURRENCY)
+        peak_threads = [0]
+        lock = threading.Lock()
+        upstream = mock.MagicMock()
+        upstream.get_runtime_connection_info.return_value = (
+            "https://rt.example",
+            "rt-tok",
+        )
+
+        def _mint(*_a: Any, **_kw: Any) -> dict[str, Any]:
+            barrier.wait(timeout=3.0)
+            cnt = threading.active_count()
+            with lock:
+                peak_threads[0] = max(peak_threads[0], cnt)
+            return _fake_gcp_minted()
+
+        ctx = self._ctx(
+            upstream,
+            ProviderAdapters(
+                mint_gcp_token=_mint,
+                contents_ensure_dir_and_put_file=mock.MagicMock(
+                    return_value=False
+                ),
+            ),
+        )
+        errors: list[Exception] = []
+
+        def _worker(idx: int) -> None:
+            try:
+                _run_inject_gcp_token(
+                    ctx, {"runtime_id": f"runtimes/{idx}"}, f"req-t-{idx}"
+                )
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=_worker, args=(i,))
+            for i in range(CONTROL_CONCURRENCY)
+        ]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(timeout=5.0)
+        self.assertEqual(errors, [])
+        self.assertLess(peak_threads[0], 32)

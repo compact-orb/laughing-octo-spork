@@ -1130,7 +1130,7 @@ class TestServer(unittest.TestCase):
         finally:
             audit.close()
 
-    def test_runtime_lookup_failure_skips_minting_and_write_failure_audits_fp(
+    def test_runtime_lookup_failure_precedence_and_write_failure_audits_fp(
         self,
     ) -> None:
         sc = SecretScrubber()
@@ -1139,8 +1139,27 @@ class TestServer(unittest.TestCase):
         upstream.get_runtime_connection_info.side_effect = BrokerError(
             "runtime_not_found", "runtime gone", 404
         )
-        gcp_mint = mock.MagicMock()
-        gh_mint = mock.MagicMock()
+        gcp_mint = mock.MagicMock(
+            return_value={
+                "token": "ya29.CONCURRENT-SCRUB-GCP",
+                "project_id": "sandbox-1",
+                "scope": "compute",
+                "token_fingerprint": "sha256:gcp111111111",
+                "expires_at": "2026-12-29T11:00:00Z",
+                "env": {},
+            }
+        )
+        gh_mint = mock.MagicMock(
+            return_value={
+                "token": "ghs_CONCURRENT-SCRUB-GH",
+                "repositories": "all",
+                "permissions": github.DEFAULT_PERMISSIONS,
+                "token_fingerprint": "sha256:gh1111111111",
+                "expires_at": "2026-12-29T11:00:00Z",
+                "setup": "",
+            }
+        )
+        write_spy = mock.MagicMock()
         app = BrokerApp(
             cfg,
             scrubber=sc,
@@ -1148,6 +1167,7 @@ class TestServer(unittest.TestCase):
             providers=ProviderAdapters(
                 mint_gcp_token=gcp_mint,
                 mint_github_token=gh_mint,
+                contents_ensure_dir_and_put_file=write_spy,
             ),
         )
         try:
@@ -1177,8 +1197,15 @@ class TestServer(unittest.TestCase):
                 r2["result"]["structuredContent"]["error_class"],
                 "runtime_not_found",
             )
-            gcp_mint.assert_not_called()
-            gh_mint.assert_not_called()
+            write_spy.assert_not_called()
+            self.assertNotIn(
+                "ya29.CONCURRENT-SCRUB-GCP",
+                sc.scrub_text("ya29.CONCURRENT-SCRUB-GCP"),
+            )
+            self.assertNotIn(
+                "ghs_CONCURRENT-SCRUB-GH",
+                sc.scrub_text("ghs_CONCURRENT-SCRUB-GH"),
+            )
         finally:
             app.audit.close()
 
@@ -1414,12 +1441,14 @@ class TestServer(unittest.TestCase):
                 "colab_mcp.server.BoundedThreadingHTTPServer",
                 return_value=fake_srv,
             ),
+            mock.patch("colab_mcp.server.close_provider_pool") as pool_close,
             mock.patch("signal.signal"),
         ):
             rc = main()
         self.assertEqual(rc, 0)
         fake_srv.server_close.assert_called_once()
         fake_app.upstream.close.assert_called_once()
+        pool_close.assert_called_once()
         fake_app.audit.close.assert_not_called()
 
     def test_subprocess_sigterm_exits_promptly_with_hanging_non_sse_call(
@@ -1748,6 +1777,70 @@ class TestServer(unittest.TestCase):
             release.set()
             app.audit.close()
             app.upstream.close()
+
+    def test_shutdown_aborts_hanging_oauth2_refresh_and_drains(self) -> None:
+        entered = threading.Event()
+        with FakeUpstreamServer() as up:
+            def _hang_token(
+                _req: http.server.BaseHTTPRequestHandler, _raw: bytes
+            ) -> None:
+                entered.set()
+                up.shutdown_event.wait(timeout=10.0)
+
+            up.add_route("POST", "/token", _hang_token)
+            sc = SecretScrubber()
+            cfg = _cfg(self._tmp.name)
+            upstream = UpstreamColabClient(
+                cfg.colab_adc,
+                sc,
+                mcp_url=f"{up.url}/mcp",
+                token_url=f"{up.url}/token",
+                timeout_s=30.0,
+            )
+            app = BrokerApp(cfg, scrubber=sc, upstream=upstream)
+            srv, th, port = self._start_server(app, shutdown_grace_s=0.15)
+            req_done = threading.Event()
+
+            def _call() -> None:
+                try:
+                    _http_req(
+                        port,
+                        "POST",
+                        "/mcp",
+                        json.dumps(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": 101,
+                                "method": "tools/call",
+                                "params": {
+                                    "name": "list_runtimes",
+                                    "arguments": {},
+                                },
+                            }
+                        ).encode("utf-8"),
+                    )
+                except (OSError, http.client.HTTPException):
+                    pass
+                finally:
+                    req_done.set()
+
+            client_th = threading.Thread(target=_call)
+            client_th.start()
+            try:
+                self.assertTrue(entered.wait(timeout=3.0))
+                t0 = time.monotonic()
+                srv.shutdown()
+                srv.server_close()
+                elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 2.0)
+                self.assertTrue(srv.drained)
+                self.assertTrue(req_done.wait(timeout=2.0))
+            finally:
+                srv.server_close()
+                upstream.close()
+                th.join(timeout=5)
+                client_th.join(timeout=5)
+                app.audit.close()
 
     def test_post_content_length_ascii_validation(self) -> None:
         cfg = _cfg(self._tmp.name)
