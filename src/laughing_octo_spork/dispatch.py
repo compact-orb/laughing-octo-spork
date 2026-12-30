@@ -149,7 +149,7 @@ def _extract_ids(args: dict[str, Any]) -> tuple[str | None, str | None]:
 
 
 class BrokerApp:
-    """Shared state, JSON-RPC dispatch, and tool execution for colab-mcp."""
+    """Shared state, JSON-RPC dispatch, and tools for laughing-octo-spork."""
 
     def __init__(
         self,
@@ -256,7 +256,7 @@ class BrokerApp:
             self.audit.write_event(record)
         except AuditWriteError as exc:
             sys.stderr.write(
-                f"colab-mcp audit preflight error ({tool}): {exc}\n"
+                f"laughing-octo-spork audit preflight error ({tool}): {exc}\n"
             )
             if tool in FAIL_CLOSED_TOOLS:
                 raise BrokerError(
@@ -271,7 +271,7 @@ class BrokerApp:
             return False
         except AuditWriteError as exc:
             sys.stderr.write(
-                f"colab-mcp audit complete error ({tool}): {exc}\n"
+                f"laughing-octo-spork audit complete error ({tool}): {exc}\n"
             )
             return True
 
@@ -370,7 +370,7 @@ class BrokerApp:
                     "result": {
                         "protocolVersion": PROTOCOL_VERSION,
                         "serverInfo": {
-                            "name": "colab-mcp",
+                            "name": "laughing-octo-spork",
                             "version": __version__,
                         },
                         "capabilities": {"tools": {}},

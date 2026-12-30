@@ -1,4 +1,4 @@
-"""HTTP/1.1 Streamable MCP server shell for colab-mcp."""
+"""HTTP/1.1 Streamable MCP server shell for laughing-octo-spork."""
 
 from __future__ import annotations
 
@@ -133,7 +133,7 @@ class BoundedThreadingHTTPServer(http.server.HTTPServer):
         self._workers = [
             threading.Thread(
                 target=self._worker_loop,
-                name=f"colab-mcp-worker-{i}",
+                name=f"laughing-octo-spork-worker-{i}",
                 daemon=True,
             )
             for i in range(max_workers)
@@ -227,7 +227,7 @@ class BoundedThreadingHTTPServer(http.server.HTTPServer):
             if exc is not None
             else "unknown error"
         )
-        sys.stderr.write(f"colab-mcp request error: {summary}\n")
+        sys.stderr.write(f"laughing-octo-spork request error: {summary}\n")
 
     def shutdown(self) -> None:
         with self._active_lock:
@@ -502,7 +502,7 @@ def main() -> int:
     try:
         cfg = load_config()
     except ConfigError as exc:
-        sys.stderr.write(f"colab-mcp config error: {exc}\n")
+        sys.stderr.write(f"laughing-octo-spork config error: {exc}\n")
         return 1
 
     app = BrokerApp(cfg)
@@ -512,7 +512,7 @@ def main() -> int:
         )
     except OSError as exc:
         sys.stderr.write(
-            f"colab-mcp bind error ({cfg.host}:{cfg.port}): {exc}\n"
+            f"laughing-octo-spork bind error ({cfg.host}:{cfg.port}): {exc}\n"
         )
         return 1
 

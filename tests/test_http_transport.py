@@ -1,4 +1,4 @@
-"""Unit tests for colab_mcp.http_transport."""
+"""Unit tests for laughing_octo_spork.http_transport."""
 
 from __future__ import annotations
 
@@ -9,8 +9,8 @@ import threading
 import unittest
 from unittest import mock
 
-from colab_mcp import http_transport
-from colab_mcp.config import BrokerError
+from laughing_octo_spork import http_transport
+from laughing_octo_spork.config import BrokerError
 
 
 class TestHttpTransport(unittest.TestCase):
@@ -24,7 +24,7 @@ class TestHttpTransport(unittest.TestCase):
     def test_default_ssl_context_cached_repeated_and_concurrent(self) -> None:
         real_ctx = ssl.create_default_context()
         with mock.patch(
-            "colab_mcp.http_transport.ssl.create_default_context",
+            "laughing_octo_spork.http_transport.ssl.create_default_context",
             return_value=real_ctx,
         ) as create_mock:
             contexts: list[ssl.SSLContext] = []

@@ -1,4 +1,4 @@
-"""Unit tests for colab_mcp.adc_auth."""
+"""Unit tests for laughing_octo_spork.adc_auth."""
 
 from __future__ import annotations
 
@@ -13,10 +13,10 @@ import warnings
 from typing import Any
 from unittest import mock
 
-from colab_mcp.adc_auth import MAX_TOKEN_RESPONSE_BYTES, AdcTokenCache
-from colab_mcp.config import BrokerError, ColabAdcConfig
-from colab_mcp.scrub import SecretScrubber
-from colab_mcp.upstream_colab import UpstreamColabClient
+from laughing_octo_spork.adc_auth import MAX_TOKEN_RESPONSE_BYTES, AdcTokenCache
+from laughing_octo_spork.config import BrokerError, ColabAdcConfig
+from laughing_octo_spork.scrub import SecretScrubber
+from laughing_octo_spork.upstream_colab import UpstreamColabClient
 from tests.helpers import FakeUpstreamServer
 
 
@@ -252,9 +252,11 @@ class TestAdcAuth(unittest.TestCase):
             client.close()
             with (
                 mock.patch(
-                    "colab_mcp.upstream_colab.open_connection"
+                    "laughing_octo_spork.upstream_colab.open_connection"
                 ) as open_up,
-                mock.patch("colab_mcp.adc_auth.open_connection") as open_auth,
+                mock.patch(
+                    "laughing_octo_spork.adc_auth.open_connection"
+                ) as open_auth,
             ):
                 with self.assertRaises(BrokerError) as acq_ctx:
                     client._acquire_conn()
@@ -353,7 +355,7 @@ class TestAdcAuth(unittest.TestCase):
             fake_conn = mock.MagicMock()
             fake_conn.request.side_effect = exc
             with mock.patch(
-                "colab_mcp.adc_auth.open_connection",
+                "laughing_octo_spork.adc_auth.open_connection",
                 return_value=(fake_conn, "/token"),
             ):
                 with self.assertRaises(BrokerError) as ctx:

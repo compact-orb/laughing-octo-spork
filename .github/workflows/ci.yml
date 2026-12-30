@@ -96,26 +96,27 @@ jobs:
           "${venv_dir}/bin/python" -m pip install \
             --disable-pip-version-check \
             --no-cache-dir \
-            "${RUNNER_TEMP}/dist"/colab_mcp-*.whl
+            "${RUNNER_TEMP}/dist"/laughing_octo_spork-*.whl
 
-      - name: Smoke-Test colab-mcp Console Script
+      - name: Smoke-Test laughing-octo-spork Console Script
         run: |
           set +e
           stderr="$(
             env \
-              --unset=COLAB_MCP_CREDENTIALS_DIR \
+              --unset=LAUGHING_OCTO_SPORK_CREDENTIALS_DIR \
               --unset=CREDENTIALS_DIRECTORY \
-              "${RUNNER_TEMP}/test-venv/bin/colab-mcp" 2>&1 >/dev/null
+              "${RUNNER_TEMP}/test-venv/bin/laughing-octo-spork" \
+              2>&1 >/dev/null
           )"
           status=$?
           set -e
           if [[ "${status}" -ne 1 ]]; then
-            echo "Expected colab-mcp exit status 1, got ${status}" >&2
+            echo "Expected exit status 1, got ${status}" >&2
             echo "${stderr}" >&2
             exit 1
           fi
-          if [[ "${stderr}" != *"colab-mcp config error:"* ]]; then
-            echo "Expected colab-mcp config error on stderr, got:" >&2
+          if [[ "${stderr}" != *"laughing-octo-spork config error:"* ]]; then
+            echo "Expected config error on stderr, got:" >&2
             echo "${stderr}" >&2
             exit 1
           fi

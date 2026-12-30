@@ -1,38 +1,31 @@
-# EGM Blueprint: colab-mcp
-
-Authoritative design spec:
-[docs/designs/colab-broker-mcp.md](docs/designs/colab-broker-mcp.md).
-Decision record and brainstorm brief:
-[concepts_brief.md](concepts_brief.md).
+# EGM Blueprint: laughing-octo-spork
 
 ## Architecture
 
 ```text
-gemini.google.com
-  -> NGINX (proxy_buffering off, 660s timeouts, X-Request-ID)
-  -> mcp-auth-proxy@colab-mcp (127.0.0.1:8004 -> 127.0.0.1:8003)
-  -> colab-mcp (127.0.0.1:8003, DynamicUser, LoadCredential)
+MCP Client
+  -> [TLS + Authenticating Reverse Proxy]
+     (response buffering off, read/send timeout >= 720s, ~1 MiB body limit)
+  -> laughing-octo-spork (127.0.0.1:8003)
        |-- https://colaboratory.googleapis.com/mcp (10 passthrough tools)
-       |-- Colab Contents API (content/.colab-broker/{gcp,github}-token)
+       |-- Colab Contents API (content/.laughing-octo-spork/{gcp,github}-token)
        |-- oauth2.googleapis.com (1h Compute Engine token mint)
        |-- api.github.com (1h GitHub App installation token mint)
        |-- https://{region}-s3.storage.bunnycdn.com (SigV4 presign + list)
-       `-- /var/lib/colab-mcp/audit.jsonl (append-only, 5x10 MiB)
+       `-- <state_dir>/audit.jsonl (append-only, 5x10 MiB)
 ```
-
-`mail-mcp` stays untouched on legacy `mcp-auth-proxy.service` (`8002` ->
-`8001`).
 
 ## Trust Boundaries
 
-- Host (`oci-instance-1`, Gentoo): holds long-lived keys in `/etc/colab-mcp/`
-  (`root:root`, `0700` dir, `0600` files) passed via systemd
-  `LoadCredential=colab-mcp:/etc/colab-mcp`.
+- Host running `laughing-octo-spork`: holds long-lived keys in
+  `LAUGHING_OCTO_SPORK_CREDENTIALS_DIR` (`0700` dir, `0600` regular files; or
+  `$CREDENTIALS_DIRECTORY/laughing-octo-spork` when run under systemd
+  `LoadCredential=`).
 - Colab runtime (untrusted): receives only 1-hour scoped tokens written via
-  Contents API (`0o644`) and short-lived presigned S3 URLs. No `rclone`, no
-  Drive FUSE, no Vaultwarden keys, no S3 secret keys.
-- `gemini.google.com` client: authenticated by `mcp-auth-proxy@colab-mcp`; sees
-  metadata summaries and `read_audit_log`, never raw credentials.
+  Contents API (`0o644`) and short-lived presigned S3 URLs. No S3 secret keys
+  or long-lived credentials ever enter Colab.
+- MCP client: authenticated by the operator's reverse proxy; sees metadata
+  summaries and `read_audit_log`, never raw credentials.
 
 ## Credential Contract
 

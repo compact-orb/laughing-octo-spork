@@ -21,7 +21,7 @@ from ._common import (
 )
 
 GCP_COMPUTE_SCOPE = "https://www.googleapis.com/auth/compute"
-GCP_TOKEN_VM_PATH = "/content/.colab-broker/gcp-token"
+GCP_TOKEN_VM_PATH = "/content/.laughing-octo-spork/gcp-token"
 
 __all__ = [
     "CONNECT_TIMEOUT_S",

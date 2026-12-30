@@ -1,4 +1,4 @@
-"""Shared offline test fixtures for colab-mcp."""
+"""Shared offline test fixtures for laughing-octo-spork."""
 
 from __future__ import annotations
 

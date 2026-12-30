@@ -139,8 +139,8 @@ def _load_colab_adc(path: str) -> ColabAdcConfig:
     if not os.path.isfile(path):
         raise ConfigError(
             f"missing required credential file {fname} in {creds_dir}; "
-            "provide ADC JSON via COLAB_MCP_CREDENTIALS_DIR or systemd "
-            "LoadCredential"
+            "provide ADC JSON via LAUGHING_OCTO_SPORK_CREDENTIALS_DIR or "
+            "systemd LoadCredential"
         )
     data = _read_json(path)
     if data.get("type") != "authorized_user":
@@ -226,38 +226,42 @@ def _load_bunny_s3(path: str) -> BunnyS3Config | None:
 def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
     """Load and validate broker configuration from environment variables."""
     environ = os.environ if env is None else env
-    host = environ.get("COLAB_MCP_HOST", "127.0.0.1").strip() or "127.0.0.1"
-    raw_port = environ.get("COLAB_MCP_PORT", "8003").strip()
+    host = (
+        environ.get("LAUGHING_OCTO_SPORK_HOST", "127.0.0.1").strip()
+        or "127.0.0.1"
+    )
+    raw_port = environ.get("LAUGHING_OCTO_SPORK_PORT", "8003").strip()
     try:
         port = int(raw_port)
     except ValueError as exc:
         raise ConfigError(
-            f"invalid COLAB_MCP_PORT '{raw_port}': "
+            f"invalid LAUGHING_OCTO_SPORK_PORT '{raw_port}': "
             "must be an integer in 1..65535"
         ) from exc
     if not (1 <= port <= 65535):
         raise ConfigError(
-            f"COLAB_MCP_PORT out of range ({port}): must be 1..65535"
+            f"LAUGHING_OCTO_SPORK_PORT out of range ({port}): must be 1..65535"
         )
 
-    creds_dir = environ.get("COLAB_MCP_CREDENTIALS_DIR", "").strip()
+    creds_dir = environ.get("LAUGHING_OCTO_SPORK_CREDENTIALS_DIR", "").strip()
     if not creds_dir:
         sys_creds = environ.get("CREDENTIALS_DIRECTORY", "").strip()
         if sys_creds:
-            # Matches systemd LoadCredential=colab-mcp:/etc/colab-mcp layout.
-            creds_dir = os.path.join(sys_creds, "colab-mcp")
+            # Matches LoadCredential=laughing-octo-spork:<dir> layout.
+            creds_dir = os.path.join(sys_creds, "laughing-octo-spork")
     if not creds_dir:
         raise ConfigError(
-            "COLAB_MCP_CREDENTIALS_DIR or systemd CREDENTIALS_DIRECTORY "
-            "(via LoadCredential) must be set"
+            "LAUGHING_OCTO_SPORK_CREDENTIALS_DIR or systemd "
+            "CREDENTIALS_DIRECTORY (via LoadCredential) must be set"
         )
 
-    state_dir = environ.get("COLAB_MCP_STATE_DIR", "").strip()
+    state_dir = environ.get("LAUGHING_OCTO_SPORK_STATE_DIR", "").strip()
     if not state_dir:
         state_dir = environ.get("STATE_DIRECTORY", "").strip()
     if not state_dir:
         raise ConfigError(
-            "COLAB_MCP_STATE_DIR or systemd STATE_DIRECTORY must be set"
+            "LAUGHING_OCTO_SPORK_STATE_DIR or systemd STATE_DIRECTORY "
+            "must be set"
         )
 
     return AppConfig(

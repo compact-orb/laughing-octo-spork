@@ -75,7 +75,7 @@ def _write_runtime_token(
     minted: dict[str, Any],
     token_filename: str,
 ) -> bool:
-    """Write a minted token into /content/.colab-broker/<token_filename>."""
+    """Write a minted token into /content/.laughing-octo-spork/<name>."""
     rel_path = f"{contents_api.CONTENT_PREFIX}/{token_filename}"
     try:
         return ctx.providers.contents_ensure_dir_and_put_file(
@@ -99,7 +99,8 @@ def _precheck_gcp(cfg: AppConfig, _args: dict[str, Any]) -> None:
         raise BrokerError(
             "auth_error",
             "provider gcp is unconfigured on host: add gcp_sa.json to "
-            "COLAB_MCP_CREDENTIALS_DIR and restart colab-mcp",
+            "LAUGHING_OCTO_SPORK_CREDENTIALS_DIR and restart "
+            "laughing-octo-spork",
         )
 
 
@@ -108,8 +109,8 @@ def _precheck_github(cfg: AppConfig, args: dict[str, Any]) -> None:
         raise BrokerError(
             "auth_error",
             "provider github is unconfigured on host: add github_app.json "
-            "and github_app.pem to COLAB_MCP_CREDENTIALS_DIR and restart "
-            "colab-mcp",
+            "and github_app.pem to LAUGHING_OCTO_SPORK_CREDENTIALS_DIR and "
+            "restart laughing-octo-spork",
         )
     github.validate_permissions(args.get("permissions"))
 
@@ -119,7 +120,8 @@ def _precheck_s3_list(cfg: AppConfig, _args: dict[str, Any]) -> None:
         raise BrokerError(
             "auth_error",
             "provider bunny_s3 is unconfigured on host: add bunny_s3.json to "
-            "COLAB_MCP_CREDENTIALS_DIR and restart colab-mcp",
+            "LAUGHING_OCTO_SPORK_CREDENTIALS_DIR and restart "
+            "laughing-octo-spork",
         )
 
 
@@ -371,10 +373,11 @@ CUSTOM_TOOL_SPECS: tuple[ToolSpec, ...] = (
         name="inject_gcp_token",
         description=(
             "Mint a 1-hour Compute Engine OAuth2 token for the sandbox GCP "
-            "project and write it to /content/.colab-broker/gcp-token. Raw "
-            "tokens are never returned to callers. Contents API writes files "
-            "with mode 0o644; callers may pre-create /content/.colab-broker "
-            "with mode 0700 beforehand."
+            "project and write it to "
+            "/content/.laughing-octo-spork/gcp-token. Raw tokens are never "
+            "returned to callers. Contents API writes files with mode 0o644; "
+            "callers may pre-create /content/.laughing-octo-spork with mode "
+            "0700 beforehand."
         ),
         input_schema={
             "type": "object",
@@ -402,10 +405,10 @@ CUSTOM_TOOL_SPECS: tuple[ToolSpec, ...] = (
         name="inject_github_token",
         description=(
             "Mint a 1-hour GitHub App installation token and write it to "
-            "/content/.colab-broker/github-token. Raw tokens are never "
+            "/content/.laughing-octo-spork/github-token. Raw tokens are never "
             "returned to callers. Contents API writes files with mode 0o644; "
-            "callers may pre-create /content/.colab-broker with mode 0700 "
-            "beforehand."
+            "callers may pre-create /content/.laughing-octo-spork with mode "
+            "0700 beforehand."
         ),
         input_schema={
             "type": "object",

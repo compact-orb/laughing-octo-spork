@@ -1,4 +1,4 @@
-"""Unit tests for colab_mcp.scrub and colab_mcp.audit."""
+"""Unit tests for laughing_octo_spork.scrub and laughing_octo_spork.audit."""
 
 from __future__ import annotations
 
@@ -15,8 +15,8 @@ import urllib.parse
 from typing import Any
 from unittest import mock
 
-from colab_mcp import audit_reader
-from colab_mcp.audit import (
+from laughing_octo_spork import audit_reader
+from laughing_octo_spork.audit import (
     AuditLogger,
     AuditWriteError,
     InvalidCursorError,
@@ -25,10 +25,10 @@ from colab_mcp.audit import (
     _decode_cursor,
     _encode_cursor,
 )
-from colab_mcp.config import AppConfig, ColabAdcConfig
-from colab_mcp.dispatch import BrokerApp
-from colab_mcp.scrub import _CI_CUE_CHUNK_CHARS, SecretScrubber
-from colab_mcp.sse import process_sse_frame
+from laughing_octo_spork.config import AppConfig, ColabAdcConfig
+from laughing_octo_spork.dispatch import BrokerApp
+from laughing_octo_spork.scrub import _CI_CUE_CHUNK_CHARS, SecretScrubber
+from laughing_octo_spork.sse import process_sse_frame
 
 
 class TestScrubAndAudit(unittest.TestCase):
@@ -691,7 +691,7 @@ class TestScrubAndAudit(unittest.TestCase):
             t_past = dt.datetime(
                 2025, 1, 1, 0, 0, 0, tzinfo=dt.timezone.utc
             )
-            with mock.patch("colab_mcp.audit.dt.datetime") as mock_dt:
+            with mock.patch("laughing_octo_spork.audit.dt.datetime") as mock_dt:
                 mock_dt.now.side_effect = [t_future, t_past, t_past]
                 mock_dt.fromisoformat.side_effect = real_fromisoformat
                 audit.write_event(
@@ -715,7 +715,9 @@ class TestScrubAndAudit(unittest.TestCase):
             # New AuditLogger instance seeds _last_ts from tail of audit.jsonl.
             restarted = AuditLogger(self._tmp.name, self.scrubber)
             try:
-                with mock.patch("colab_mcp.audit.dt.datetime") as mock_dt:
+                with mock.patch(
+                    "laughing_octo_spork.audit.dt.datetime"
+                ) as mock_dt:
                     mock_dt.now.return_value = t_past
                     mock_dt.fromisoformat.side_effect = real_fromisoformat
                     restarted.write_event(
@@ -1242,7 +1244,10 @@ class TestScrubAndAudit(unittest.TestCase):
             audit.close()
 
     def test_bounded_cascade_extra_keys_and_reader_error_paths(self) -> None:
-        from colab_mcp.audit import _serialize_bounded, utc_now_rfc3339
+        from laughing_octo_spork.audit import (
+            _serialize_bounded,
+            utc_now_rfc3339,
+        )
 
         self.assertTrue(utc_now_rfc3339().endswith("Z"))
 

@@ -6,6 +6,7 @@ import json
 import time
 from typing import Any
 
+from .. import __version__
 from ..config import BrokerError, GitHubAppConfig
 from ..scrub import SecretScrubber
 from ._common import (
@@ -18,9 +19,9 @@ from ._common import (
     token_fingerprint,
 )
 
-GITHUB_TOKEN_VM_PATH = "/content/.colab-broker/github-token"
+GITHUB_TOKEN_VM_PATH = "/content/.laughing-octo-spork/github-token"
 GITHUB_API_VERSION = "2022-11-28"
-USER_AGENT = "colab-mcp/0.1.0"
+USER_AGENT = f"laughing-octo-spork/{__version__}"
 # Strict four-key allowlist prevents minting admin, secrets, or actions tokens.
 ALLOWED_PERMISSIONS: dict[str, frozenset[str]] = {
     "metadata": frozenset({"read"}),

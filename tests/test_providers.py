@@ -1,4 +1,4 @@
-"""Unit tests for colab_mcp.providers (gcp, github, bunny_s3)."""
+"""Unit tests for laughing_octo_spork.providers (gcp, github, bunny_s3)."""
 
 from __future__ import annotations
 
@@ -18,16 +18,16 @@ from unittest import mock
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
-from colab_mcp.config import (
+from laughing_octo_spork.config import (
     BrokerError,
     BunnyS3Config,
     GcpSaConfig,
     GitHubAppConfig,
     _validate_rsa_pem,
 )
-from colab_mcp.http_transport import HttpConnectionPool
-from colab_mcp.providers import _common, bunny_s3, gcp, github
-from colab_mcp.scrub import SecretScrubber
+from laughing_octo_spork.http_transport import HttpConnectionPool
+from laughing_octo_spork.providers import _common, bunny_s3, gcp, github
+from laughing_octo_spork.scrub import SecretScrubber
 from tests.helpers import FakeUpstreamServer, cached_rsa_keypair_pem
 
 
@@ -100,7 +100,7 @@ class TestProviders(unittest.TestCase):
             self.assertTrue(res["token_fingerprint"].startswith("sha256:"))
             self.assertEqual(
                 res["env"]["CLOUDSDK_AUTH_ACCESS_TOKEN_FILE"],
-                "/content/.colab-broker/gcp-token",
+                "/content/.laughing-octo-spork/gcp-token",
             )
             body = urllib.parse.parse_qs(srv.requests[0][3].decode("utf-8"))
             self.assertEqual(
@@ -123,7 +123,7 @@ class TestProviders(unittest.TestCase):
             "timeout gcp-secret-leak"
         )
         with mock.patch(
-            "colab_mcp.providers._common.open_connection",
+            "laughing_octo_spork.providers._common.open_connection",
             return_value=(fake_conn, "/token"),
         ):
             with self.assertRaises(BrokerError) as t_ctx:
@@ -135,7 +135,7 @@ class TestProviders(unittest.TestCase):
 
         fake_conn.getresponse.side_effect = OSError("conn reset")
         with mock.patch(
-            "colab_mcp.providers._common.open_connection",
+            "laughing_octo_spork.providers._common.open_connection",
             return_value=(fake_conn, "/token"),
         ):
             with self.assertRaises(BrokerError) as n_ctx:
@@ -240,7 +240,9 @@ class TestProviders(unittest.TestCase):
             )
             self.assertEqual(res["token"], "ghs_testtok123")
             self.assertIn("GH_TOKEN", res["setup"])
-            self.assertIn("/content/.colab-broker/github-token", res["setup"])
+            self.assertIn(
+                "/content/.laughing-octo-spork/github-token", res["setup"]
+            )
             hdrs = srv.requests[0][2]
             self.assertEqual(hdrs["user-agent"], github.USER_AGENT)
             self.assertEqual(
@@ -264,7 +266,7 @@ class TestProviders(unittest.TestCase):
             "timeout gh-secret-leak"
         )
         with mock.patch(
-            "colab_mcp.providers._common.open_connection",
+            "laughing_octo_spork.providers._common.open_connection",
             return_value=(fake_conn, "/app/installations/67890/access_tokens"),
         ):
             with self.assertRaises(BrokerError) as t_ctx:
@@ -274,7 +276,7 @@ class TestProviders(unittest.TestCase):
 
         fake_conn.getresponse.side_effect = OSError("net down")
         with mock.patch(
-            "colab_mcp.providers._common.open_connection",
+            "laughing_octo_spork.providers._common.open_connection",
             return_value=(fake_conn, "/app/installations/67890/access_tokens"),
         ):
             with self.assertRaises(BrokerError) as n_ctx:
@@ -433,7 +435,7 @@ class TestProviders(unittest.TestCase):
             "s3 timeout s3-secret-leak"
         )
         with mock.patch(
-            "colab_mcp.providers._common.open_connection",
+            "laughing_octo_spork.providers._common.open_connection",
             return_value=(fake_conn, "/my-zone?list-type=2&max-keys=50"),
         ):
             with self.assertRaises(BrokerError) as t_ctx:
@@ -445,7 +447,7 @@ class TestProviders(unittest.TestCase):
 
         fake_conn.getresponse.side_effect = OSError("s3 net error")
         with mock.patch(
-            "colab_mcp.providers._common.open_connection",
+            "laughing_octo_spork.providers._common.open_connection",
             return_value=(fake_conn, "/my-zone?list-type=2&max-keys=50"),
         ):
             with self.assertRaises(BrokerError) as n_ctx:
@@ -502,7 +504,7 @@ class TestProviders(unittest.TestCase):
     def test_rsa_key_caching_preparsed_and_error_wrapping(self) -> None:
         _common._load_rsa_private_key_cached.cache_clear()
         with mock.patch(
-            "colab_mcp.providers._common.load_pem_private_key",
+            "laughing_octo_spork.providers._common.load_pem_private_key",
             wraps=serialization.load_pem_private_key,
         ) as load_spy:
             key = _validate_rsa_pem(self.priv_pem, "test.pem")
@@ -646,7 +648,7 @@ class TestProviders(unittest.TestCase):
         self.assertEqual(e_prio.error_class, "policy_rejected")
 
     def test_provider_http_request_enforces_max_response_bytes(self) -> None:
-        from colab_mcp.providers._common import http_request
+        from laughing_octo_spork.providers._common import http_request
 
         with FakeUpstreamServer() as srv:
             srv.add_raw_route("GET", "/big", 200, b"x" * 512)
@@ -774,7 +776,7 @@ class TestProviders(unittest.TestCase):
         fresh_get.getresponse.return_value = fresh_resp
         _common._PROVIDER_POOL.release(key, stale_get, True)
         with mock.patch(
-            "colab_mcp.providers._common.open_connection",
+            "laughing_octo_spork.providers._common.open_connection",
             return_value=(fresh_get, "/p"),
         ) as open_spy:
             st, data = _common.http_request(
@@ -793,7 +795,7 @@ class TestProviders(unittest.TestCase):
         stale_pre.request.side_effect = BrokenPipeError("pre-write")
         _common._PROVIDER_POOL.release(key, stale_pre, True)
         with mock.patch(
-            "colab_mcp.providers._common.open_connection",
+            "laughing_octo_spork.providers._common.open_connection",
             return_value=(fresh_get, "/p"),
         ) as open_spy2:
             st, data = _common.http_request(
@@ -815,7 +817,7 @@ class TestProviders(unittest.TestCase):
         )
         _common._PROVIDER_POOL.release(key, stale_post, True)
         with mock.patch(
-            "colab_mcp.providers._common.open_connection"
+            "laughing_octo_spork.providers._common.open_connection"
         ) as open_spy3:
             with self.assertRaises(BrokerError) as err_ctx:
                 _common.http_request(
@@ -866,7 +868,7 @@ class TestProviders(unittest.TestCase):
             self.assertEqual(len(_common._PROVIDER_POOL._hosts), 0)
 
     def test_shared_http_status_classifier_and_scrub_error_body(self) -> None:
-        from colab_mcp.http_transport import (
+        from laughing_octo_spork.http_transport import (
             classify_http_status,
             map_http_error,
             scrub_error_body,

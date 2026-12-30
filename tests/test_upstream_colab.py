@@ -1,4 +1,4 @@
-"""Unit tests for colab_mcp.upstream_colab and http_transport."""
+"""Unit tests for laughing_octo_spork.upstream_colab and http_transport."""
 
 from __future__ import annotations
 
@@ -11,11 +11,11 @@ import time
 import unittest
 from unittest import mock
 
-from colab_mcp.config import BrokerError, ColabAdcConfig
-from colab_mcp.http_transport import ChunkedDecoder
-from colab_mcp.scrub import SecretScrubber
-from colab_mcp.sse import SseFrameBuffer, process_sse_frame
-from colab_mcp.upstream_colab import (
+from laughing_octo_spork.config import BrokerError, ColabAdcConfig
+from laughing_octo_spork.http_transport import ChunkedDecoder
+from laughing_octo_spork.scrub import SecretScrubber
+from laughing_octo_spork.sse import SseFrameBuffer, process_sse_frame
+from laughing_octo_spork.upstream_colab import (
     UPSTREAM_CONNECT_TIMEOUT_S,
     UpstreamColabClient,
 )
@@ -279,7 +279,7 @@ class TestUpstreamColab(unittest.TestCase):
                     "timed out colab-secret-tok"
                 )
                 with mock.patch(
-                    "colab_mcp.upstream_colab.open_connection",
+                    "laughing_octo_spork.upstream_colab.open_connection",
                     return_value=(fake_conn, "/mcp"),
                 ):
                     with self.assertRaises(BrokerError) as to_ctx:
@@ -472,7 +472,7 @@ class TestUpstreamColab(unittest.TestCase):
                 side_effect=["ya29.old", "ya29.new"],
             ),
             mock.patch(
-                "colab_mcp.upstream_colab.open_connection",
+                "laughing_octo_spork.upstream_colab.open_connection",
                 side_effect=[(conn1, "/mcp"), (conn2, "/mcp")],
             ),
         ):
@@ -589,7 +589,7 @@ class TestUpstreamColab(unittest.TestCase):
         now[0] = 200.0
         fresh_conn = mock.MagicMock()
         with mock.patch(
-            "colab_mcp.upstream_colab.open_connection",
+            "laughing_octo_spork.upstream_colab.open_connection",
             return_value=(fresh_conn, "/mcp"),
         ):
             acquired, _, reused = client._acquire_conn()
@@ -613,7 +613,7 @@ class TestUpstreamColab(unittest.TestCase):
         ok_conn.getresponse.return_value = ok_resp
         client._release_conn(stale_pre, reusable=True)
         with mock.patch(
-            "colab_mcp.upstream_colab.open_connection",
+            "laughing_octo_spork.upstream_colab.open_connection",
             return_value=(ok_conn, "/mcp"),
         ):
             st, _, _, _, _ = client.forward_jsonrpc(
@@ -635,7 +635,7 @@ class TestUpstreamColab(unittest.TestCase):
         )
         client._release_conn(stale_ro, reusable=True)
         with mock.patch(
-            "colab_mcp.upstream_colab.open_connection",
+            "laughing_octo_spork.upstream_colab.open_connection",
             return_value=(ok_conn, "/mcp"),
         ):
             st2, _, _, _, _ = client.forward_jsonrpc(
@@ -651,7 +651,7 @@ class TestUpstreamColab(unittest.TestCase):
         )
         client._release_conn(stale_mut, reusable=True)
         with mock.patch(
-            "colab_mcp.upstream_colab.open_connection",
+            "laughing_octo_spork.upstream_colab.open_connection",
             return_value=(ok_conn, "/mcp"),
         ) as open_mock:
             with self.assertRaises(BrokerError) as ctx:
@@ -688,7 +688,7 @@ class TestUpstreamColab(unittest.TestCase):
             )
             try:
                 with mock.patch(
-                    "colab_mcp.upstream_colab.MAX_RESPONSE_BYTES", 128
+                    "laughing_octo_spork.upstream_colab.MAX_RESPONSE_BYTES", 128
                 ):
                     with self.assertRaises(BrokerError) as ctx:
                         client.forward_jsonrpc(
@@ -711,11 +711,11 @@ class TestUpstreamColab(unittest.TestCase):
 
                 srv.add_route("POST", "/mcp", _big_sse)
                 with mock.patch(
-                    "colab_mcp.sse.MAX_SSE_FRAME_BYTES", 128
+                    "laughing_octo_spork.sse.MAX_SSE_FRAME_BYTES", 128
                 ):
                     orig_cls = SseFrameBuffer
                     with mock.patch(
-                        "colab_mcp.sse_relay.SseFrameBuffer",
+                        "laughing_octo_spork.sse_relay.SseFrameBuffer",
                         side_effect=lambda: orig_cls(max_frame_bytes=128),
                     ):
                         with self.assertRaises(BrokerError) as s_ctx:
@@ -917,7 +917,7 @@ class TestUpstreamColab(unittest.TestCase):
         fresh_conn.getresponse.return_value = ok_resp
 
         with mock.patch(
-            "colab_mcp.upstream_colab.open_connection",
+            "laughing_octo_spork.upstream_colab.open_connection",
             return_value=(fresh_conn, "/mcp"),
         ) as open_spy:
             st, _, _, _, _ = client.forward_jsonrpc(
@@ -957,7 +957,7 @@ class TestUpstreamColab(unittest.TestCase):
         bad_conn = mock.MagicMock()
         bad_conn.connect.side_effect = TimeoutError("connect timed out")
         with mock.patch(
-            "colab_mcp.upstream_colab.open_connection",
+            "laughing_octo_spork.upstream_colab.open_connection",
             return_value=(bad_conn, "/mcp"),
         ):
             with self.assertRaises(BrokerError) as err_ctx:

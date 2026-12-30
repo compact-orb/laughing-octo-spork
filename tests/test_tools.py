@@ -1,4 +1,4 @@
-"""Unit tests for concurrent token injection in colab_mcp.tools."""
+"""Unit tests for concurrent token injection in laughing_octo_spork.tools."""
 
 from __future__ import annotations
 
@@ -9,18 +9,18 @@ import unittest
 from typing import Any
 from unittest import mock
 
-from colab_mcp.audit import AuditLogger
-from colab_mcp.config import (
+from laughing_octo_spork.audit import AuditLogger
+from laughing_octo_spork.config import (
     AppConfig,
     BrokerError,
     ColabAdcConfig,
     GcpSaConfig,
     GitHubAppConfig,
 )
-from colab_mcp.dispatch import CONTROL_CONCURRENCY
-from colab_mcp.providers import github
-from colab_mcp.scrub import SecretScrubber
-from colab_mcp.tools import (
+from laughing_octo_spork.dispatch import CONTROL_CONCURRENCY
+from laughing_octo_spork.providers import github
+from laughing_octo_spork.scrub import SecretScrubber
+from laughing_octo_spork.tools import (
     ProviderAdapters,
     ToolContext,
     _run_inject_gcp_token,
@@ -323,7 +323,7 @@ class TestConcurrentTokenInjection(unittest.TestCase):
     def test_close_token_inject_executor_non_blocking_with_stalled_worker(
         self,
     ) -> None:
-        from colab_mcp import tools as tools_mod
+        from laughing_octo_spork import tools as tools_mod
 
         started = threading.Event()
         release = threading.Event()

@@ -1,4 +1,4 @@
-"""Unit tests for colab_mcp.contents_api."""
+"""Unit tests for laughing_octo_spork.contents_api."""
 
 from __future__ import annotations
 
@@ -11,10 +11,10 @@ import time
 import unittest
 from unittest import mock
 
-from colab_mcp import contents_api
-from colab_mcp.config import BrokerError
-from colab_mcp.http_transport import open_host_connection
-from colab_mcp.scrub import SecretScrubber
+from laughing_octo_spork import contents_api
+from laughing_octo_spork.config import BrokerError
+from laughing_octo_spork.http_transport import open_host_connection
+from laughing_octo_spork.scrub import SecretScrubber
 from tests.helpers import FakeUpstreamServer
 
 
@@ -27,16 +27,16 @@ class TestContentsApi(unittest.TestCase):
         sc = SecretScrubber()
         with FakeUpstreamServer() as srv:
             srv.add_json_route(
-                "PUT", "/api/contents/content/.colab-broker", 201, {}
+                "PUT", "/api/contents/content/.laughing-octo-spork", 201, {}
             )
             contents_api.ensure_dir(
-                srv.url, "ptok-1", "content/.colab-broker", sc
+                srv.url, "ptok-1", "content/.laughing-octo-spork", sc
             )
             srv.add_json_route(
-                "PUT", "/api/contents/content/.colab-broker", 409, {}
+                "PUT", "/api/contents/content/.laughing-octo-spork", 409, {}
             )
             contents_api.ensure_dir(
-                srv.url, "ptok-1", "content/.colab-broker", sc
+                srv.url, "ptok-1", "content/.laughing-octo-spork", sc
             )
             hdrs = srv.requests[0][2]
             body = json.loads(srv.requests[0][3].decode("utf-8"))
@@ -47,12 +47,15 @@ class TestContentsApi(unittest.TestCase):
         sc = SecretScrubber()
         with FakeUpstreamServer() as srv:
             srv.add_json_route(
-                "PUT", "/api/contents/content/.colab-broker/gcp-token", 201, {}
+                "PUT",
+                "/api/contents/content/.laughing-octo-spork/gcp-token",
+                201,
+                {},
             )
             verified = contents_api.put_file(
                 srv.url,
                 "proxy-secret-xyz",
-                "content/.colab-broker/gcp-token",
+                "content/.laughing-octo-spork/gcp-token",
                 "ya29.raw-token-value",
                 sc,
             )
@@ -73,7 +76,7 @@ class TestContentsApi(unittest.TestCase):
             ):
                 srv.add_json_route(
                     "PUT",
-                    "/api/contents/content/.colab-broker/github-token",
+                    "/api/contents/content/.laughing-octo-spork/github-token",
                     code,
                     {"secret": "ghs_leakme"},
                 )
@@ -81,7 +84,7 @@ class TestContentsApi(unittest.TestCase):
                     contents_api.put_file(
                         srv.url,
                         "proxy-secret-xyz",
-                        "content/.colab-broker/github-token",
+                        "content/.laughing-octo-spork/github-token",
                         "ghs_leakme",
                         sc,
                     )
@@ -98,7 +101,10 @@ class TestContentsApi(unittest.TestCase):
         sc.register_secret("super-secret-proxy-tok")
         with self.assertRaises(BrokerError) as s_ctx:
             contents_api.ensure_dir(
-                "ftp://example.invalid", "ptok", "content/.colab-broker", sc
+                "ftp://example.invalid",
+                "ptok",
+                "content/.laughing-octo-spork",
+                sc,
             )
         self.assertEqual(s_ctx.exception.error_class, "upstream_error")
 
@@ -108,14 +114,14 @@ class TestContentsApi(unittest.TestCase):
             "timed out with super-secret-proxy-tok"
         )
         with mock.patch(
-            "colab_mcp.contents_api.open_host_connection",
+            "laughing_octo_spork.contents_api.open_host_connection",
             return_value=fake_conn,
         ):
             with self.assertRaises(BrokerError) as t_ctx:
                 contents_api.ensure_dir(
                     "http://127.0.0.1:9999",
                     "super-secret-proxy-tok",
-                    "content/.colab-broker",
+                    "content/.laughing-octo-spork",
                     sc,
                 )
         self.assertEqual(t_ctx.exception.error_class, "upstream_timeout")
@@ -131,17 +137,20 @@ class TestContentsApi(unittest.TestCase):
         sc = SecretScrubber()
         with FakeUpstreamServer() as srv:
             srv.add_json_route(
-                "PUT", "/api/contents/content/.colab-broker/gcp-token", 201, {}
+                "PUT",
+                "/api/contents/content/.laughing-octo-spork/gcp-token",
+                201,
+                {},
             )
             with mock.patch(
-                "colab_mcp.contents_api.open_host_connection",
+                "laughing_octo_spork.contents_api.open_host_connection",
                 wraps=open_host_connection,
             ) as open_spy:
                 verified = contents_api.ensure_dir_and_put_file(
                     srv.url,
                     "ptok-warm",
-                    "content/.colab-broker",
-                    "content/.colab-broker/gcp-token",
+                    "content/.laughing-octo-spork",
+                    "content/.laughing-octo-spork/gcp-token",
                     "ya29.warm-tok",
                     sc,
                 )
@@ -150,7 +159,7 @@ class TestContentsApi(unittest.TestCase):
             self.assertEqual(len(srv.requests), 1)
             self.assertEqual(
                 srv.requests[0][1],
-                "/api/contents/content/.colab-broker/gcp-token",
+                "/api/contents/content/.laughing-octo-spork/gcp-token",
             )
 
     def test_ensure_dir_and_put_file_cold_404_reuses_connection(self) -> None:
@@ -185,21 +194,21 @@ class TestContentsApi(unittest.TestCase):
 
             srv.add_route(
                 "PUT",
-                "/api/contents/content/.colab-broker/gcp-token",
+                "/api/contents/content/.laughing-octo-spork/gcp-token",
                 _put_file,
             )
             srv.add_route(
-                "PUT", "/api/contents/content/.colab-broker", _put_dir
+                "PUT", "/api/contents/content/.laughing-octo-spork", _put_dir
             )
             with mock.patch(
-                "colab_mcp.contents_api.open_host_connection",
+                "laughing_octo_spork.contents_api.open_host_connection",
                 wraps=open_host_connection,
             ) as open_spy:
                 verified = contents_api.ensure_dir_and_put_file(
                     srv.url,
                     "ptok-cold",
-                    "content/.colab-broker",
-                    "content/.colab-broker/gcp-token",
+                    "content/.laughing-octo-spork",
+                    "content/.laughing-octo-spork/gcp-token",
                     "ya29.cold-tok",
                     sc,
                 )
@@ -240,21 +249,21 @@ class TestContentsApi(unittest.TestCase):
 
             srv.add_route(
                 "PUT",
-                "/api/contents/content/.colab-broker/github-token",
+                "/api/contents/content/.laughing-octo-spork/github-token",
                 _put_file,
             )
             srv.add_route(
-                "PUT", "/api/contents/content/.colab-broker", _put_dir
+                "PUT", "/api/contents/content/.laughing-octo-spork", _put_dir
             )
             with mock.patch(
-                "colab_mcp.contents_api.open_host_connection",
+                "laughing_octo_spork.contents_api.open_host_connection",
                 wraps=open_host_connection,
             ) as open_spy:
                 verified = contents_api.ensure_dir_and_put_file(
                     srv.url,
                     "ptok-close",
-                    "content/.colab-broker",
-                    "content/.colab-broker/github-token",
+                    "content/.laughing-octo-spork",
+                    "content/.laughing-octo-spork/github-token",
                     "ghs_tok_close",
                     sc,
                 )
@@ -276,14 +285,14 @@ class TestContentsApi(unittest.TestCase):
         ]
         c2.getresponse.side_effect = [r2, r3]
         with mock.patch(
-            "colab_mcp.contents_api.open_host_connection",
+            "laughing_octo_spork.contents_api.open_host_connection",
             side_effect=[c1, c2],
         ):
             verified2 = contents_api.ensure_dir_and_put_file(
                 "http://127.0.0.1:9999",
                 "ptok-reset",
-                "content/.colab-broker",
-                "content/.colab-broker/gcp-token",
+                "content/.laughing-octo-spork",
+                "content/.laughing-octo-spork/gcp-token",
                 "ya29.reset-tok",
                 sc,
             )
@@ -300,13 +309,13 @@ class TestContentsApi(unittest.TestCase):
         with FakeUpstreamServer() as srv:
             srv.add_json_route(
                 "PUT",
-                "/api/contents/content/.colab-broker/gcp-token",
+                "/api/contents/content/.laughing-octo-spork/gcp-token",
                 404,
                 {"err": "ya29.dead-secret"},
             )
             srv.add_json_route(
                 "PUT",
-                "/api/contents/content/.colab-broker",
+                "/api/contents/content/.laughing-octo-spork",
                 404,
                 {"err": "ptok-dead-secret"},
             )
@@ -314,8 +323,8 @@ class TestContentsApi(unittest.TestCase):
                 contents_api.ensure_dir_and_put_file(
                     srv.url,
                     "ptok-dead-secret",
-                    "content/.colab-broker",
-                    "content/.colab-broker/gcp-token",
+                    "content/.laughing-octo-spork",
+                    "content/.laughing-octo-spork/gcp-token",
                     "ya29.dead-secret",
                     sc,
                 )
@@ -339,15 +348,15 @@ class TestContentsApi(unittest.TestCase):
             "reset ptok-leak-1 ya29.tok-leak-1"
         )
         with mock.patch(
-            "colab_mcp.contents_api.open_host_connection",
+            "laughing_octo_spork.contents_api.open_host_connection",
             side_effect=[c1, c2],
         ):
             with self.assertRaises(BrokerError) as ctx1:
                 contents_api.ensure_dir_and_put_file(
                     "http://127.0.0.1:9999",
                     "ptok-leak-1",
-                    "content/.colab-broker",
-                    "content/.colab-broker/gcp-token",
+                    "content/.laughing-octo-spork",
+                    "content/.laughing-octo-spork/gcp-token",
                     "ya29.tok-leak-1",
                     sc,
                 )
@@ -371,15 +380,15 @@ class TestContentsApi(unittest.TestCase):
             "broken ptok-leak-2 ghs_tok-leak-2"
         )
         with mock.patch(
-            "colab_mcp.contents_api.open_host_connection",
+            "laughing_octo_spork.contents_api.open_host_connection",
             side_effect=[c3, c4],
         ):
             with self.assertRaises(BrokerError) as ctx2:
                 contents_api.ensure_dir_and_put_file(
                     "http://127.0.0.1:9999",
                     "ptok-leak-2",
-                    "content/.colab-broker",
-                    "content/.colab-broker/github-token",
+                    "content/.laughing-octo-spork",
+                    "content/.laughing-octo-spork/github-token",
                     "ghs_tok-leak-2",
                     sc,
                 )
@@ -406,14 +415,16 @@ class TestContentsApi(unittest.TestCase):
                 req.wfile.write(body)
 
             srv.add_route(
-                "PUT", "/api/contents/content/.colab-broker/gcp-token", _put_ok
+                "PUT",
+                "/api/contents/content/.laughing-octo-spork/gcp-token",
+                _put_ok,
             )
             for _ in range(3):
                 contents_api.ensure_dir_and_put_file(
                     srv.url,
                     "ptok-pool",
-                    "content/.colab-broker",
-                    "content/.colab-broker/gcp-token",
+                    "content/.laughing-octo-spork",
+                    "content/.laughing-octo-spork/gcp-token",
                     "ya29.pool-tok",
                     sc,
                 )
@@ -426,13 +437,16 @@ class TestContentsApi(unittest.TestCase):
         # Connection: close response is not pooled.
         with FakeUpstreamServer(keep_alive=False) as srv:
             srv.add_json_route(
-                "PUT", "/api/contents/content/.colab-broker/gcp-token", 201, {}
+                "PUT",
+                "/api/contents/content/.laughing-octo-spork/gcp-token",
+                201,
+                {},
             )
             contents_api.ensure_dir_and_put_file(
                 srv.url,
                 "ptok-close",
-                "content/.colab-broker",
-                "content/.colab-broker/gcp-token",
+                "content/.laughing-octo-spork",
+                "content/.laughing-octo-spork/gcp-token",
                 "ya29.close-tok",
                 sc,
             )
@@ -454,13 +468,13 @@ class TestContentsApi(unittest.TestCase):
         fresh_conn.getresponse.return_value = fresh_resp
         contents_api._CONTENTS_POOL.release(key, stale_conn, True)
         with mock.patch(
-            "colab_mcp.contents_api.open_host_connection",
+            "laughing_octo_spork.contents_api.open_host_connection",
             return_value=fresh_conn,
         ) as open_spy:
             contents_api.put_file(
                 "http://127.0.0.1:9999",
                 "ptok-bsl",
-                "content/.colab-broker/gcp-token",
+                "content/.laughing-octo-spork/gcp-token",
                 "ya29.bsl",
                 sc,
             )
@@ -475,14 +489,14 @@ class TestContentsApi(unittest.TestCase):
         err_resp.read.side_effect = OSError("boom")
         err_conn.getresponse.return_value = err_resp
         with mock.patch(
-            "colab_mcp.contents_api.open_host_connection",
+            "laughing_octo_spork.contents_api.open_host_connection",
             return_value=err_conn,
         ):
             with self.assertRaises(BrokerError) as ctx:
                 contents_api.put_file(
                     "http://127.0.0.1:9999",
                     "ptok-err",
-                    "content/.colab-broker/gcp-token",
+                    "content/.laughing-octo-spork/gcp-token",
                     "ya29.err",
                     sc,
                 )
@@ -505,7 +519,9 @@ class TestContentsApi(unittest.TestCase):
                 srv.shutdown_event.wait(timeout=10.0)
 
             srv.add_route(
-                "PUT", "/api/contents/content/.colab-broker/gcp-token", _hang
+                "PUT",
+                "/api/contents/content/.laughing-octo-spork/gcp-token",
+                _hang,
             )
             err_holder: list[BrokerError] = []
 
@@ -514,8 +530,8 @@ class TestContentsApi(unittest.TestCase):
                     contents_api.ensure_dir_and_put_file(
                         srv.url,
                         "ptok-hang",
-                        "content/.colab-broker",
-                        "content/.colab-broker/gcp-token",
+                        "content/.laughing-octo-spork",
+                        "content/.laughing-octo-spork/gcp-token",
                         "ya29.hang",
                         sc,
                     )
@@ -583,11 +599,13 @@ class TestContentsApi(unittest.TestCase):
 
                 srv.add_route(
                     "PUT",
-                    "/api/contents/content/.colab-broker/gcp-token",
+                    "/api/contents/content/.laughing-octo-spork/gcp-token",
                     _put_file,
                 )
                 srv.add_route(
-                    "PUT", "/api/contents/content/.colab-broker", _put_dir
+                    "PUT",
+                    "/api/contents/content/.laughing-octo-spork",
+                    _put_dir,
                 )
                 try:
                     with mock.patch.object(
@@ -597,8 +615,8 @@ class TestContentsApi(unittest.TestCase):
                             contents_api.ensure_dir_and_put_file(
                                 srv.url,
                                 "ptok-timeout",
-                                "content/.colab-broker",
-                                "content/.colab-broker/gcp-token",
+                                "content/.laughing-octo-spork",
+                                "content/.laughing-octo-spork/gcp-token",
                                 "ya29.timeout-tok",
                                 sc,
                             )
@@ -611,8 +629,8 @@ class TestContentsApi(unittest.TestCase):
                     verified = contents_api.ensure_dir_and_put_file(
                         srv.url,
                         "ptok-timeout",
-                        "content/.colab-broker",
-                        "content/.colab-broker/gcp-token",
+                        "content/.laughing-octo-spork",
+                        "content/.laughing-octo-spork/gcp-token",
                         "ya29.timeout-tok",
                         sc,
                     )
@@ -632,15 +650,15 @@ class TestContentsApi(unittest.TestCase):
 
         c1.getresponse.side_effect = _abort_on_first_resp
         with mock.patch(
-            "colab_mcp.contents_api.open_host_connection",
+            "laughing_octo_spork.contents_api.open_host_connection",
             return_value=c1,
         ):
             with self.assertRaises(BrokerError) as ctx:
                 contents_api.ensure_dir_and_put_file(
                     "http://127.0.0.1:9999",
                     "ptok-abort",
-                    "content/.colab-broker",
-                    "content/.colab-broker/gcp-token",
+                    "content/.laughing-octo-spork",
+                    "content/.laughing-octo-spork/gcp-token",
                     "ya29.abort-tok",
                     sc,
                 )

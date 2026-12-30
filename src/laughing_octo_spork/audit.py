@@ -294,7 +294,7 @@ class AuditLogger:
         try:
             handler = self._ensure_handler_locked()
             msg_rec = logging.LogRecord(
-                name="colab_mcp.audit",
+                name="laughing_octo_spork.audit",
                 level=logging.INFO,
                 pathname="",
                 lineno=0,

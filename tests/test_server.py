@@ -1,4 +1,4 @@
-"""Unit tests for colab_mcp.server, dispatch, and tools."""
+"""Unit tests for laughing_octo_spork.server, dispatch, and tools."""
 
 from __future__ import annotations
 
@@ -19,8 +19,8 @@ import unittest
 from typing import Any
 from unittest import mock
 
-from colab_mcp.audit import AuditLogger, AuditWriteError
-from colab_mcp.config import (
+from laughing_octo_spork.audit import AuditLogger, AuditWriteError
+from laughing_octo_spork.config import (
     AppConfig,
     BrokerError,
     BunnyS3Config,
@@ -29,9 +29,9 @@ from colab_mcp.config import (
     GcpSaConfig,
     GitHubAppConfig,
 )
-from colab_mcp.providers import bunny_s3, github
-from colab_mcp.scrub import SecretScrubber
-from colab_mcp.server import (
+from laughing_octo_spork.providers import bunny_s3, github
+from laughing_octo_spork.scrub import SecretScrubber
+from laughing_octo_spork.server import (
     CUSTOM_TOOLS,
     MAX_POST_BODY_BYTES,
     RATE_LIMITS,
@@ -44,7 +44,7 @@ from colab_mcp.server import (
     main,
     resolve_address_family,
 )
-from colab_mcp.upstream_colab import UpstreamColabClient
+from laughing_octo_spork.upstream_colab import UpstreamColabClient
 from tests.helpers import FakeUpstreamServer, cached_rsa_keypair_pem
 
 
@@ -332,7 +332,7 @@ class TestServer(unittest.TestCase):
                 self.assertEqual(st, 200)
                 assert body is not None
                 self.assertEqual(
-                    body["result"]["serverInfo"]["name"], "colab-mcp"
+                    body["result"]["serverInfo"]["name"], "laughing-octo-spork"
                 )
 
                 st, body, _ = app.dispatch_jsonrpc(
@@ -443,14 +443,17 @@ class TestServer(unittest.TestCase):
                 },
             )
             up.add_json_route(
-                "PUT", "/api/contents/content/.colab-broker", 201, {}
-            )
-            up.add_json_route(
-                "PUT", "/api/contents/content/.colab-broker/gcp-token", 201, {}
+                "PUT", "/api/contents/content/.laughing-octo-spork", 201, {}
             )
             up.add_json_route(
                 "PUT",
-                "/api/contents/content/.colab-broker/github-token",
+                "/api/contents/content/.laughing-octo-spork/gcp-token",
+                201,
+                {},
+            )
+            up.add_json_route(
+                "PUT",
+                "/api/contents/content/.laughing-octo-spork/github-token",
                 201,
                 {},
             )
@@ -562,7 +565,7 @@ class TestServer(unittest.TestCase):
                     except RuntimeError:
                         srv.handle_error(mock.MagicMock(), ("127.0.0.1", 1))
                 out = buf.getvalue()
-                self.assertIn("colab-mcp request error:", out)
+                self.assertIn("laughing-octo-spork request error:", out)
                 self.assertNotIn("top-secret-val", out)
             finally:
                 srv.server_close()
@@ -804,20 +807,22 @@ class TestServer(unittest.TestCase):
         buf = io.StringIO()
         with (
             mock.patch(
-                "colab_mcp.server.load_config",
+                "laughing_octo_spork.server.load_config",
                 side_effect=ConfigError("bad cfg"),
             ),
             mock.patch("sys.stderr", buf),
         ):
             self.assertEqual(main(), 1)
-        self.assertIn("colab-mcp config error:", buf.getvalue())
+        self.assertIn("laughing-octo-spork config error:", buf.getvalue())
 
         cfg = _cfg(self._tmp.name)
         buf2 = io.StringIO()
         with (
-            mock.patch("colab_mcp.server.load_config", return_value=cfg),
             mock.patch(
-                "colab_mcp.server.BoundedThreadingHTTPServer",
+                "laughing_octo_spork.server.load_config", return_value=cfg
+            ),
+            mock.patch(
+                "laughing_octo_spork.server.BoundedThreadingHTTPServer",
                 side_effect=OSError("address in use"),
             ),
             mock.patch("sys.stderr", buf2),
@@ -842,7 +847,9 @@ class TestServer(unittest.TestCase):
         th = threading.Thread(target=_trigger_sig, daemon=True)
         th.start()
         with (
-            mock.patch("colab_mcp.server.load_config", return_value=cfg),
+            mock.patch(
+                "laughing_octo_spork.server.load_config", return_value=cfg
+            ),
             mock.patch("signal.signal", side_effect=_capture_sig),
         ):
             rc = main()
@@ -1070,17 +1077,18 @@ class TestServer(unittest.TestCase):
                     self.assertTrue(r_del["result"]["audit_degraded"])
                 err_text = stderr_buf.getvalue()
                 self.assertIn(
-                    "colab-mcp audit preflight error (s3_presign): disk full",
-                    err_text,
-                )
-                self.assertIn(
-                    "colab-mcp audit preflight error (delete_runtime): "
+                    "laughing-octo-spork audit preflight error (s3_presign): "
                     "disk full",
                     err_text,
                 )
                 self.assertIn(
-                    "colab-mcp audit complete error (delete_runtime): "
-                    "disk full",
+                    "laughing-octo-spork audit preflight error "
+                    "(delete_runtime): disk full",
+                    err_text,
+                )
+                self.assertIn(
+                    "laughing-octo-spork audit complete error "
+                    "(delete_runtime): disk full",
                     err_text,
                 )
             finally:
@@ -1120,7 +1128,7 @@ class TestServer(unittest.TestCase):
                     "ps-1", None, 10,
                 )
             self.assertIn(
-                "colab-mcp audit complete error (s3_presign): "
+                "laughing-octo-spork audit complete error (s3_presign): "
                 "post-call io error",
                 stderr_buf.getvalue(),
             )
@@ -1428,7 +1436,7 @@ class TestServer(unittest.TestCase):
                     client_th.join(timeout=5)
                     app.audit.close()
             for line in stderr_buf.getvalue().splitlines():
-                self.assertIn("colab-mcp request error:", line)
+                self.assertIn("laughing-octo-spork request error:", line)
 
     def test_main_skips_audit_close_when_not_drained(self) -> None:
         cfg = _cfg(self._tmp.name)
@@ -1436,18 +1444,24 @@ class TestServer(unittest.TestCase):
         fake_srv.drained = False
         fake_app = mock.MagicMock()
         with (
-            mock.patch("colab_mcp.server.load_config", return_value=cfg),
-            mock.patch("colab_mcp.server.BrokerApp", return_value=fake_app),
             mock.patch(
-                "colab_mcp.server.BoundedThreadingHTTPServer",
+                "laughing_octo_spork.server.load_config", return_value=cfg
+            ),
+            mock.patch(
+                "laughing_octo_spork.server.BrokerApp", return_value=fake_app
+            ),
+            mock.patch(
+                "laughing_octo_spork.server.BoundedThreadingHTTPServer",
                 return_value=fake_srv,
             ),
-            mock.patch("colab_mcp.server.close_provider_pool") as pool_close,
             mock.patch(
-                "colab_mcp.server.close_contents_pool"
+                "laughing_octo_spork.server.close_provider_pool"
+            ) as pool_close,
+            mock.patch(
+                "laughing_octo_spork.server.close_contents_pool"
             ) as contents_close,
             mock.patch(
-                "colab_mcp.server.close_token_inject_executor"
+                "laughing_octo_spork.server.close_token_inject_executor"
             ) as exec_close,
             mock.patch("signal.signal"),
         ):
@@ -1500,8 +1514,8 @@ class TestServer(unittest.TestCase):
 
             script = (
                 "import sys\n"
-                "import colab_mcp.server as s\n"
-                "import colab_mcp.upstream_colab as u\n"
+                "import laughing_octo_spork.server as s\n"
+                "import laughing_octo_spork.upstream_colab as u\n"
                 "orig_cls = s.BoundedThreadingHTTPServer\n"
                 "class _FastSrv(orig_cls):\n"
                 "    def __init__(self, *a, **kw):\n"
@@ -1514,15 +1528,15 @@ class TestServer(unittest.TestCase):
                 f"        kw['mcp_url'] = {f'{up.url}/mcp'!r}\n"
                 f"        kw['token_url'] = {f'{up.url}/token'!r}\n"
                 "        super().__init__(adc, scrubber, *a, **kw)\n"
-                "import colab_mcp.dispatch as d\n"
+                "import laughing_octo_spork.dispatch as d\n"
                 "d.UpstreamColabClient = _FastUp\n"
                 "sys.exit(s.main())\n"
             )
             env = dict(os.environ)
-            env["COLAB_MCP_HOST"] = "127.0.0.1"
-            env["COLAB_MCP_PORT"] = str(port)
-            env["COLAB_MCP_CREDENTIALS_DIR"] = creds_dir
-            env["COLAB_MCP_STATE_DIR"] = state_dir
+            env["LAUGHING_OCTO_SPORK_HOST"] = "127.0.0.1"
+            env["LAUGHING_OCTO_SPORK_PORT"] = str(port)
+            env["LAUGHING_OCTO_SPORK_CREDENTIALS_DIR"] = creds_dir
+            env["LAUGHING_OCTO_SPORK_STATE_DIR"] = state_dir
             src_dir = os.path.abspath(
                 os.path.join(os.path.dirname(__file__), "..", "src")
             )
@@ -1676,7 +1690,9 @@ class TestServer(unittest.TestCase):
                 self.assertEqual(j_mal["error"]["code"], -32700)
 
                 # Oversized chunked body -> 413 -32700.
-                with mock.patch("colab_mcp.server.MAX_POST_BODY_BYTES", 16):
+                with mock.patch(
+                    "laughing_octo_spork.server.MAX_POST_BODY_BYTES", 16
+                ):
                     st_big, j_big = _raw_http(
                         port,
                         b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n"
@@ -1963,10 +1979,14 @@ class TestServer(unittest.TestCase):
             return th
 
         with (
-            mock.patch("colab_mcp.server.load_config", return_value=cfg),
-            mock.patch("colab_mcp.server.BrokerApp", return_value=fake_app),
             mock.patch(
-                "colab_mcp.server.BoundedThreadingHTTPServer",
+                "laughing_octo_spork.server.load_config", return_value=cfg
+            ),
+            mock.patch(
+                "laughing_octo_spork.server.BrokerApp", return_value=fake_app
+            ),
+            mock.patch(
+                "laughing_octo_spork.server.BoundedThreadingHTTPServer",
                 return_value=fake_srv,
             ),
             mock.patch("signal.signal", side_effect=_capture),
@@ -1982,7 +2002,7 @@ class TestServer(unittest.TestCase):
     def test_single_pass_json_serialization_and_degraded_fallback(
         self,
     ) -> None:
-        from colab_mcp.dispatch import PreSerializedJson
+        from laughing_octo_spork.dispatch import PreSerializedJson
 
         with FakeUpstreamServer() as up:
             up.add_json_route("POST", "/token", 200, {"access_token": "ya29.t"})
@@ -2245,7 +2265,7 @@ class TestServer(unittest.TestCase):
                 rt_srv.shutdown_event.wait(timeout=10.0)
 
             rt_srv.add_route(
-                "PUT", "/api/contents/content/.colab-broker/gcp-token",
+                "PUT", "/api/contents/content/.laughing-octo-spork/gcp-token",
                 _hang_put,
             )
             sc2 = SecretScrubber()
@@ -2402,10 +2422,13 @@ class TestServer(unittest.TestCase):
                 {"access_token": "ya29.RAW-GCP-EVICT", "expires_in": 3600},
             )
             up.add_json_route(
-                "PUT", "/api/contents/content/.colab-broker", 201, {}
+                "PUT", "/api/contents/content/.laughing-octo-spork", 201, {}
             )
             up.add_json_route(
-                "PUT", "/api/contents/content/.colab-broker/gcp-token", 201, {}
+                "PUT",
+                "/api/contents/content/.laughing-octo-spork/gcp-token",
+                201,
+                {},
             )
             up.add_raw_route("GET", "/bkt", 200, xml_ok, "application/xml")
 

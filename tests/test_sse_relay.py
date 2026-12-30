@@ -1,4 +1,4 @@
-"""Unit tests for colab_mcp.sse_relay and colab_mcp.sse."""
+"""Unit tests for laughing_octo_spork.sse_relay and laughing_octo_spork.sse."""
 
 from __future__ import annotations
 
@@ -15,20 +15,20 @@ import unittest
 from typing import Any
 from unittest import mock
 
-from colab_mcp.config import BrokerError, ColabAdcConfig
-from colab_mcp.scrub import SecretScrubber
-from colab_mcp.sse import (
+from laughing_octo_spork.config import BrokerError, ColabAdcConfig
+from laughing_octo_spork.scrub import SecretScrubber
+from laughing_octo_spork.sse import (
     SseFrameBuffer,
     parse_sse_events,
     process_sse_frame,
 )
-from colab_mcp.sse_relay import (
+from laughing_octo_spork.sse_relay import (
     _SseBodyReader,
     _client_disconnected,
     _wait_sse_ready,
     relay_sse,
 )
-from colab_mcp.upstream_colab import (
+from laughing_octo_spork.upstream_colab import (
     OUTPUT_CAP_BYTES,
     UpstreamColabClient,
     truncate_execute_code_message,
@@ -451,7 +451,7 @@ class TestSseRelay(unittest.TestCase):
 
             emitted: list[bytes] = []
             with mock.patch(
-                "colab_mcp.sse_relay.selectors.DefaultSelector",
+                "laughing_octo_spork.sse_relay.selectors.DefaultSelector",
                 _RecordingSelector,
             ):
                 st, _, last_msg, _, dropped, _ = relay_sse(

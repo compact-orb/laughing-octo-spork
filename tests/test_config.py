@@ -1,4 +1,4 @@
-"""Unit tests for colab_mcp.config."""
+"""Unit tests for laughing_octo_spork.config."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import unittest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
-from colab_mcp.config import (
+from laughing_octo_spork.config import (
     ConfigError,
     _req_digits,
     load_config,
@@ -41,8 +41,8 @@ class TestConfig(unittest.TestCase):
 
     def _env(self, **extra: str) -> dict[str, str]:
         env = {
-            "COLAB_MCP_CREDENTIALS_DIR": self.creds,
-            "COLAB_MCP_STATE_DIR": self.state,
+            "LAUGHING_OCTO_SPORK_CREDENTIALS_DIR": self.creds,
+            "LAUGHING_OCTO_SPORK_STATE_DIR": self.state,
         }
         env.update(extra)
         return env
@@ -52,7 +52,7 @@ class TestConfig(unittest.TestCase):
             load_config({})
         self.assertIn("LoadCredential", str(ctx.exception))
         with self.assertRaises(ConfigError):
-            load_config({"COLAB_MCP_CREDENTIALS_DIR": self.creds})
+            load_config({"LAUGHING_OCTO_SPORK_CREDENTIALS_DIR": self.creds})
 
     def test_missing_required_adc_fails(self) -> None:
         with self.assertRaises(ConfigError) as ctx:
@@ -77,7 +77,7 @@ class TestConfig(unittest.TestCase):
         self.assertIsNone(cfg.bunny_s3)
 
     def test_systemd_env_fallbacks(self) -> None:
-        sub = os.path.join(self.creds, "colab-mcp")
+        sub = os.path.join(self.creds, "laughing-octo-spork")
         os.makedirs(sub)
         write_json(os.path.join(sub, "colab_adc.json"), _valid_adc())
         cfg = load_config(
@@ -103,10 +103,10 @@ class TestConfig(unittest.TestCase):
     def test_invalid_port_and_malformed_pem(self) -> None:
         write_json(os.path.join(self.creds, "colab_adc.json"), _valid_adc())
         with self.assertRaises(ConfigError) as p1:
-            load_config(self._env(COLAB_MCP_PORT="70000"))
+            load_config(self._env(LAUGHING_OCTO_SPORK_PORT="70000"))
         self.assertIn("1..65535", str(p1.exception))
         with self.assertRaises(ConfigError) as p2:
-            load_config(self._env(COLAB_MCP_PORT="abc"))
+            load_config(self._env(LAUGHING_OCTO_SPORK_PORT="abc"))
         self.assertIn("1..65535", str(p2.exception))
         write_json(
             os.path.join(self.creds, "gcp_sa.json"),
