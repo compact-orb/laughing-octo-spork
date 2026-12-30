@@ -321,6 +321,9 @@ class BrokerApp:
         spec = CUSTOM_TOOL_SPEC_MAP.get(tool)
         if spec is not None and spec.precheck is not None:
             spec.precheck(self.config, args)
+        # Acquire the concurrency lane before checking the rate limiter (and
+        # release it if rate-limited) so lane-full rejections do not consume
+        # rate-limit quota.
         sem = self._acquire_lane(tool)
         bucket = rate_bucket_for(tool)
         if bucket and not self.rate_limiter.allow(bucket):

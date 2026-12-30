@@ -403,6 +403,10 @@ class HttpConnectionPool:
     ) -> None:
         """Return a reusable socket to the pool or close it immediately."""
         now = self._clock()
+        # Snapshot abort_generation before probing outside _lock, then recheck
+        # _abort_gen and conn.sock under _lock so a socket aborted or closed by
+        # concurrent abort_active()/close() during the probe cannot re-enter
+        # the idle pool.
         pre_gen = self.abort_generation
         can_pool = reusable and is_connection_alive(conn)
         to_close: list[http.client.HTTPConnection] = []
@@ -520,6 +524,8 @@ class ChunkedDecoder:
             size_part = raw_line
         if not size_part:
             raise http.client.HTTPException("empty chunk size")
+        # Require strict RFC 9112 hex digits before int(..., 16), which
+        # otherwise accepts +, -, 0x prefixes, and underscores.
         if _HEX_CHUNK_SIZE_RE.fullmatch(size_part) is None:
             raise http.client.HTTPException("invalid chunk size")
         size = int(size_part, 16)

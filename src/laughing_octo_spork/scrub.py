@@ -1,4 +1,4 @@
-"""Exact-value TTL ring and regex secret scrubber."""
+"""Static-credential, dual TTL-ring, and regex secret scrubber."""
 
 from __future__ import annotations
 
@@ -112,7 +112,12 @@ def _scrub_pem(text: str) -> str:
 
 
 class SecretScrubber:
-    """Thread-safe exact-value TTL scrubber with regex backstops."""
+    """Thread-safe exact-value scrubber with regex backstops.
+
+    Tracks non-expiring static host credentials (_static_entries via
+    register_static_secret()), dual bounded TTL rings for runtime and
+    ephemeral secrets, and linear PEM/regex backstops.
+    """
 
     def __init__(
         self,
