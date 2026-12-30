@@ -2,18 +2,27 @@
 
 from __future__ import annotations
 
+import datetime
 import http.client
 import http.server
+import ipaddress
 import json
+import os
 import selectors
 import socket
 import ssl
+import tempfile
 import threading
 import time
 import tracemalloc
 import unittest
 from typing import Any
 from unittest import mock
+
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.x509.oid import NameOID
 
 from laughing_octo_spork.config import BrokerError, ColabAdcConfig
 from laughing_octo_spork.scrub import SecretScrubber
@@ -26,7 +35,9 @@ from laughing_octo_spork.sse_relay import (
     SSE_KEEPALIVE_FRAME,
     _SseBodyReader,
     _client_disconnected,
+    _response_socket,
     _wait_sse_ready,
+    getresponse_with_prefix,
     relay_sse,
     wait_for_upstream_response,
 )
@@ -36,7 +47,7 @@ from laughing_octo_spork.upstream_colab import (
     truncate_execute_code_message,
     truncate_text,
 )
-from tests.helpers import FakeUpstreamServer
+from tests.helpers import FakeUpstreamServer, cached_rsa_keypair_pem
 
 
 def _adc() -> ColabAdcConfig:
@@ -50,6 +61,71 @@ def _adc() -> ColabAdcConfig:
 
 def _chunk(data: bytes) -> bytes:
     return f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n"
+
+
+def _make_tls13_contexts(
+    tmpdir: str,
+) -> tuple[ssl.SSLContext, ssl.SSLContext]:
+    """Create loopback TLS 1.3 (server_ctx, client_ctx) with ephemeral cert."""
+    priv_pem, _ = cached_rsa_keypair_pem()
+    priv_key = serialization.load_pem_private_key(
+        priv_pem.encode("ascii"), password=None
+    )
+    assert isinstance(priv_key, rsa.RSAPrivateKey)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "127.0.0.1")])
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(subject)
+        .public_key(priv_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(minutes=5))
+        .not_valid_after(now + datetime.timedelta(hours=1))
+        .add_extension(
+            x509.SubjectAlternativeName(
+                [x509.IPAddress(ipaddress.IPv4Address("127.0.0.1"))]
+            ),
+            critical=False,
+        )
+        .sign(priv_key, hashes.SHA256())
+    )
+    cert_path = os.path.join(tmpdir, "cert.pem")
+    key_path = os.path.join(tmpdir, "key.pem")
+    with open(cert_path, "wb") as fh:
+        fh.write(cert.public_bytes(serialization.Encoding.PEM))
+    with open(key_path, "w", encoding="ascii") as fh:
+        fh.write(priv_pem)
+    srv_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    srv_ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    srv_ctx.maximum_version = ssl.TLSVersion.TLSv1_3
+    srv_ctx.load_cert_chain(certfile=cert_path, keyfile=key_path)
+    cli_ctx = ssl.create_default_context(cafile=cert_path)
+    cli_ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    cli_ctx.maximum_version = ssl.TLSVersion.TLSv1_3
+    return srv_ctx, cli_ctx
+
+
+class _TlsUpstreamServer(FakeUpstreamServer):
+    """Loopback HTTPS (TLS 1.3) FakeUpstreamServer for SSE relay tests."""
+
+    def __init__(
+        self, ssl_ctx: ssl.SSLContext, *, keep_alive: bool = False
+    ) -> None:
+        super().__init__(keep_alive=keep_alive)
+        self._ssl_ctx = ssl_ctx
+
+    @property
+    def url(self) -> str:
+        return super().url.replace("http://", "https://", 1)
+
+    def __enter__(self) -> "_TlsUpstreamServer":
+        super().__enter__()
+        assert self._server is not None
+        self._server.socket = self._ssl_ctx.wrap_socket(
+            self._server.socket, server_side=True
+        )
+        return self
 
 
 class TestSseRelay(unittest.TestCase):
@@ -960,7 +1036,7 @@ class TestSseRelay(unittest.TestCase):
 
         writer = threading.Thread(target=_send_delayed, daemon=True)
         writer.start()
-        dropped, started = wait_for_upstream_response(
+        dropped, started, prefetched = wait_for_upstream_response(
             up_r,
             cli_r,
             events.append,
@@ -971,6 +1047,7 @@ class TestSseRelay(unittest.TestCase):
         writer.join(timeout=2)
         self.assertFalse(dropped)
         self.assertTrue(started)
+        self.assertEqual(prefetched, b"")
         self.assertEqual(len(starts), 1)
         self.assertGreaterEqual(len(events), 1)
         self.assertTrue(all(ev == SSE_KEEPALIVE_FRAME for ev in events))
@@ -983,7 +1060,7 @@ class TestSseRelay(unittest.TestCase):
         self.addCleanup(up2_w.close)
         self.addCleanup(cli2_r.close)
         cli2_w.close()
-        dropped2, _ = wait_for_upstream_response(
+        dropped2, _, prefetched2 = wait_for_upstream_response(
             up2_r,
             cli2_r,
             lambda _b: None,
@@ -991,6 +1068,7 @@ class TestSseRelay(unittest.TestCase):
             keepalive_interval_s=0.5,
         )
         self.assertTrue(dropped2)
+        self.assertEqual(prefetched2, b"")
 
     def test_relay_sse_already_started_and_idle_gap_keepalive(self) -> None:
         ev = {"jsonrpc": "2.0", "id": 1, "result": {"stdout": "done"}}
@@ -1091,3 +1169,164 @@ class TestSseRelay(unittest.TestCase):
         self.assertGreaterEqual(chunks.count(SSE_KEEPALIVE_FRAME), 1)
         self.assertEqual(msg, ev)
         self.assertTrue(b"".join(chunks).endswith(payload))
+
+    def test_tls13_fresh_keepalive_and_pool_reuse(self) -> None:
+        sc = SecretScrubber()
+        ev = {"jsonrpc": "2.0", "id": 1, "result": {"stdout": "tls13-ok"}}
+        payload = f"data: {json.dumps(ev)}\n\n".encode("utf-8")
+        seen_conns: set[int] = set()
+
+        def _delayed_sse(
+            req: http.server.BaseHTTPRequestHandler, _raw: bytes
+        ) -> None:
+            seen_conns.add(id(req.connection))
+            time.sleep(0.18)
+            req.send_response(200)
+            req.send_header("Content-Type", "text/event-stream")
+            req.send_header("Transfer-Encoding", "chunked")
+            req.end_headers()
+            req.wfile.write(_chunk(payload) + b"0\r\n\r\n")
+            req.wfile.flush()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            srv_ctx, cli_ctx = _make_tls13_contexts(tmpdir)
+            with (
+                _TlsUpstreamServer(srv_ctx, keep_alive=True) as srv,
+                mock.patch(
+                    "laughing_octo_spork.http_transport._default_ssl_context",
+                    return_value=cli_ctx,
+                ),
+            ):
+                srv.add_json_route(
+                    "POST", "/token", 200, {"access_token": "ya29.tls13"}
+                )
+                srv.add_route("POST", "/mcp", _delayed_sse)
+                client = UpstreamColabClient(
+                    _adc(),
+                    sc,
+                    mcp_url=f"{srv.url}/mcp",
+                    token_url=f"{srv.url}/token",
+                    sse_keepalive_s=0.05,
+                )
+                try:
+                    for idx in (1, 2):
+                        starts: list[dict[str, str]] = []
+                        chunks: list[bytes] = []
+                        st, _, msg, _, dropped = client.forward_jsonrpc(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": idx,
+                                "method": "tools/call",
+                                "params": {
+                                    "name": "execute_code",
+                                    "arguments": {},
+                                },
+                            },
+                            request_id=f"req-tls13-{idx}",
+                            on_sse_start=starts.append,
+                            on_sse_event=chunks.append,
+                            is_execute_code=True,
+                        )
+                        self.assertEqual(st, 200)
+                        self.assertFalse(dropped)
+                        self.assertEqual(len(starts), 1)
+                        self.assertGreaterEqual(
+                            chunks.count(SSE_KEEPALIVE_FRAME), 1
+                        )
+                        self.assertEqual(msg, ev)
+                        self.assertTrue(b"".join(chunks).endswith(payload))
+                finally:
+                    client.close()
+        # Both requests must share one pooled TLS 1.3 connection.
+        self.assertEqual(len(seen_conns), 1)
+
+    def test_tls13_connection_close_chunked_sse_and_eof_during_wait(
+        self,
+    ) -> None:
+        ev = {"jsonrpc": "2.0", "id": 1, "result": {"stdout": "closed-ok"}}
+        frame1 = b": init\n\n"
+        frame2 = f"data: {json.dumps(ev)}\n\n".encode("utf-8")
+
+        def _close_stream(
+            req: http.server.BaseHTTPRequestHandler, _raw: bytes
+        ) -> None:
+            time.sleep(0.14)
+            req.send_response(200)
+            req.send_header("Content-Type", "text/event-stream")
+            req.send_header("Transfer-Encoding", "chunked")
+            req.send_header("Connection", "close")
+            req.end_headers()
+            req.wfile.write(_chunk(frame1))
+            req.wfile.flush()
+            time.sleep(0.03)
+            req.wfile.write(_chunk(frame2) + b"0\r\n\r\n")
+            req.wfile.flush()
+
+        def _eof_before_headers(
+            req: http.server.BaseHTTPRequestHandler, _raw: bytes
+        ) -> None:
+            time.sleep(0.12)
+            req.close_connection = True
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            srv_ctx, cli_ctx = _make_tls13_contexts(tmpdir)
+            with _TlsUpstreamServer(srv_ctx, keep_alive=False) as srv:
+                srv.add_route("POST", "/close-sse", _close_stream)
+                srv.add_route("POST", "/eof", _eof_before_headers)
+                port = int(srv.url.rsplit(":", 1)[1])
+
+                conn = http.client.HTTPSConnection(
+                    "127.0.0.1", port, timeout=5, context=cli_ctx
+                )
+                self.addCleanup(conn.close)
+                conn.request("POST", "/close-sse", body=b"{}")
+                events: list[bytes] = []
+                dropped, started, prefetched = wait_for_upstream_response(
+                    conn.sock,
+                    None,
+                    events.append,
+                    timeout_s=3.0,
+                    keepalive_interval_s=0.05,
+                )
+                self.assertFalse(dropped)
+                self.assertEqual(len(prefetched), 1)
+                self.assertGreaterEqual(len(events), 1)
+                resp = getresponse_with_prefix(conn, prefetched)
+                self.assertIsNone(conn.sock)
+                self.assertIsInstance(
+                    _response_socket(conn, resp), ssl.SSLSocket
+                )
+                hdrs = {k.lower(): v for k, v in resp.getheaders()}
+                st, _, msg, _, dropped_sse, reusable = relay_sse(
+                    conn,
+                    resp,
+                    hdrs,
+                    None,
+                    events.append,
+                    True,
+                    timeout_s=3.0,
+                    already_started=started,
+                )
+                self.assertEqual(st, 200)
+                self.assertFalse(dropped_sse)
+                self.assertFalse(reusable)
+                self.assertEqual(msg, ev)
+
+                conn2 = http.client.HTTPSConnection(
+                    "127.0.0.1", port, timeout=5, context=cli_ctx
+                )
+                self.addCleanup(conn2.close)
+                conn2.request("POST", "/eof", body=b"{}")
+                eof_events: list[bytes] = []
+                dropped2, _, prefetched2 = wait_for_upstream_response(
+                    conn2.sock,
+                    None,
+                    eof_events.append,
+                    timeout_s=3.0,
+                    keepalive_interval_s=0.05,
+                )
+                self.assertFalse(dropped2)
+                self.assertEqual(prefetched2, b"")
+                self.assertGreaterEqual(len(eof_events), 1)
+                with self.assertRaises(http.client.RemoteDisconnected):
+                    getresponse_with_prefix(conn2, prefetched2)

@@ -218,6 +218,8 @@ def _parse_sse_frame_bytes(
         parsed = json.loads(payload_str)
     except json.JSONDecodeError:
         return other_spans, True, None
+    # Return list and str alongside dict so _scrub_sse_payload decodes and
+    # scrubs \uXXXX-escaped secrets in non-object JSON SSE data frames.
     if isinstance(parsed, (dict, list, str)):
         return other_spans, True, parsed
     return other_spans, True, None
@@ -304,6 +306,7 @@ def process_sse_frame(
         if did_trunc:
             rebuilt_needed = True
 
+    # Restrict parsed_msg to dict because callers only track JSON-RPC objects.
     parsed_msg = parsed if isinstance(parsed, dict) else None
     if rebuilt_needed:
         if other_lines is None:

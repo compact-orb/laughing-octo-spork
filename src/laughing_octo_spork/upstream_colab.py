@@ -40,6 +40,7 @@ from .sse import (
 )
 from .sse_relay import (
     SSE_KEEPALIVE_INTERVAL_S,
+    getresponse_with_prefix,
     relay_sse,
     wait_for_upstream_response,
 )
@@ -153,29 +154,74 @@ _EMBEDDED_TARGET_RE = re.compile(
     rf'|(?P<text>{_TEXT_KEY_PAT})"[ \t\r\n]*:[ \t\r\n]*")'
 )
 _JSON_STRING_RE = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"')
-_JSON_SPAN_TOKEN_RE = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"|[{}]')
+_JSON_SPAN_TOKEN_RE = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"|[{}[\]]')
 
 
 def _scan_brace_span(
-    val: str, start: int, cache: dict[int, int | None]
-) -> int | None:
-    """Return end index of the balanced JSON object starting at start."""
+    val: str, start: int, cache: dict[int, tuple[int, int] | None]
+) -> tuple[int, int] | None:
+    """Return (end_pos, span_depth) of the balanced JSON object at start."""
     if start in cache:
         return cache[start]
-    stack: list[int] = []
+    stack: list[tuple[int, int]] = []
+    max_depths: list[int] = []
+    cur_depth = 0
     for match in _JSON_SPAN_TOKEN_RE.finditer(val, start):
         tok = match.group(0)
         if tok == "{":
-            stack.append(match.start())
+            cur_depth += 1
+            stack.append((match.start(), cur_depth))
+            max_depths.append(cur_depth)
+        elif tok == "[":
+            cur_depth += 1
+            if max_depths and cur_depth > max_depths[-1]:
+                max_depths[-1] = cur_depth
+        elif tok == "]":
+            if stack and cur_depth > stack[-1][1]:
+                cur_depth -= 1
         elif tok == "}" and stack:
-            open_pos = stack.pop()
+            open_pos, start_depth = stack.pop()
+            sub_max = max_depths.pop()
+            span_depth = sub_max - start_depth + 1
             end_pos = match.end()
-            cache[open_pos] = end_pos
-            if not stack:
-                return end_pos
-    for open_pos in stack:
+            cache[open_pos] = (end_pos, span_depth)
+            # Reset active depth to start_depth - 1 so unmatched '[' tokens
+            # inside one object do not inflate sibling object depths.
+            cur_depth = start_depth - 1
+            if max_depths:
+                if sub_max > max_depths[-1]:
+                    max_depths[-1] = sub_max
+            else:
+                return end_pos, span_depth
+    for open_pos, _ in stack:
         cache[open_pos] = None
     return cache.get(start)
+
+
+def _json_loads_exceeds_recursion(depth: int) -> bool:
+    try:
+        json.loads("[" * depth + "]" * depth)
+    except RecursionError:
+        return True
+    return False
+
+
+def _probe_json_recursion_depth(max_depth: int) -> int:
+    """Find smallest depth <= max_depth that triggers RecursionError."""
+    lo = 0
+    hi = 1
+    while hi < max_depth and not _json_loads_exceeds_recursion(hi):
+        lo = hi
+        hi = min(max_depth, hi * 2)
+    if hi == max_depth and not _json_loads_exceeds_recursion(hi):
+        return max_depth
+    while lo + 1 < hi:
+        mid = (lo + hi) // 2
+        if _json_loads_exceeds_recursion(mid):
+            hi = mid
+        else:
+            lo = mid
+    return hi
 
 
 def _redact_embedded_text(
@@ -187,7 +233,10 @@ def _redact_embedded_text(
         return None, vstart + 1
     vend = str_match.end()
     raw_str = val[vstart:vend]
+    # Keep "\\u" out of the fast-path skip so \uXXXX-escaped keys still decode.
     if "connectionInfo" not in raw_str and "\\u" not in raw_str:
+        # Retain the closing quote (vend - 1) so an immediately following
+        # "connectionInfo" key is still visible after an unmatched quote.
         return None, max(vstart + 1, vend - 1)
     try:
         decoded = json.loads(raw_str)
@@ -197,6 +246,7 @@ def _redact_embedded_text(
         redacted = _redact_json_text(decoded, scrubber)
         if redacted is not None:
             return json.dumps(redacted, ensure_ascii=False), vend
+    # Retain the closing quote for the same unmatched-quote recovery reason.
     return None, max(vstart + 1, vend - 1)
 
 
@@ -206,8 +256,12 @@ def _redact_embedded_json(val: str, scrubber: SecretScrubber) -> str | None:
     scan_pos = 0
     changed = False
     n = len(val)
-    span_cache: dict[int, int | None] = {}
+    # Cache (end_pos, span_depth) per '{' and track the furthest syntax error
+    # offset (fail_pos) plus active recursion ceiling to prevent quadratic
+    # json.loads retries on nested invalid or over-deep JSON.
+    span_cache: dict[int, tuple[int, int] | None] = {}
     fail_pos = -1
+    recursion_fail_depth: int | None = None
     while scan_pos < n:
         match = _EMBEDDED_TARGET_RE.search(val, scan_pos)
         if match is None:
@@ -224,24 +278,43 @@ def _redact_embedded_json(val: str, scrubber: SecretScrubber) -> str | None:
                 changed = True
             scan_pos = next_pos
             continue
-        vend = _scan_brace_span(val, vstart, span_cache)
-        if vend is None or (vstart < fail_pos < vend):
+        span = _scan_brace_span(val, vstart, span_cache)
+        # Skip unclosed spans, spans straddling a prior syntax error (fail_pos),
+        # and spans at or above the probed json.loads recursion ceiling.
+        if (
+            span is None
+            or (vstart < fail_pos < span[0])
+            or (
+                recursion_fail_depth is not None
+                and span[1] >= recursion_fail_depth
+            )
+        ):
             scan_pos = vstart + 1
             continue
+        vend, depth = span
         try:
             conn_info = json.loads(val[vstart:vend])
+            if isinstance(conn_info, dict) and _redact_connection_tokens(
+                {"connectionInfo": conn_info}, scrubber
+            ):
+                dumped: str | None = json.dumps(conn_info, ensure_ascii=False)
+            else:
+                dumped = None
         except json.JSONDecodeError as exc:
+            # Record failure offset so enclosing wrappers skip re-parsing it.
             fail_pos = max(fail_pos, vstart + exc.pos)
             scan_pos = vstart + 1
             continue
         except RecursionError:
+            if recursion_fail_depth is None:
+                recursion_fail_depth = _probe_json_recursion_depth(depth)
+            else:
+                recursion_fail_depth = min(recursion_fail_depth, depth)
             scan_pos = vstart + 1
             continue
-        if isinstance(conn_info, dict) and _redact_connection_tokens(
-            {"connectionInfo": conn_info}, scrubber
-        ):
+        if dumped is not None:
             out_parts.append(val[emit_pos:vstart])
-            out_parts.append(json.dumps(conn_info, ensure_ascii=False))
+            out_parts.append(dumped)
             emit_pos = vend
             changed = True
         scan_pos = vend
@@ -253,6 +326,7 @@ def _redact_embedded_json(val: str, scrubber: SecretScrubber) -> str | None:
 
 def _redact_json_text(val: str, scrubber: SecretScrubber) -> str | None:
     """Parse JSON-encoded or prose-wrapped JSON text to redact tokens."""
+    # Check "\\u" as well so \uXXXX-escaped "connectionInfo" keys are parsed.
     if "connectionInfo" not in val and "\\u" not in val:
         return None
     if val.lstrip().startswith(("{", "[")):
@@ -534,10 +608,10 @@ class UpstreamColabClient:
         shutdown_event: threading.Event | None,
         deadline: float,
         sse_started: bool,
-    ) -> tuple[bool, bool]:
+    ) -> tuple[bool, bool, bytes]:
         if on_sse_event is None:
-            return False, sse_started
-        dropped, sse_started = wait_for_upstream_response(
+            return False, sse_started, b""
+        dropped, sse_started, prefetched = wait_for_upstream_response(
             conn.sock,
             client_sock,
             on_sse_event,
@@ -551,7 +625,7 @@ class UpstreamColabClient:
         )
         if not dropped and conn.sock is not None:
             conn.sock.settimeout(max(0.1, deadline - self._clock()))
-        return dropped, sse_started
+        return dropped, sse_started, prefetched
 
     def forward_jsonrpc(
         self,
@@ -591,7 +665,7 @@ class UpstreamColabClient:
                     connect_with_read_timeout(conn, self._timeout_s)
                 conn.request("POST", path, body=body, headers=hdrs)
                 wrote_request = True
-                dropped, sse_started = self._wait_before_response(
+                dropped, sse_started, prefetched = self._wait_before_response(
                     conn,
                     client_sock,
                     on_sse_event,
@@ -602,7 +676,7 @@ class UpstreamColabClient:
                 )
                 if dropped:
                     return 0, {}, None, False, True
-                resp = conn.getresponse()
+                resp = getresponse_with_prefix(conn, prefetched)
                 result, reusable, retry_auth = self._handle_jsonrpc_response(
                     conn,
                     resp,

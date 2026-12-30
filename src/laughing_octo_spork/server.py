@@ -452,12 +452,12 @@ class McpRequestHandler(http.server.BaseHTTPRequestHandler):
     ) -> None:
         try:
             if body_opt is not None:
-                err_frame = (
+                final_frame = (
                     b"data: "
                     + json.dumps(body_opt, ensure_ascii=False).encode("utf-8")
                     + b"\n\n"
                 )
-                write_sse(err_frame)
+                write_sse(final_frame)
             self.wfile.write(b"0\r\n\r\n")
             self.wfile.flush()
         except OSError:
