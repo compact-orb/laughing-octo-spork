@@ -6,6 +6,7 @@ import http.client
 import http.server
 import json
 import socket
+import sys
 import threading
 import time
 import unittest
@@ -16,9 +17,12 @@ from laughing_octo_spork.config import BrokerError, ColabAdcConfig
 from laughing_octo_spork.http_transport import ChunkedDecoder
 from laughing_octo_spork.scrub import SecretScrubber
 from laughing_octo_spork.sse import SseFrameBuffer, process_sse_frame
+from laughing_octo_spork import upstream_colab
 from laughing_octo_spork.upstream_colab import (
+    _JSON_RECURSION_DEPTH_CACHE,
     UPSTREAM_CONNECT_TIMEOUT_S,
     UpstreamColabClient,
+    _probe_json_recursion_depth,
     _redact_connection_tokens,
     _redact_json_text,
 )
@@ -36,6 +40,33 @@ def _adc() -> ColabAdcConfig:
 
 def _chunk(data: bytes) -> bytes:
     return f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n"
+
+
+def _probe_test_json_recursion_limit(ceiling: int = 100000) -> int:
+    """Find smallest json.loads nesting depth raising RecursionError."""
+    def _exceeds(depth: int) -> bool:
+        try:
+            json.loads("[" * depth + "]" * depth)
+        except RecursionError:
+            return True
+        return False
+
+    lo = 0
+    hi = 1
+    while hi < ceiling and not _exceeds(hi):
+        lo = hi
+        hi = min(ceiling, hi * 2)
+    if not _exceeds(hi):
+        raise AssertionError(
+            f"json.loads did not raise RecursionError up to depth {ceiling}"
+        )
+    while lo + 1 < hi:
+        mid = (lo + hi) // 2
+        if _exceeds(mid):
+            hi = mid
+        else:
+            lo = mid
+    return hi
 
 
 class TestUpstreamColab(unittest.TestCase):
@@ -1567,91 +1598,284 @@ class TestUpstreamColab(unittest.TestCase):
     def test_redact_embedded_json_deep_nesting_bounds_and_inner_tokens(
         self,
     ) -> None:
+        _JSON_RECURSION_DEPTH_CACHE.clear()
+        limit = _probe_test_json_recursion_limit()
+        target = limit + 100
+        n_obj = target // 2 + 1
+        n_arr = target // 3 + 1
         scrubber = SecretScrubber()
-        tok_obj = "rt-deep-obj-inner-secret-1111"
-        deep_objs = (
-            '{"connectionInfo": {"a": ' * 4000
-            + f'{{"connectionInfo": {{"token": "{tok_obj}"}}}}'
-            + "}}" * 4000
-        )
-        t0 = time.monotonic()
-        out_obj = _redact_json_text(deep_objs, scrubber)
-        self.assertLess(time.monotonic() - t0, 1.0)
-        assert out_obj is not None
-        self.assertNotIn(tok_obj, out_obj)
-        self.assertIn("[REDACTED]", out_obj)
-        self.assertEqual(scrubber.scrub_text(tok_obj), "[REDACTED]")
-
-        tok_arr = "rt-deep-arr-inner-secret-2222"
-        deep_arrs = (
-            '{"connectionInfo": {"a": [' * 2500
-            + f'{{"connectionInfo": {{"token": "{tok_arr}"}}}}'
-            + "]}}" * 2500
-        )
-        t0 = time.monotonic()
-        out_arr = _redact_json_text(deep_arrs, scrubber)
-        self.assertLess(time.monotonic() - t0, 1.0)
-        assert out_arr is not None
-        self.assertNotIn(tok_arr, out_arr)
-        self.assertIn("[REDACTED]", out_arr)
-        self.assertEqual(scrubber.scrub_text(tok_arr), "[REDACTED]")
-
-        # Unmatched '[' and stray ']' inside one object must not inflate
-        # sibling depth or block redaction after recursion_fail_depth is set.
-        tok_sib = "rt-deep-sibling-secret-3333"
-        sibling_payload = (
-            '{"connectionInfo": {"a": ' * 1500
-            + "{}"
-            + "}}" * 1500
-            + ' {"connectionInfo": {"bad": '
-            + "[" * 1500
-            + '}, "connectionInfo": {"token": "'
-            + tok_sib
-            + '", "stray": "x"}} ]]]'
-        )
-        t0 = time.monotonic()
-        out_sib = _redact_json_text(sibling_payload, scrubber)
-        self.assertLess(time.monotonic() - t0, 1.0)
-        assert out_sib is not None
-        self.assertNotIn(tok_sib, out_sib)
-        self.assertIn("[REDACTED]", out_sib)
-        self.assertEqual(scrubber.scrub_text(tok_sib), "[REDACTED]")
-
-        # End-to-end SSE frame redaction for deeply nested object/array text.
-        for tok_sse, inner_text in (
-            (
-                "rt-deep-sse-obj-4444",
-                '{"connectionInfo": {"a": ' * 2000
-                + '{"connectionInfo": {"token": "rt-deep-sse-obj-4444"}}'
-                + "}}" * 2000,
-            ),
-            (
-                "rt-deep-sse-arr-5555",
-                '{"connectionInfo": {"a": [' * 2000
-                + '{"connectionInfo": {"token": "rt-deep-sse-arr-5555"}}'
-                + "]}}" * 2000,
-            ),
-        ):
-            sse_scrubber = SecretScrubber()
-            frame_obj = {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "result": {"content": [{"type": "text", "text": inner_text}]},
-            }
-            raw_frame = (
-                f"data: {json.dumps(frame_obj)}".encode("utf-8")
+        with mock.patch.object(
+            upstream_colab,
+            "_probe_json_recursion_depth",
+            wraps=_probe_json_recursion_depth,
+        ) as probe_spy:
+            tok_obj = "rt-deep-obj-inner-secret-1111"
+            deep_objs = (
+                '{"connectionInfo": {"a": ' * n_obj
+                + f'{{"connectionInfo": {{"token": "{tok_obj}"}}}}'
+                + "}}" * n_obj
             )
             t0 = time.monotonic()
-            out_frame, _, _ = process_sse_frame(
-                raw_frame,
-                False,
-                sse_scrubber,
-                redact_payload=lambda o: _redact_connection_tokens(
-                    o, sse_scrubber
-                ),
-            )
+            out_obj = _redact_json_text(deep_objs, scrubber)
             self.assertLess(time.monotonic() - t0, 1.0)
-            decoded = out_frame.decode("utf-8")
-            self.assertNotIn(tok_sse, decoded)
-            self.assertIn("[REDACTED]", decoded)
-            self.assertEqual(sse_scrubber.scrub_text(tok_sse), "[REDACTED]")
+            assert out_obj is not None
+            self.assertNotIn(tok_obj, out_obj)
+            self.assertIn("[REDACTED]", out_obj)
+            self.assertEqual(scrubber.scrub_text(tok_obj), "[REDACTED]")
+
+            tok_arr = "rt-deep-arr-inner-secret-2222"
+            deep_arrs = (
+                '{"connectionInfo": {"a": [' * n_arr
+                + f'{{"connectionInfo": {{"token": "{tok_arr}"}}}}'
+                + "]}}" * n_arr
+            )
+            t0 = time.monotonic()
+            out_arr = _redact_json_text(deep_arrs, scrubber)
+            self.assertLess(time.monotonic() - t0, 1.0)
+            assert out_arr is not None
+            self.assertNotIn(tok_arr, out_arr)
+            self.assertIn("[REDACTED]", out_arr)
+            self.assertEqual(scrubber.scrub_text(tok_arr), "[REDACTED]")
+
+            # Unmatched '[' and stray ']' inside one object must not inflate
+            # sibling depth or block redaction after recursion_fail_depth is
+            # set.
+            tok_sib = "rt-deep-sibling-secret-3333"
+            sibling_payload = (
+                '{"connectionInfo": {"a": ' * n_obj
+                + "{}"
+                + "}}" * n_obj
+                + ' {"connectionInfo": {"bad": '
+                + "[" * target
+                + '}, "connectionInfo": {"token": "'
+                + tok_sib
+                + '", "stray": "x"}} ]]]'
+            )
+            t0 = time.monotonic()
+            out_sib = _redact_json_text(sibling_payload, scrubber)
+            self.assertLess(time.monotonic() - t0, 1.0)
+            assert out_sib is not None
+            self.assertNotIn(tok_sib, out_sib)
+            self.assertIn("[REDACTED]", out_sib)
+            self.assertEqual(scrubber.scrub_text(tok_sib), "[REDACTED]")
+
+            # End-to-end SSE frame redaction for deeply nested object/array
+            # text.
+            for tok_sse, inner_text in (
+                (
+                    "rt-deep-sse-obj-4444",
+                    '{"connectionInfo": {"a": ' * n_obj
+                    + '{"connectionInfo": {"token": "rt-deep-sse-obj-4444"}}'
+                    + "}}" * n_obj,
+                ),
+                (
+                    "rt-deep-sse-arr-5555",
+                    '{"connectionInfo": {"a": [' * n_arr
+                    + '{"connectionInfo": {"token": "rt-deep-sse-arr-5555"}}'
+                    + "]}}" * n_arr,
+                ),
+            ):
+                sse_scrubber = SecretScrubber()
+                frame_obj = {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {
+                        "content": [{"type": "text", "text": inner_text}]
+                    },
+                }
+                raw_frame = (
+                    f"data: {json.dumps(frame_obj)}".encode("utf-8")
+                )
+                t0 = time.monotonic()
+                out_frame, _, _ = process_sse_frame(
+                    raw_frame,
+                    False,
+                    sse_scrubber,
+                    redact_payload=lambda o: _redact_connection_tokens(
+                        o, sse_scrubber
+                    ),
+                )
+                self.assertLess(time.monotonic() - t0, 1.0)
+                decoded = out_frame.decode("utf-8")
+                self.assertNotIn(tok_sse, decoded)
+                self.assertIn("[REDACTED]", decoded)
+                self.assertEqual(
+                    sse_scrubber.scrub_text(tok_sse), "[REDACTED]"
+                )
+
+            self.assertGreaterEqual(probe_spy.call_count, 1)
+
+    def test_redact_embedded_json_closed_nested_invalid_early_errors(
+        self,
+    ) -> None:
+        cases = (
+            ("rt-early-err-1", '{"connectionInfo": {!"a": ', 2500),
+            (
+                "rt-early-err-50",
+                '{"connectionInfo": {"pad": "' + "x" * 38 + '", !"a": ',
+                1500,
+            ),
+            (
+                "rt-early-err-300",
+                '{"connectionInfo": {"pad": "' + "x" * 288 + '", !"a": ',
+                800,
+            ),
+        )
+        for tok, prefix, count in cases:
+            scrubber = SecretScrubber()
+            payload = (
+                prefix * count
+                + f'{{"connectionInfo": {{"token": "{tok}"}}}}'
+                + "}}" * count
+            )
+            t0 = time.monotonic()
+            out = _redact_json_text(payload, scrubber)
+            self.assertLess(time.monotonic() - t0, 1.0)
+            assert out is not None
+            self.assertNotIn(tok, out)
+            self.assertIn("[REDACTED]", out)
+            self.assertEqual(scrubber.scrub_text(tok), "[REDACTED]")
+
+    def test_redact_embedded_json_probe_boundary_valid_objects(self) -> None:
+        # Place string, keyword, number, and \uXXXX escapes across byte 256.
+        cases = (
+            (
+                "rt-bound-str-1111",
+                '{"pad": "' + "a" * 300 + '", "token": "rt-bound-str-1111"}',
+            ),
+            (
+                "rt-bound-kw-2222",
+                '{"pad": "' + "a" * 238 + '", "ok": true, "no": false, '
+                '"nil": null, "token": "rt-bound-kw-2222"}',
+            ),
+            (
+                "rt-bound-num-3333",
+                '{"pad": "' + "a" * 239 + '", "n": 1e-10, '
+                '"token": "rt-bound-num-3333"}',
+            ),
+            (
+                "rt-bound-uni-4444",
+                '{"pad": "' + "a" * 243 + '\\u0041", '
+                '"\\u0074oken": "rt-bound-uni-4444"}',
+            ),
+        )
+        for tok, obj_json in cases:
+            self.assertGreater(len(obj_json), 256)
+            scrubber = SecretScrubber()
+            prose = f'prefix {{"connectionInfo": {obj_json}}} tail'
+            out = _redact_json_text(prose, scrubber)
+            assert out is not None
+            self.assertNotIn(tok, out)
+            self.assertIn("[REDACTED]", out)
+            self.assertEqual(scrubber.scrub_text(tok), "[REDACTED]")
+
+    def test_probe_json_recursion_depth_cache(self) -> None:
+        limit = _probe_test_json_recursion_limit()
+        target = limit + 100
+        n_obj = target // 2 + 1
+        real_exceeds = upstream_colab._json_loads_exceeds_recursion
+
+        _JSON_RECURSION_DEPTH_CACHE.clear()
+        with mock.patch.object(
+            upstream_colab,
+            "_json_loads_exceeds_recursion",
+            wraps=real_exceeds,
+        ) as exceeds_spy:
+            for idx in range(2):
+                tok = f"rt-cache-secret-{idx}"
+                payload = (
+                    '{"connectionInfo": {"a": ' * n_obj
+                    + f'{{"connectionInfo": {{"token": "{tok}"}}}}'
+                    + "}}" * n_obj
+                )
+                scrubber = SecretScrubber()
+                out = _redact_json_text(payload, scrubber)
+                assert out is not None
+                self.assertNotIn(tok, out)
+                if idx == 0:
+                    first_calls = exceeds_spy.call_count
+                    self.assertGreater(first_calls, 0)
+                else:
+                    self.assertEqual(exceeds_spy.call_count, first_calls)
+
+        # Smaller max_depth must not poison the cache on miss or hit.
+        _JSON_RECURSION_DEPTH_CACHE.clear()
+        self.assertEqual(_probe_json_recursion_depth(50), 50)
+        self.assertEqual(_JSON_RECURSION_DEPTH_CACHE, {})
+        cached_limit = _probe_json_recursion_depth(target)
+        self.assertGreater(cached_limit, 50)
+        self.assertLess(cached_limit, target)
+        with mock.patch.object(
+            upstream_colab,
+            "_json_loads_exceeds_recursion",
+            wraps=real_exceeds,
+        ) as exceeds_spy:
+            self.assertEqual(_probe_json_recursion_depth(50), 50)
+            self.assertEqual(exceeds_spy.call_count, 0)
+        self.assertEqual(
+            _JSON_RECURSION_DEPTH_CACHE[sys.getrecursionlimit()], cached_limit
+        )
+
+        # Changing sys.setrecursionlimit must miss the old cache key.
+        old_rec = sys.getrecursionlimit()
+        try:
+            sys.setrecursionlimit(old_rec + 50)
+            with mock.patch.object(
+                upstream_colab,
+                "_json_loads_exceeds_recursion",
+                wraps=real_exceeds,
+            ) as exceeds_spy:
+                probed = _probe_json_recursion_depth(target)
+                self.assertGreater(probed, 50)
+                self.assertLess(probed, target)
+                self.assertGreater(exceeds_spy.call_count, 0)
+        finally:
+            sys.setrecursionlimit(old_rec)
+
+        # Monkeypatched json.loads must bypass the cache without overwriting.
+        real_loads = json.loads
+
+        def _fake_loads(s: str, *args: Any, **kwargs: Any) -> Any:
+            if s.count("[") >= 10:
+                raise RecursionError("synthetic limit")
+            return real_loads(s, *args, **kwargs)
+
+        with mock.patch(
+            "laughing_octo_spork.upstream_colab.json.loads", _fake_loads
+        ):
+            self.assertEqual(_probe_json_recursion_depth(25), 10)
+        self.assertEqual(
+            _JSON_RECURSION_DEPTH_CACHE[sys.getrecursionlimit()], cached_limit
+        )
+
+        # Cache is bounded to 16 entries and clears before inserting.
+        _JSON_RECURSION_DEPTH_CACHE.clear()
+        for key in range(1, 17):
+            _JSON_RECURSION_DEPTH_CACHE[key] = 100
+        _probe_json_recursion_depth(target)
+        self.assertEqual(len(_JSON_RECURSION_DEPTH_CACHE), 1)
+        self.assertIn(sys.getrecursionlimit(), _JSON_RECURSION_DEPTH_CACHE)
+
+    def test_redact_json_text_dumps_recursion_error_fallback(self) -> None:
+        scrubber = SecretScrubber()
+        tok = "rt-dumps-recursion-fallback-9999"
+        payload = json.dumps({"connectionInfo": {"token": tok}})
+        real_dumps = json.dumps
+        calls = 0
+
+        def _flaky_dumps(obj: Any, *args: Any, **kwargs: Any) -> str:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise RecursionError("simulated dumps recursion")
+            return real_dumps(obj, *args, **kwargs)
+
+        with mock.patch(
+            "laughing_octo_spork.upstream_colab.json.dumps", _flaky_dumps
+        ):
+            out = _redact_json_text(payload, scrubber)
+        assert out is not None
+        self.assertEqual(calls, 2)
+        self.assertNotIn(tok, out)
+        self.assertIn("[REDACTED]", out)
+        self.assertEqual(scrubber.scrub_text(tok), "[REDACTED]")

@@ -6,6 +6,7 @@ import http.client
 import json
 import re
 import socket
+import sys
 import threading
 import time
 from typing import Any, Callable, NoReturn
@@ -198,6 +199,35 @@ def _scan_brace_span(
     return cache.get(start)
 
 
+_JSON_DECODER = json.JSONDecoder()
+_JSON_PROBE_START_CHARS = 256
+_JSON_PROBE_MARGIN_CHARS = 16
+_STDLIB_JSON_LOADS = json.loads
+_JSON_RECURSION_CACHE_MAX = 16
+_JSON_RECURSION_DEPTH_CACHE: dict[int, int] = {}
+_JSON_RECURSION_DEPTH_LOCK = threading.Lock()
+
+
+def _loads_json_object_span(val: str, vstart: int, vend: int) -> Any:
+    """Decode val[vstart:vend], probing short prefixes to fail fast."""
+    span_len = vend - vstart
+    if span_len > _JSON_PROBE_START_CHARS:
+        chunk = _JSON_PROBE_START_CHARS
+        while chunk < span_len:
+            try:
+                _JSON_DECODER.raw_decode(val[vstart:vstart + chunk])
+            except json.JSONDecodeError as exc:
+                if (
+                    exc.pos < chunk - _JSON_PROBE_MARGIN_CHARS
+                    and not exc.msg.startswith("Unterminated string")
+                ):
+                    raise
+            else:
+                break
+            chunk *= 2
+    return json.loads(val[vstart:vend])
+
+
 def _json_loads_exceeds_recursion(depth: int) -> bool:
     try:
         json.loads("[" * depth + "]" * depth)
@@ -208,6 +238,13 @@ def _json_loads_exceeds_recursion(depth: int) -> bool:
 
 def _probe_json_recursion_depth(max_depth: int) -> int:
     """Find smallest depth <= max_depth that triggers RecursionError."""
+    use_cache = json.loads is _STDLIB_JSON_LOADS
+    rec_limit = sys.getrecursionlimit() if use_cache else 0
+    if use_cache:
+        with _JSON_RECURSION_DEPTH_LOCK:
+            cached = _JSON_RECURSION_DEPTH_CACHE.get(rec_limit)
+        if cached is not None:
+            return min(cached, max_depth)
     lo = 0
     hi = 1
     while hi < max_depth and not _json_loads_exceeds_recursion(hi):
@@ -221,6 +258,11 @@ def _probe_json_recursion_depth(max_depth: int) -> int:
             hi = mid
         else:
             lo = mid
+    if use_cache:
+        with _JSON_RECURSION_DEPTH_LOCK:
+            if len(_JSON_RECURSION_DEPTH_CACHE) >= _JSON_RECURSION_CACHE_MAX:
+                _JSON_RECURSION_DEPTH_CACHE.clear()
+            _JSON_RECURSION_DEPTH_CACHE[rec_limit] = hi
     return hi
 
 
@@ -293,7 +335,7 @@ def _redact_embedded_json(val: str, scrubber: SecretScrubber) -> str | None:
             continue
         vend, depth = span
         try:
-            conn_info = json.loads(val[vstart:vend])
+            conn_info = _loads_json_object_span(val, vstart, vend)
             if isinstance(conn_info, dict) and _redact_connection_tokens(
                 {"connectionInfo": conn_info}, scrubber
             ):
