@@ -98,14 +98,24 @@ def _req_str(data: Mapping[str, Any], key: str, fname: str) -> str:
     return val.strip()
 
 
+def parse_ascii_uint(raw: str) -> int | None:
+    """Parse an ASCII unsigned decimal integer, or return None."""
+    text = raw.strip(" \t\r\n")
+    if not text or not text.isascii() or not text.isdigit():
+        return None
+    return int(text)
+
+
 def _req_digits(data: Mapping[str, Any], key: str, fname: str) -> str:
     val = data.get(key)
     if isinstance(val, bool):
         raise ConfigError(f"{fname}: '{key}' must be numeric")
     if isinstance(val, int) and val > 0:
         return str(val)
-    if isinstance(val, str) and val.strip().isdigit() and int(val) > 0:
-        return val.strip()
+    if isinstance(val, str):
+        parsed = parse_ascii_uint(val)
+        if parsed is not None and parsed > 0:
+            return val.strip()
     raise ConfigError(f"{fname}: '{key}' must be a positive integer or digits")
 
 

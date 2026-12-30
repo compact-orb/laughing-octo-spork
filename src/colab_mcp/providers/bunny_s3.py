@@ -11,7 +11,7 @@ from typing import Any
 
 from ..config import BrokerError, BunnyS3Config
 from ..scrub import SecretScrubber
-from ._common import http_request
+from ._common import classify_http_status, http_request, scrub_error_body
 
 EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 MAX_LIST_LIMIT = 100
@@ -111,6 +111,13 @@ def _sign_v4(
     return sig
 
 
+_S3_FALLBACK_OVERRIDES: dict[int, str] = {
+    401: "upstream_error",
+    403: "upstream_error",
+    404: "upstream_error",
+}
+
+
 def _parse_xml_error(
     raw: bytes, status: int, scrubber: SecretScrubber
 ) -> BrokerError:
@@ -126,15 +133,12 @@ def _parse_xml_error(
                 message = elem.text.strip()
     except ET.ParseError:
         pass
-    message = scrubber.scrub_text(message)[:300]
+    message = scrub_error_body(message, scrubber)
     err_class = _XML_ERROR_MAP.get(code)
     if err_class is None:
-        if status == 429:
-            err_class = "quota_exceeded"
-        elif status == 504:
-            err_class = "upstream_timeout"
-        else:
-            err_class = "upstream_error"
+        err_class = classify_http_status(
+            status, overrides=_S3_FALLBACK_OVERRIDES
+        )
     hint = _XML_ERROR_HINTS.get(code)
     if code:
         detail = (

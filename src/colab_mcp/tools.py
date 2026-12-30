@@ -21,8 +21,6 @@ class ProviderAdapters:
     mint_github_token: Callable[..., dict[str, Any]] = github.mint_token
     s3_list_objects: Callable[..., dict[str, Any]] = bunny_s3.list_objects
     s3_presign: Callable[..., dict[str, Any]] = bunny_s3.presign
-    contents_ensure_dir: Callable[..., None] = contents_api.ensure_dir
-    contents_put_file: Callable[..., bool] = contents_api.put_file
     contents_ensure_dir_and_put_file: Callable[..., bool] = (
         contents_api.ensure_dir_and_put_file
     )

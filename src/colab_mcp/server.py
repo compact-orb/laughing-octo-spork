@@ -14,7 +14,7 @@ import time
 import uuid
 from typing import Any
 
-from .config import ConfigError, load_config
+from .config import ConfigError, load_config, parse_ascii_uint
 from .dispatch import (
     CONTROL_CONCURRENCY,
     EXECUTE_CONCURRENCY,
@@ -22,6 +22,7 @@ from .dispatch import (
     RATE_LIMITS,
     RATE_WINDOW_S,
     BrokerApp,
+    PreSerializedJson,
     RateLimiter,
     _jsonrpc_error,
     _mcp_tool_error,
@@ -223,25 +224,49 @@ class BoundedThreadingHTTPServer(http.server.HTTPServer):
         self.app.shutdown_event.set()
         super().shutdown()
 
+    def _drain_queue_locked(
+        self,
+    ) -> list[socket.socket | tuple[bytes, socket.socket]]:
+        queued_reqs: list[socket.socket | tuple[bytes, socket.socket]] = []
+        while True:
+            try:
+                item = self._queue.get_nowait()
+            except queue.Empty:
+                break
+            if item is not None:
+                queued_reqs.append(item[0])
+                self._queue_sem.release()
+        for _ in range(self._max_workers):
+            self._queue.put(None)
+        return queued_reqs
+
+    def _wait_for_active_requests(
+        self, timeout_s: float
+    ) -> list[socket.socket | tuple[bytes, socket.socket]]:
+        deadline = time.monotonic() + timeout_s
+        with self._active_lock:
+            while self._active_requests:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._active_cond.wait(timeout=remaining)
+            return list(self._active_requests)
+
+    def _join_workers(self, timeout_s: float) -> bool:
+        deadline = time.monotonic() + timeout_s
+        for worker in self._workers:
+            remaining = max(0.0, deadline - time.monotonic())
+            worker.join(timeout=remaining)
+        return all(not worker.is_alive() for worker in self._workers)
+
     def server_close(self) -> None:
         queued_reqs: list[socket.socket | tuple[bytes, socket.socket]] = []
         with self._active_lock:
             self._closing = True
-            if self._closed_once:
-                already_closed = True
-            else:
+            already_closed = self._closed_once
+            if not already_closed:
                 self._closed_once = True
-                already_closed = False
-                while True:
-                    try:
-                        item = self._queue.get_nowait()
-                    except queue.Empty:
-                        break
-                    if item is not None:
-                        queued_reqs.append(item[0])
-                        self._queue_sem.release()
-                for _ in range(self._max_workers):
-                    self._queue.put(None)
+                queued_reqs = self._drain_queue_locked()
         self.app.shutdown_event.set()
         super().server_close()
         if already_closed:
@@ -251,27 +276,17 @@ class BoundedThreadingHTTPServer(http.server.HTTPServer):
                 self.shutdown_request(req)
             except OSError:
                 pass
-        deadline = time.monotonic() + self._shutdown_grace_s
-        with self._active_lock:
-            while self._active_requests:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                self._active_cond.wait(timeout=remaining)
-            lingering = list(self._active_requests)
+        lingering = self._wait_for_active_requests(self._shutdown_grace_s)
         if lingering:
             self.app.upstream.abort_active()
             for req in lingering:
                 self._abort_request_socket(req)
-            abort_deadline = time.monotonic() + 0.5
-            with self._active_lock:
-                while self._active_requests:
-                    remaining = abort_deadline - time.monotonic()
-                    if remaining <= 0:
-                        break
-                    self._active_cond.wait(timeout=remaining)
+            self._wait_for_active_requests(0.5)
+        workers_exited = self._join_workers(0.5)
         with self._active_lock:
-            self._drained = len(self._active_requests) == 0
+            self._drained = (
+                len(self._active_requests) == 0 and workers_exited
+            )
 
 
 class McpRequestHandler(http.server.BaseHTTPRequestHandler):
@@ -295,8 +310,17 @@ class McpRequestHandler(http.server.BaseHTTPRequestHandler):
         status: int,
         payload: dict[str, Any],
         extra_headers: dict[str, str] | None = None,
+        json_bytes: bytes | None = None,
     ) -> None:
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        if json_bytes is not None:
+            body = json_bytes
+        elif (
+            isinstance(payload, PreSerializedJson)
+            and payload.json_bytes is not None
+        ):
+            body = payload.json_bytes
+        else:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -342,14 +366,14 @@ class McpRequestHandler(http.server.BaseHTTPRequestHandler):
         if "chunked" in te:
             return self._read_chunked_body()
         raw_len = self.headers.get("Content-Length")
-        if raw_len is None or not raw_len.isdigit():
+        length = parse_ascii_uint(raw_len) if raw_len is not None else None
+        if length is None:
             return (
                 None,
                 400,
                 "missing or invalid Content-Length header "
                 "(or Transfer-Encoding: chunked)",
             )
-        length = int(raw_len)
         if length > MAX_POST_BODY_BYTES:
             return (
                 None,
@@ -476,7 +500,13 @@ def main() -> int:
         )
         return 1
 
+    shutdown_started = False
+
     def _on_signal(_signum: int, _frame: Any) -> None:
+        nonlocal shutdown_started
+        if shutdown_started:
+            return
+        shutdown_started = True
         # Calling server.shutdown() on the main thread deadlocks serve_forever.
         threading.Thread(target=server.shutdown, daemon=True).start()
 

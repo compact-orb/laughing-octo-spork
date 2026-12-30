@@ -167,7 +167,7 @@ class TestScrubAndAudit(unittest.TestCase):
         finally:
             audit.close()
 
-    def test_concurrent_write_rotate_safety(self) -> None:
+    def test_concurrent_write_rotate_safety(self) -> None:  # noqa: C901
         audit = AuditLogger(
             self._tmp.name, self.scrubber, max_bytes=1024, backup_count=4
         )

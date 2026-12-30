@@ -11,6 +11,7 @@ from ..scrub import SecretScrubber
 from ._common import (
     CONNECT_TIMEOUT_S,
     READ_TIMEOUT_S,
+    check_http_error,
     http_request,
     parse_json_object,
     sign_rs256_jwt,
@@ -128,49 +129,34 @@ def _build_request_body(
     return perms, req_body
 
 
+_GITHUB_STATUS_OVERRIDES: dict[int, str] = {
+    401: "auth_error",
+}
+
+
 def _check_token_error(
     status: int, raw: bytes, scrubber: SecretScrubber
 ) -> None:
-    if status < 400:
-        return
-    msg = scrubber.scrub_text(raw.decode("utf-8", errors="replace"))[:300]
-    if status == 401:
-        raise BrokerError(
-            "auth_error",
-            "GitHub App auth failed (HTTP 401; check github_app.json "
-            f"app_id and github_app.pem): {msg}",
-            401,
-        )
-    if status == 403:
-        raise BrokerError(
-            "policy_rejected",
-            "GitHub App permission denied (HTTP 403; check installation "
-            f"permissions): {msg}",
-            403,
-        )
-    if status == 404:
-        raise BrokerError(
-            "runtime_not_found",
-            "GitHub installation or repository not found (HTTP 404; "
-            f"check installation_id and repositories): {msg}",
-            404,
-        )
-    if status == 429:
-        raise BrokerError(
-            "quota_exceeded",
-            f"GitHub token rate limited (HTTP 429): {msg}",
-            429,
-        )
-    if status == 504:
-        raise BrokerError(
-            "upstream_timeout",
-            f"GitHub token endpoint timed out (HTTP 504): {msg}",
-            504,
-        )
-    raise BrokerError(
-        "upstream_error",
-        f"GitHub token endpoint HTTP {status}: {msg}",
+    check_http_error(
         status,
+        raw,
+        scrubber,
+        label="GitHub token",
+        status_prefixes={
+            401: (
+                "GitHub App auth failed (HTTP 401; check github_app.json "
+                "app_id and github_app.pem)"
+            ),
+            403: (
+                "GitHub App permission denied (HTTP 403; check installation "
+                "permissions)"
+            ),
+            404: (
+                "GitHub installation or repository not found (HTTP 404; "
+                "check installation_id and repositories)"
+            ),
+        },
+        status_overrides=_GITHUB_STATUS_OVERRIDES,
     )
 
 

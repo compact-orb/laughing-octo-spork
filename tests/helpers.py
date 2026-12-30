@@ -6,6 +6,7 @@ import functools
 import http.server
 import json
 import socket
+import sys
 import threading
 from typing import Any, Callable
 
@@ -82,17 +83,20 @@ class FakeUpstreamServer:
         def _handler(
             req: http.server.BaseHTTPRequestHandler, _raw: bytes
         ) -> None:
-            req.send_response(status)
-            if content_type is not None:
-                req.send_header("Content-Type", content_type)
-            req.send_header("Content-Length", str(len(body)))
-            if not keep_alive and not has_conn:
-                req.send_header("Connection", "close")
-            for k, v in hdrs.items():
-                req.send_header(k, v)
-            req.end_headers()
-            if body:
-                req.wfile.write(body)
+            try:
+                req.send_response(status)
+                if content_type is not None:
+                    req.send_header("Content-Type", content_type)
+                req.send_header("Content-Length", str(len(body)))
+                if not keep_alive and not has_conn:
+                    req.send_header("Connection", "close")
+                for k, v in hdrs.items():
+                    req.send_header(k, v)
+                req.end_headers()
+                if body:
+                    req.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                return
 
         self.add_route(method, path, _handler)
 
@@ -131,7 +135,10 @@ class FakeUpstreamServer:
             def finish(self) -> None:
                 with outer._lock:
                     outer._active_socks.discard(self.connection)
-                super().finish()
+                try:
+                    super().finish()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
 
             def log_message(self, format: str, *args: Any) -> None:
                 return
@@ -162,7 +169,18 @@ class FakeUpstreamServer:
             do_PUT = _dispatch
             do_DELETE = _dispatch
 
-        self._server = http.server.ThreadingHTTPServer(
+        class _QuietThreadingHTTPServer(http.server.ThreadingHTTPServer):
+            def handle_error(
+                self,
+                request: socket.socket | tuple[bytes, socket.socket],
+                client_address: Any,
+            ) -> None:
+                _, exc, _ = sys.exc_info()
+                if isinstance(exc, (BrokenPipeError, ConnectionResetError)):
+                    return
+                super().handle_error(request, client_address)
+
+        self._server = _QuietThreadingHTTPServer(
             ("127.0.0.1", 0), _Handler
         )
         self._server.daemon_threads = False

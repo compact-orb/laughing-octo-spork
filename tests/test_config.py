@@ -9,7 +9,12 @@ import unittest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
-from colab_mcp.config import ConfigError, load_config
+from colab_mcp.config import (
+    ConfigError,
+    _req_digits,
+    load_config,
+    parse_ascii_uint,
+)
 from tests.helpers import cached_rsa_keypair_pem, write_json
 
 
@@ -179,3 +184,19 @@ class TestConfig(unittest.TestCase):
         with self.assertRaises(ConfigError) as ctx:
             load_config(self._env())
         self.assertIn("private key must be RSA", str(ctx.exception))
+
+    def test_parse_ascii_uint_and_req_digits_reject_unicode(self) -> None:
+        self.assertEqual(parse_ascii_uint("0"), 0)
+        self.assertEqual(parse_ascii_uint("  42\t\n"), 42)
+        for bad in ("", "   ", "²", "٢", "-1", "12a", "\u00a042"):
+            self.assertIsNone(parse_ascii_uint(bad))
+
+        self.assertEqual(
+            _req_digits({"app_id": " 123 "}, "app_id", "github_app.json"),
+            "123",
+        )
+        for bad_val in ("²", "٢", "", "   ", "0", 0, -5, True):
+            with self.assertRaises(ConfigError):
+                _req_digits(
+                    {"app_id": bad_val}, "app_id", "github_app.json"
+                )
