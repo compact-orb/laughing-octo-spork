@@ -187,25 +187,27 @@ def process_sse_frame(
     if not data_lines:
         if scrubber is not None:
             scrubbed = scrubber.scrub_text(text)
-            if scrubbed != text:
+            if scrubbed is not text:
                 return scrubbed.encode("utf-8"), None, False
         return frame, None, False
     parsed = decode_sse_json(data_lines)
     if parsed is None:
         if scrubber is not None:
             scrubbed = scrubber.scrub_text(text)
-            if scrubbed != text:
+            if scrubbed is not text:
                 return scrubbed.encode("utf-8"), None, False
         return frame, None, False
 
     rebuilt_needed = False
     if scrubber is not None:
         scrubbed_other = [scrubber.scrub_text(ln) for ln in other_lines]
-        if scrubbed_other != other_lines:
+        if any(
+            s is not orig for s, orig in zip(scrubbed_other, other_lines)
+        ):
             other_lines = scrubbed_other
             rebuilt_needed = True
         scrubbed_parsed = scrubber.scrub_obj(parsed)
-        if scrubbed_parsed != parsed:
+        if scrubbed_parsed is not parsed:
             parsed = scrubbed_parsed
             rebuilt_needed = True
 

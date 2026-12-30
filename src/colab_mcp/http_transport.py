@@ -7,12 +7,22 @@ import socket
 import ssl
 import threading
 import urllib.parse
+from typing import Mapping
 
 from .config import BrokerError
 from .scrub import SecretScrubber
 
 MAX_CHUNK_LINE_BYTES = 8192
 MAX_TRAILER_BYTES = 16384
+MAX_ERROR_BODY_CHARS = 300
+
+_DEFAULT_HTTP_ERROR_CLASSES: dict[int, str] = {
+    401: "token_expired",
+    403: "policy_rejected",
+    404: "runtime_not_found",
+    429: "quota_exceeded",
+    504: "upstream_timeout",
+}
 
 _DEFAULT_SSL_CONTEXT: ssl.SSLContext | None = None
 _SSL_CONTEXT_LOCK = threading.Lock()
@@ -30,19 +40,42 @@ def _default_ssl_context() -> ssl.SSLContext:
         return _DEFAULT_SSL_CONTEXT
 
 
-def map_http_error(status: int, message: str) -> BrokerError:
+def classify_http_status(
+    status: int,
+    overrides: Mapping[int, str] | None = None,
+) -> str:
+    """Classify an HTTP status code into a BrokerError error_class."""
+    if overrides is not None and status in overrides:
+        return overrides[status]
+    return _DEFAULT_HTTP_ERROR_CLASSES.get(status, "upstream_error")
+
+
+def map_http_error(
+    status: int,
+    message: str,
+    *,
+    overrides: Mapping[int, str] | None = None,
+) -> BrokerError:
     """Map upstream HTTP status codes to structured BrokerError classes."""
-    if status == 401:
-        return BrokerError("token_expired", message, status)
-    if status == 403:
-        return BrokerError("policy_rejected", message, status)
-    if status == 404:
-        return BrokerError("runtime_not_found", message, status)
-    if status == 429:
-        return BrokerError("quota_exceeded", message, status)
-    if status == 504:
-        return BrokerError("upstream_timeout", message, status)
-    return BrokerError("upstream_error", message, status)
+    return BrokerError(
+        classify_http_status(status, overrides=overrides),
+        message,
+        status,
+    )
+
+
+def scrub_error_body(
+    raw: bytes | str,
+    scrubber: SecretScrubber,
+    limit: int = MAX_ERROR_BODY_CHARS,
+) -> str:
+    """Decode (if bytes), scrub secrets, and truncate an error body."""
+    text = (
+        raw.decode("utf-8", errors="replace")
+        if isinstance(raw, bytes)
+        else raw
+    )
+    return scrubber.scrub_text(text)[:limit]
 
 
 def open_host_connection(

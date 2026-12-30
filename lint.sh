@@ -49,7 +49,7 @@ run_lint() {
     shellcheck lint.sh
     echo "==> Running flake8"
     require_cmd flake8
-    flake8 --max-line-length=80 src tests
+    flake8 src tests
     echo "==> Running mypy --strict"
     require_cmd mypy
     mypy --strict src tests

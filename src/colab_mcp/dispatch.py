@@ -88,12 +88,32 @@ def _jsonrpc_error(
     }
 
 
-def _mcp_tool_ok(payload: dict[str, Any]) -> dict[str, Any]:
+class PreSerializedJson(dict[str, Any]):
+    """Dict response carrying pre-serialized UTF-8 JSON bytes."""
+
+    def __init__(
+        self,
+        mapping: dict[str, Any],
+        json_bytes: bytes | None = None,
+    ) -> None:
+        super().__init__(mapping)
+        self.json_bytes = json_bytes
+
+
+def _mcp_tool_ok(
+    payload: dict[str, Any],
+    serialized_text: str | None = None,
+) -> dict[str, Any]:
+    text = (
+        serialized_text
+        if serialized_text is not None
+        else json.dumps(payload, ensure_ascii=False)
+    )
     return {
         "content": [
             {
                 "type": "text",
-                "text": json.dumps(payload, ensure_ascii=False),
+                "text": text,
             }
         ],
         "structuredContent": payload,
@@ -535,7 +555,8 @@ class BrokerApp:
             self._tool_context(), args, request_id
         )
         dur_ms = int((time.monotonic() - t0) * 1000)
-        bytes_out = len(json.dumps(payload).encode("utf-8"))
+        payload_text = json.dumps(payload, ensure_ascii=False)
+        bytes_out = len(payload_text.encode("utf-8"))
         degraded = self._write_completed(
             self._audit_record(
                 request_id=request_id,
@@ -551,14 +572,18 @@ class BrokerApp:
             ),
             tool,
         )
+        serialized_text: str | None = payload_text
         if degraded and isinstance(payload, dict):
             payload = dict(payload)
             payload["audit_degraded"] = True
+            serialized_text = None
         return (
             {
                 "jsonrpc": "2.0",
                 "id": rpc_id,
-                "result": _mcp_tool_ok(payload),
+                "result": _mcp_tool_ok(
+                    payload, serialized_text=serialized_text
+                ),
             },
             {},
         )
@@ -606,9 +631,16 @@ class BrokerApp:
             )
         )
         dur_ms = int((time.monotonic() - t0) * 1000)
-        out_bytes = (
-            len(json.dumps(body).encode("utf-8")) if body is not None else 0
-        )
+        raw_bytes: bytes | None = None
+        if isinstance(body, dict):
+            raw_bytes = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            out_bytes = len(raw_bytes)
+        elif body is not None:
+            out_bytes = len(
+                json.dumps(body, ensure_ascii=False).encode("utf-8")
+            )
+        else:
+            out_bytes = 0
         degraded = self._write_completed(
             self._audit_record(
                 request_id=request_id,
@@ -628,7 +660,7 @@ class BrokerApp:
         )
         if sse_started or dropped:
             return None, resp_hdrs
-        resp_obj = (
+        resp_obj: dict[str, Any] = (
             body
             if isinstance(body, dict)
             else {"jsonrpc": "2.0", "id": rpc_id, "result": {}}
@@ -637,6 +669,9 @@ class BrokerApp:
             res_part = resp_obj.get("result")
             if isinstance(res_part, dict):
                 res_part["audit_degraded"] = True
+            return resp_obj, resp_hdrs
+        if raw_bytes is not None:
+            return PreSerializedJson(resp_obj, json_bytes=raw_bytes), resp_hdrs
         return resp_obj, resp_hdrs
 
     def _finish_error(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import http.client
 import http.server
 import io
@@ -1041,10 +1042,14 @@ class TestServer(unittest.TestCase):
             audit = AuditLogger(self._tmp.name, sc)
             app = BrokerApp(cfg, scrubber=sc, audit=audit, upstream=upstream)
             try:
-                with mock.patch.object(
-                    audit,
-                    "write_event",
-                    side_effect=AuditWriteError("disk full"),
+                stderr_buf = io.StringIO()
+                with (
+                    contextlib.redirect_stderr(stderr_buf),
+                    mock.patch.object(
+                        audit,
+                        "write_event",
+                        side_effect=AuditWriteError("disk full"),
+                    ),
                 ):
                     r_presign, _ = app.handle_tool_call(
                         1, "s3_presign", {"key": "k", "method": "GET"},
@@ -1062,6 +1067,21 @@ class TestServer(unittest.TestCase):
                     )
                     assert r_del is not None
                     self.assertTrue(r_del["result"]["audit_degraded"])
+                err_text = stderr_buf.getvalue()
+                self.assertIn(
+                    "colab-mcp audit preflight error (s3_presign): disk full",
+                    err_text,
+                )
+                self.assertIn(
+                    "colab-mcp audit preflight error (delete_runtime): "
+                    "disk full",
+                    err_text,
+                )
+                self.assertIn(
+                    "colab-mcp audit complete error (delete_runtime): "
+                    "disk full",
+                    err_text,
+                )
             finally:
                 audit.close()
 
@@ -1087,13 +1107,22 @@ class TestServer(unittest.TestCase):
 
         app = BrokerApp(cfg, scrubber=sc, audit=audit)
         try:
-            with mock.patch.object(
-                audit, "write_event", side_effect=_fail_second
+            stderr_buf = io.StringIO()
+            with (
+                contextlib.redirect_stderr(stderr_buf),
+                mock.patch.object(
+                    audit, "write_event", side_effect=_fail_second
+                ),
             ):
                 resp, _ = app.handle_tool_call(
                     1, "s3_presign", {"key": "f", "method": "PUT"},
                     "ps-1", None, 10,
                 )
+            self.assertIn(
+                "colab-mcp audit complete error (s3_presign): "
+                "post-call io error",
+                stderr_buf.getvalue(),
+            )
             assert resp is not None
             payload = resp["result"]["structuredContent"]
             self.assertTrue(payload["audit_degraded"])
@@ -1377,24 +1406,28 @@ class TestServer(unittest.TestCase):
                 finally:
                     req_done.set()
 
+            stderr_buf = io.StringIO()
             client_th = threading.Thread(target=_call)
-            client_th.start()
-            try:
-                self.assertTrue(entered.wait(timeout=3.0))
-                t0 = time.monotonic()
-                srv.shutdown()
-                srv.server_close()
-                srv.server_close()  # idempotent second call
-                elapsed = time.monotonic() - t0
-                self.assertLess(elapsed, 2.0)
-                self.assertTrue(srv.drained)
-                self.assertTrue(req_done.wait(timeout=2.0))
-            finally:
-                srv.server_close()
-                upstream.close()
-                th.join(timeout=5)
-                client_th.join(timeout=5)
-                app.audit.close()
+            with contextlib.redirect_stderr(stderr_buf):
+                client_th.start()
+                try:
+                    self.assertTrue(entered.wait(timeout=3.0))
+                    t0 = time.monotonic()
+                    srv.shutdown()
+                    srv.server_close()
+                    srv.server_close()  # idempotent second call
+                    elapsed = time.monotonic() - t0
+                    self.assertLess(elapsed, 2.0)
+                    self.assertTrue(srv.drained)
+                    self.assertTrue(req_done.wait(timeout=2.0))
+                finally:
+                    srv.server_close()
+                    upstream.close()
+                    th.join(timeout=5)
+                    client_th.join(timeout=5)
+                    app.audit.close()
+            for line in stderr_buf.getvalue().splitlines():
+                self.assertIn("colab-mcp request error:", line)
 
     def test_main_skips_audit_close_when_not_drained(self) -> None:
         cfg = _cfg(self._tmp.name)
@@ -1808,3 +1841,280 @@ class TestServer(unittest.TestCase):
                 th.join(timeout=5)
                 client_th.join(timeout=5)
                 app.audit.close()
+
+    def test_post_content_length_ascii_validation(self) -> None:
+        cfg = _cfg(self._tmp.name)
+        app = BrokerApp(cfg)
+        srv, th, port = self._start_server(app)
+        try:
+            # Non-ASCII digit byte 0xb2 ('²') returns HTTP 400 JSON-RPC -32700.
+            raw_bad = (
+                b"POST /mcp HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Content-Length: \xb2\r\n\r\n"
+            )
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+                s.sendall(raw_bad)
+                chunks: list[bytes] = []
+                while True:
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+            resp_raw = b"".join(chunks)
+            head, _, body = resp_raw.partition(b"\r\n\r\n")
+            self.assertIn(b"400 ", head)
+            err_doc = json.loads(body.decode("utf-8"))
+            self.assertEqual(err_doc["error"]["code"], -32700)
+
+            # Whitespace-padded ASCII Content-Length is accepted.
+            ping = json.dumps(
+                {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+            ).encode("utf-8")
+            raw_ok = (
+                b"POST /mcp HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                + f"Content-Length:   {len(ping)}  \r\n\r\n".encode("ascii")
+                + ping
+            )
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+                s.sendall(raw_ok)
+                chunks_ok: list[bytes] = []
+                while True:
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        break
+                    chunks_ok.append(chunk)
+            head_ok, _, body_ok = b"".join(chunks_ok).partition(b"\r\n\r\n")
+            self.assertIn(b"200 ", head_ok)
+            self.assertEqual(json.loads(body_ok.decode("utf-8"))["result"], {})
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=5)
+            app.audit.close()
+            app.upstream.close()
+
+    def test_server_close_joins_workers_and_tracks_drained(self) -> None:
+        cfg = _cfg(self._tmp.name)
+        app = BrokerApp(cfg)
+        srv, th, _ = self._start_server(app, shutdown_grace_s=0.1)
+        try:
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=5)
+            self.assertTrue(srv.drained)
+            self.assertTrue(all(not w.is_alive() for w in srv._workers))
+        finally:
+            app.audit.close()
+            app.upstream.close()
+
+        # If a worker stays alive past the join deadline, drained is False.
+        app2 = BrokerApp(cfg)
+        srv2, th2, _ = self._start_server(app2, shutdown_grace_s=0.05)
+        fake_stuck = mock.MagicMock()
+        fake_stuck.is_alive.return_value = True
+        srv2._workers.append(fake_stuck)
+        try:
+            srv2.shutdown()
+            srv2.server_close()
+            th2.join(timeout=5)
+            self.assertFalse(srv2.drained)
+            fake_stuck.join.assert_called_once()
+        finally:
+            app2.audit.close()
+            app2.upstream.close()
+
+    def test_signal_handler_one_shot_guard(self) -> None:
+        cfg = _cfg(self._tmp.name)
+        fake_srv = mock.MagicMock()
+        fake_srv.drained = True
+        fake_app = mock.MagicMock()
+        handlers: dict[int, Any] = {}
+
+        def _capture(sig: int, fn: Any) -> None:
+            handlers[sig] = fn
+
+        def _serve() -> None:
+            handlers[signal.SIGTERM](signal.SIGTERM, None)
+            handlers[signal.SIGTERM](signal.SIGTERM, None)
+            handlers[signal.SIGINT](signal.SIGINT, None)
+
+        fake_srv.serve_forever.side_effect = _serve
+        started: list[Any] = []
+        real_thread = threading.Thread
+
+        def _spy_thread(*args: Any, **kwargs: Any) -> threading.Thread:
+            th = real_thread(*args, **kwargs)
+            started.append(th)
+            return th
+
+        with (
+            mock.patch("colab_mcp.server.load_config", return_value=cfg),
+            mock.patch("colab_mcp.server.BrokerApp", return_value=fake_app),
+            mock.patch(
+                "colab_mcp.server.BoundedThreadingHTTPServer",
+                return_value=fake_srv,
+            ),
+            mock.patch("signal.signal", side_effect=_capture),
+            mock.patch("threading.Thread", side_effect=_spy_thread),
+        ):
+            rc = main()
+        for th in started:
+            th.join(timeout=2)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(started), 1)
+        fake_srv.shutdown.assert_called_once()
+
+    def test_single_pass_json_serialization_and_degraded_fallback(
+        self,
+    ) -> None:
+        from colab_mcp.dispatch import PreSerializedJson
+
+        with FakeUpstreamServer() as up:
+            up.add_json_route("POST", "/token", 200, {"access_token": "ya29.t"})
+            up_resp = {
+                "jsonrpc": "2.0",
+                "id": 7,
+                "result": {"runtimes": ["r1"], "note": "café"},
+            }
+            up.add_json_route("POST", "/mcp", 200, up_resp)
+            sc = SecretScrubber()
+            cfg = _cfg(self._tmp.name, with_bunny=True)
+            upstream = UpstreamColabClient(
+                cfg.colab_adc,
+                sc,
+                mcp_url=f"{up.url}/mcp",
+                token_url=f"{up.url}/token",
+            )
+            app = BrokerApp(cfg, scrubber=sc, upstream=upstream)
+            srv, th, port = self._start_server(app)
+            try:
+                real_dumps = json.dumps
+                seen_objs: list[Any] = []
+
+                def _counting_dumps(obj: Any, *a: Any, **kw: Any) -> str:
+                    seen_objs.append(obj)
+                    return real_dumps(obj, *a, **kw)
+
+                # 1) Upstream response is serialized once across dispatch+HTTP.
+                with mock.patch("json.dumps", side_effect=_counting_dumps):
+                    st, _, raw = _http_req(
+                        port,
+                        "POST",
+                        "/mcp",
+                        real_dumps(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": 7,
+                                "method": "tools/call",
+                                "params": {
+                                    "name": "list_runtimes",
+                                    "arguments": {},
+                                },
+                            }
+                        ).encode("utf-8"),
+                    )
+                self.assertEqual(st, 200)
+                self.assertEqual(json.loads(raw), up_resp)
+                up_dumps = [o for o in seen_objs if o == up_resp]
+                self.assertEqual(len(up_dumps), 1)
+
+                # 2) Direct dispatch returns PreSerializedJson with exact bytes.
+                st2, body2, _ = app.dispatch_jsonrpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 7,
+                        "method": "tools/call",
+                        "params": {"name": "list_runtimes", "arguments": {}},
+                    },
+                    request_id="req-pre",
+                )
+                self.assertEqual(st2, 200)
+                self.assertIsInstance(body2, PreSerializedJson)
+                assert isinstance(body2, PreSerializedJson)
+                self.assertEqual(
+                    body2.json_bytes,
+                    real_dumps(up_resp, ensure_ascii=False).encode("utf-8"),
+                )
+
+                # 3) Custom tool payload is serialized once in _execute_custom.
+                seen_objs.clear()
+                with mock.patch("json.dumps", side_effect=_counting_dumps):
+                    custom_resp, _ = app.handle_tool_call(
+                        8,
+                        "s3_presign",
+                        {"key": "a/b.bin", "method": "GET"},
+                        "req-custom",
+                        None,
+                        10,
+                    )
+                assert custom_resp is not None
+                payload = custom_resp["result"]["structuredContent"]
+                self.assertEqual(
+                    custom_resp["result"]["content"][0]["text"],
+                    real_dumps(payload, ensure_ascii=False),
+                )
+                payload_dumps = [o for o in seen_objs if o == payload]
+                self.assertEqual(len(payload_dumps), 1)
+
+                # 4) audit_degraded on upstream drops PreSerializedJson cache.
+                stderr_buf = io.StringIO()
+                with (
+                    contextlib.redirect_stderr(stderr_buf),
+                    mock.patch.object(
+                        app.audit,
+                        "write_event",
+                        side_effect=AuditWriteError("io err"),
+                    ),
+                ):
+                    st3, _, raw3 = _http_req(
+                        port,
+                        "POST",
+                        "/mcp",
+                        real_dumps(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": 7,
+                                "method": "tools/call",
+                                "params": {
+                                    "name": "list_runtimes",
+                                    "arguments": {},
+                                },
+                            }
+                        ).encode("utf-8"),
+                    )
+                self.assertEqual(st3, 200)
+                dec3 = json.loads(raw3)
+                self.assertTrue(dec3["result"]["audit_degraded"])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                th.join(timeout=5)
+                upstream.close()
+                app.audit.close()
+
+    def test_provider_adapters_rejects_removed_dead_fields(self) -> None:
+        for kw in ("contents_ensure_dir", "contents_put_file"):
+            with self.assertRaises(TypeError):
+                ProviderAdapters(**{kw: lambda *a, **k: None})  # type: ignore
+
+    def test_fake_upstream_aborted_client_emits_no_stderr(self) -> None:
+        stderr_buf = io.StringIO()
+        big_body = b"x" * (256 * 1024)
+        with (
+            contextlib.redirect_stderr(stderr_buf),
+            FakeUpstreamServer() as srv,
+        ):
+            srv.add_raw_route("GET", "/big", 200, big_body)
+            host_port = srv.url.removeprefix("http://").split(":")
+            sock = socket.create_connection(
+                (host_port[0], int(host_port[1])), timeout=5
+            )
+            try:
+                sock.sendall(b"GET /big HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                sock.recv(64)
+            finally:
+                sock.close()
+            time.sleep(0.05)
+        self.assertEqual(stderr_buf.getvalue(), "")

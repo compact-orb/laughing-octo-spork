@@ -13,6 +13,7 @@ from ..scrub import SecretScrubber
 from ._common import (
     CONNECT_TIMEOUT_S,
     READ_TIMEOUT_S,
+    check_http_error,
     http_request,
     parse_json_object,
     sign_rs256_jwt,
@@ -55,42 +56,36 @@ def build_jwt_assertion(
     )
 
 
+_GCP_STATUS_OVERRIDES: dict[int, str] = {
+    400: "auth_error",
+    401: "auth_error",
+    404: "upstream_error",
+}
+
+
 def _check_token_error(
     status: int, raw: bytes, scrubber: SecretScrubber
 ) -> None:
-    if status < 400:
-        return
-    msg = scrubber.scrub_text(raw.decode("utf-8", errors="replace"))[:300]
-    if status in (400, 401):
-        raise BrokerError(
-            "auth_error",
-            f"GCP token rejected (HTTP {status}; check gcp_sa.json "
-            f"key and host clock skew): {msg}",
-            status,
-        )
-    if status == 403:
-        raise BrokerError(
-            "policy_rejected",
-            "GCP token forbidden (HTTP 403; check service account IAM "
-            f"roles and API enablement): {msg}",
-            status,
-        )
-    if status == 429:
-        raise BrokerError(
-            "quota_exceeded",
-            f"GCP token rate limited (HTTP 429): {msg}",
-            429,
-        )
-    if status == 504:
-        raise BrokerError(
-            "upstream_timeout",
-            f"GCP token endpoint timed out (HTTP 504): {msg}",
-            504,
-        )
-    raise BrokerError(
-        "upstream_error",
-        f"GCP token endpoint HTTP {status}: {msg}",
+    check_http_error(
         status,
+        raw,
+        scrubber,
+        label="GCP token",
+        status_prefixes={
+            400: (
+                "GCP token rejected (HTTP 400; check gcp_sa.json "
+                "key and host clock skew)"
+            ),
+            401: (
+                "GCP token rejected (HTTP 401; check gcp_sa.json "
+                "key and host clock skew)"
+            ),
+            403: (
+                "GCP token forbidden (HTTP 403; check service account IAM "
+                "roles and API enablement)"
+            ),
+        },
+        status_overrides=_GCP_STATUS_OVERRIDES,
     )
 
 

@@ -349,7 +349,8 @@ src/colab_mcp/
     github.py          App RS256 JWT -> 1-hour installation token
     bunny_s3.py        Path-style SigV4 ListObjectsV2 + presigned GET/PUT
   scrub.py             Exact-value TTL ring + regex secret scrubber
-  audit.py             RotatingFileHandler JSONL writer + streaming reader
+  audit.py             RotatingFileHandler JSONL writer + snapshot delegation
+  audit_reader.py      Read-only cursor codec + bounded reverse log scanner
 ```
 
 `config.py` owns all startup credential validation across providers; each
@@ -997,7 +998,7 @@ once deployed behind `mcp-auth-proxy@colab-mcp`.
         PEM blocks, and AWS query params preserving key names
         (`X-Amz-Signature=[REDACTED]`, etc.).
 7.  `src/colab_mcp/audit.py` (Implemented)
-    *   **Type / Scope:** Audit Writer & Chunked Streaming Reader
+    *   **Type / Scope:** Audit Writer & Snapshot Delegation
     *   **Implemented:** Wrap stdlib `RotatingFileHandler` with bare
         `%(message)s` formatter (`maxBytes=10*1024*1024`, `backupCount=4`,
         mutex-protected) writing `<state_dir>/audit.jsonl` (files scanned:
@@ -1011,19 +1012,23 @@ once deployed behind `mcp-auth-proxy@colab-mcp`.
         `write_event(record)` (assigning monotonic UTC timestamps under the
         write lock, raising `AuditWriteError` on failure, setting recoverable
         `degraded=True` for `/healthz`/`is_writable()` and sticky
-        `ever_write_failed=True` until process restart for `read_audit_log`)
-        and `query(since, until, tool, request_id, limit=50, cursor=None)`
-        using a non-blocking descriptor snapshot (`ExitStack`), 64 KiB
-        backward chunked scan, configurable scan budget (default 4 MiB),
-        positioned opaque cursor (hashed file identity + byte offset,
-        backward-compatible with `[ts, request_id, phase]`) with boundary
-        probing and timestamp binary-search fallback across rotated files,
-        setting `audit_degraded` on prior write failure, `corrupt_seen`, or
-        `read_error`, and raising `InvalidCursorError` (mapped to
-        `policy_rejected` for invalid `cursor` or malformed `since`/`until`,
-        while MCP `tools/call` enforces `limit` 1..200 via `-32602`). No
-        edit/delete methods.
-8.  `src/colab_mcp/http_transport.py` (Implemented)
+        `ever_write_failed=True` until process restart for `read_audit_log`),
+        `is_writable()` (returning `False` when closed or degraded), and
+        `query(...)` snapshotting rotated file descriptors under `self._lock`
+        and delegating scanning to `audit_reader`. Re-export cursor helpers and
+        `InvalidCursorError` for caller compatibility. No edit/delete methods.
+8.  `src/colab_mcp/audit_reader.py` (Implemented)
+    *   **Type / Scope:** Read-Only Audit Cursor Codec & Bounded Reverse Scanner
+    *   **Implemented:** Cursor encoding/decoding (3-element legacy, 5-element
+        positioned, and byte-position resume checkpoints), query parameter
+        validation (`InvalidCursorError`, mapped to `policy_rejected` for
+        invalid `cursor` or malformed `since`/`until`, while MCP `tools/call`
+        enforces `limit` 1..200 via `-32602`), file-bound probing, timestamp
+        binary-search fallback across rotated files preserving `until`,
+        64 KiB backward chunked scan with configurable budget (default 4 MiB),
+        early exit at `since - 5s`, and `audit_degraded` reporting on prior
+        write failure, `corrupt_seen`, or `read_error`.
+9.  `src/colab_mcp/http_transport.py` (Implemented)
     *   **Type / Scope:** Shared HTTP Transport & Chunked Decoder
     *   **Implemented:** Cached process-wide TLS `SSLContext`,
         `open_host_connection()`, `open_connection()`,

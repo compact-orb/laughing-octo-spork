@@ -13,7 +13,7 @@ import socket
 import threading
 import time
 import urllib.parse
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
@@ -21,9 +21,12 @@ from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
 from ..config import BrokerError
 from ..http_transport import (
+    classify_http_status,
     connect_with_read_timeout,
+    map_http_error,
     open_connection,
     read_bounded,
+    scrub_error_body,
     scrub_transport_error,
 )
 from ..scrub import SecretScrubber
@@ -332,3 +335,49 @@ def parse_json_object(raw: bytes, label: str) -> dict[str, Any]:
             "upstream_error", f"{label} response must be a JSON object"
         )
     return data
+
+
+def check_http_error(
+    status: int,
+    raw: bytes,
+    scrubber: SecretScrubber,
+    *,
+    label: str,
+    status_prefixes: Mapping[int, str],
+    status_overrides: Mapping[int, str] | None = None,
+) -> None:
+    """Raise a scrubbed BrokerError when a provider HTTP status >= 400."""
+    if status < 400:
+        return
+    msg = scrub_error_body(raw, scrubber)
+    prefix = status_prefixes.get(status)
+    if prefix is not None:
+        detail = f"{prefix}: {msg}"
+    elif status == 429:
+        detail = f"{label} rate limited (HTTP 429): {msg}"
+    elif status == 504:
+        detail = f"{label} endpoint timed out (HTTP 504): {msg}"
+    else:
+        detail = f"{label} endpoint HTTP {status}: {msg}"
+    raise map_http_error(status, detail, overrides=status_overrides)
+
+
+__all__ = [
+    "CONNECT_TIMEOUT_S",
+    "IDLE_CONNECTION_TTL_S",
+    "MAX_IDLE_HOSTS",
+    "MAX_IDLE_PER_HOST",
+    "MAX_PROVIDER_RESPONSE_BYTES",
+    "READ_TIMEOUT_S",
+    "b64url",
+    "check_http_error",
+    "classify_http_status",
+    "close_provider_pool",
+    "http_request",
+    "load_rsa_private_key",
+    "map_http_error",
+    "parse_json_object",
+    "scrub_error_body",
+    "sign_rs256_jwt",
+    "token_fingerprint",
+]
