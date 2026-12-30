@@ -59,7 +59,8 @@ Store credentials in a private directory (mode `0700`) with regular files
 1. **Required: `colab_adc.json`**
    Enable `colaboratory.googleapis.com` in a Google Cloud project, then run:
    ```bash
-   gcloud auth application-default login
+   gcloud auth application-default login \
+     --scopes="openid,https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/colaboratory"
    gcloud auth application-default set-quota-project <PROJECT_ID>
    ```
    Copy `~/.config/gcloud/application_default_credentials.json` to
