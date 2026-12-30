@@ -153,8 +153,10 @@ Environment variables (`src/laughing_octo_spork/config.py`):
 
 - `LAUGHING_OCTO_SPORK_CREDENTIALS_DIR` (required unless
   `CREDENTIALS_DIRECTORY` is set): directory with `colab_adc.json` and optional
-  provider files. Falls back to `$CREDENTIALS_DIRECTORY/laughing-octo-spork`
-  (systemd `LoadCredential=laughing-octo-spork:/path/to/creds`).
+  provider files. Falls back to `$CREDENTIALS_DIRECTORY`, resolving
+  `laughing-octo-spork_<filename>` (systemd
+  `LoadCredential=laughing-octo-spork:/path/to/creds`) or `<filename>`
+  (per-file `LoadCredential=`).
 - `LAUGHING_OCTO_SPORK_STATE_DIR` (required unless `STATE_DIRECTORY` is set):
   writable directory for `audit.jsonl*`. Falls back to `$STATE_DIRECTORY`.
 - `LAUGHING_OCTO_SPORK_HOST` (optional, default `127.0.0.1`): bind address.

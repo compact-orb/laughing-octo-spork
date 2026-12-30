@@ -77,17 +77,78 @@ class TestConfig(unittest.TestCase):
         self.assertIsNone(cfg.s3)
 
     def test_systemd_env_fallbacks(self) -> None:
-        sub = os.path.join(self.creds, "laughing-octo-spork")
-        os.makedirs(sub)
-        write_json(os.path.join(sub, "colab_adc.json"), _valid_adc())
+        priv_pem, _ = cached_rsa_keypair_pem()
+        # LoadCredential=laughing-octo-spork:<dir> flattens with ID_ prefix.
+        prefixed_dir = os.path.join(self._tmp.name, "sys_prefixed")
+        os.makedirs(prefixed_dir)
+        prefix = "laughing-octo-spork_"
+        write_json(
+            os.path.join(prefixed_dir, f"{prefix}colab_adc.json"),
+            _valid_adc(),
+        )
+        write_json(
+            os.path.join(prefixed_dir, f"{prefix}gcp_sa.json"),
+            {
+                "type": "service_account",
+                "project_id": "sandbox-p",
+                "client_email": "sa@sandbox-p.iam.gserviceaccount.com",
+                "private_key": priv_pem,
+                "token_uri": "https://oauth2.googleapis.com/token",
+            },
+        )
+        write_json(
+            os.path.join(prefixed_dir, f"{prefix}github_app.json"),
+            {"app_id": "11", "installation_id": "22"},
+        )
+        with open(
+            os.path.join(prefixed_dir, f"{prefix}github_app.pem"),
+            "w",
+            encoding="utf-8",
+        ) as fh:
+            fh.write(priv_pem)
+        write_json(
+            os.path.join(prefixed_dir, f"{prefix}s3.json"),
+            {
+                "endpoint_url": "https://s3.example.com",
+                "region": "us-east-1",
+                "bucket": "zone-1",
+                "access_key_id": "ak",
+                "secret_access_key": "sk",
+            },
+        )
         cfg = load_config(
+            {
+                "CREDENTIALS_DIRECTORY": prefixed_dir,
+                "STATE_DIRECTORY": self.state,
+            }
+        )
+        self.assertEqual(cfg.credentials_dir, prefixed_dir)
+        self.assertEqual(cfg.state_dir, self.state)
+        self.assertIsNotNone(cfg.gcp_sa)
+        self.assertIsNotNone(cfg.github_app)
+        self.assertIsNotNone(cfg.s3)
+
+        # Per-file LoadCredential= puts unprefixed files directly in the dir.
+        write_json(os.path.join(self.creds, "colab_adc.json"), _valid_adc())
+        cfg_plain = load_config(
             {
                 "CREDENTIALS_DIRECTORY": self.creds,
                 "STATE_DIRECTORY": self.state,
             }
         )
-        self.assertEqual(cfg.credentials_dir, sub)
-        self.assertEqual(cfg.state_dir, self.state)
+        self.assertEqual(cfg_plain.credentials_dir, self.creds)
+        self.assertIsNone(cfg_plain.gcp_sa)
+
+        empty_dir = os.path.join(self._tmp.name, "sys_empty")
+        os.makedirs(empty_dir)
+        with self.assertRaises(ConfigError) as ctx:
+            load_config(
+                {
+                    "CREDENTIALS_DIRECTORY": empty_dir,
+                    "STATE_DIRECTORY": self.state,
+                }
+            )
+        self.assertIn("colab_adc.json", str(ctx.exception))
 
     def test_unpaired_github_app_fails(self) -> None:
         write_json(os.path.join(self.creds, "colab_adc.json"), _valid_adc())

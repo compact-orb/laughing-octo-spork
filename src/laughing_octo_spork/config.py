@@ -215,6 +215,23 @@ def _load_github_app(json_path: str, pem_path: str) -> GitHubAppConfig | None:
 
 _S3_REGION_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$")
 _S3_BUCKET_BAD_RE = re.compile(r"[\s/?#\x00-\x1f\x7f]")
+_SYSTEMD_CRED_PREFIX = "laughing-octo-spork_"
+
+
+def _resolve_cred_path(
+    creds_dir: str,
+    filename: str,
+    *,
+    systemd_creds: bool,
+) -> str:
+    if systemd_creds:
+        # systemd LoadCredential=ID:DIR flattens files as <ID>_<filename>.
+        prefixed = os.path.join(
+            creds_dir, f"{_SYSTEMD_CRED_PREFIX}{filename}"
+        )
+        if os.path.exists(prefixed):
+            return prefixed
+    return os.path.join(creds_dir, filename)
 
 
 def _validate_s3_endpoint(raw: str, fname: str) -> str:
@@ -290,11 +307,12 @@ def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
         )
 
     creds_dir = environ.get("LAUGHING_OCTO_SPORK_CREDENTIALS_DIR", "").strip()
+    from_systemd_creds = False
     if not creds_dir:
         sys_creds = environ.get("CREDENTIALS_DIRECTORY", "").strip()
         if sys_creds:
-            # Matches LoadCredential=laughing-octo-spork:<dir> layout.
-            creds_dir = os.path.join(sys_creds, "laughing-octo-spork")
+            creds_dir = sys_creds
+            from_systemd_creds = True
     if not creds_dir:
         raise ConfigError(
             "LAUGHING_OCTO_SPORK_CREDENTIALS_DIR or systemd "
@@ -310,16 +328,21 @@ def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
             "must be set"
         )
 
+    def cred_path(name: str) -> str:
+        return _resolve_cred_path(
+            creds_dir, name, systemd_creds=from_systemd_creds
+        )
+
     return AppConfig(
         host=host,
         port=port,
         credentials_dir=creds_dir,
         state_dir=state_dir,
-        colab_adc=_load_colab_adc(os.path.join(creds_dir, "colab_adc.json")),
-        gcp_sa=_load_gcp_sa(os.path.join(creds_dir, "gcp_sa.json")),
+        colab_adc=_load_colab_adc(cred_path("colab_adc.json")),
+        gcp_sa=_load_gcp_sa(cred_path("gcp_sa.json")),
         github_app=_load_github_app(
-            os.path.join(creds_dir, "github_app.json"),
-            os.path.join(creds_dir, "github_app.pem"),
+            cred_path("github_app.json"),
+            cred_path("github_app.pem"),
         ),
-        s3=_load_s3(os.path.join(creds_dir, "s3.json")),
+        s3=_load_s3(cred_path("s3.json")),
     )

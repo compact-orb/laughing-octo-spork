@@ -19,8 +19,8 @@ MCP Client
 
 - Host running `laughing-octo-spork`: holds long-lived keys in
   `LAUGHING_OCTO_SPORK_CREDENTIALS_DIR` (`0700` dir, `0600` regular files; or
-  `$CREDENTIALS_DIRECTORY/laughing-octo-spork` when run under systemd
-  `LoadCredential=`).
+  `$CREDENTIALS_DIRECTORY` with `laughing-octo-spork_<filename>` / `<filename>`
+  when run under systemd `LoadCredential=`).
 - Colab runtime (untrusted): receives only 1-hour scoped tokens written via
   Contents API (`0o644`) and short-lived presigned S3 URLs. No S3 secret keys
   or long-lived credentials ever enter Colab.
