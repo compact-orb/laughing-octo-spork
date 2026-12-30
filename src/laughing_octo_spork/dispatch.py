@@ -16,6 +16,7 @@ from .audit import AuditLogger, AuditWriteError
 from .config import AppConfig, BrokerError
 from .http_transport import is_safe_header_value
 from .scrub import SecretScrubber
+from .sse_relay import SSE_KEEPALIVE_FRAME
 from .tools import (
     CUSTOM_TOOLS,
     CUSTOM_TOOL_SPEC_MAP,
@@ -610,12 +611,20 @@ class BrokerApp:
             "params": {"name": tool, "arguments": args},
         }
         sse_started = False
+        sse_relayed = False
 
         def _start_sse(hdrs: dict[str, str]) -> None:
             nonlocal sse_started
             if not sse_started and on_sse_start is not None:
                 on_sse_start(hdrs)
                 sse_started = True
+
+        def _emit_sse(data: bytes) -> None:
+            nonlocal sse_relayed
+            if data != SSE_KEEPALIVE_FRAME:
+                sse_relayed = True
+            assert on_sse_event is not None
+            on_sse_event(data)
 
         use_sse = on_sse_event is not None and tool == "execute_code"
         up_status, resp_hdrs, body, trunc, dropped = (
@@ -624,7 +633,7 @@ class BrokerApp:
                 request_id=request_id,
                 session_id=session_id,
                 client_sock=client_sock if use_sse else None,
-                on_sse_event=on_sse_event if use_sse else None,
+                on_sse_event=_emit_sse if use_sse else None,
                 is_execute_code=(tool == "execute_code"),
                 on_sse_start=_start_sse if use_sse else None,
                 shutdown_event=self.shutdown_event,
@@ -660,7 +669,7 @@ class BrokerApp:
             ),
             tool,
         )
-        if sse_started or dropped:
+        if sse_relayed or dropped:
             return None, resp_hdrs
         resp_obj: dict[str, Any] = (
             body

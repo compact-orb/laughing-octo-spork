@@ -38,7 +38,11 @@ from .sse import (
     truncate_execute_code_message,
     truncate_text,
 )
-from .sse_relay import relay_sse
+from .sse_relay import (
+    SSE_KEEPALIVE_INTERVAL_S,
+    relay_sse,
+    wait_for_upstream_response,
+)
 
 __all__ = [
     "COLAB_MCP_URL",
@@ -316,6 +320,7 @@ class UpstreamColabClient:
         timeout_s: float = UPSTREAM_TIMEOUT_S,
         clock: Callable[[], float] = time.monotonic,
         connect_timeout_s: float = UPSTREAM_CONNECT_TIMEOUT_S,
+        sse_keepalive_s: float = SSE_KEEPALIVE_INTERVAL_S,
     ) -> None:
         self._adc = adc
         self._scrubber = scrubber
@@ -323,6 +328,7 @@ class UpstreamColabClient:
         self._token_url = token_url
         self._timeout_s = timeout_s
         self._connect_timeout_s = min(connect_timeout_s, timeout_s)
+        self._sse_keepalive_s = sse_keepalive_s
         self._clock = clock
         self._pool_key, self._mcp_path = parse_pool_target(mcp_url)
         self._pool = HttpConnectionPool(
@@ -462,6 +468,9 @@ class UpstreamColabClient:
         on_sse_start: Callable[[dict[str, str]], None] | None,
         shutdown_event: threading.Event | None,
         scrub_response: bool,
+        *,
+        sse_started: bool = False,
+        deadline: float | None = None,
     ) -> tuple[
         tuple[int, dict[str, str], dict[str, Any] | None, bool, bool] | None,
         bool,
@@ -495,6 +504,9 @@ class UpstreamColabClient:
                 on_sse_event,
                 is_execute_code,
                 timeout_s=self._timeout_s,
+                keepalive_interval_s=self._sse_keepalive_s,
+                already_started=sse_started,
+                deadline=deadline,
                 clock=self._clock,
                 on_sse_start=on_sse_start,
                 shutdown_event=shutdown_event,
@@ -512,6 +524,34 @@ class UpstreamColabClient:
             reusable,
             False,
         )
+
+    def _wait_before_response(
+        self,
+        conn: http.client.HTTPConnection,
+        client_sock: socket.socket | None,
+        on_sse_event: Callable[[bytes], None] | None,
+        on_sse_start: Callable[[dict[str, str]], None] | None,
+        shutdown_event: threading.Event | None,
+        deadline: float,
+        sse_started: bool,
+    ) -> tuple[bool, bool]:
+        if on_sse_event is None:
+            return False, sse_started
+        dropped, sse_started = wait_for_upstream_response(
+            conn.sock,
+            client_sock,
+            on_sse_event,
+            timeout_s=self._timeout_s,
+            keepalive_interval_s=self._sse_keepalive_s,
+            clock=self._clock,
+            on_sse_start=on_sse_start,
+            shutdown_event=shutdown_event,
+            already_started=sse_started,
+            deadline=deadline,
+        )
+        if not dropped and conn.sock is not None:
+            conn.sock.settimeout(max(0.1, deadline - self._clock()))
+        return dropped, sse_started
 
     def forward_jsonrpc(
         self,
@@ -533,6 +573,8 @@ class UpstreamColabClient:
         body = json.dumps(payload).encode("utf-8")
         auth_retried = False
         stale_retried = False
+        sse_started = False
+        overall_deadline = self._clock() + self._timeout_s
         abort_gen = self._pool.abort_generation
         while True:
             token = self.get_access_token()
@@ -549,6 +591,17 @@ class UpstreamColabClient:
                     connect_with_read_timeout(conn, self._timeout_s)
                 conn.request("POST", path, body=body, headers=hdrs)
                 wrote_request = True
+                dropped, sse_started = self._wait_before_response(
+                    conn,
+                    client_sock,
+                    on_sse_event,
+                    on_sse_start,
+                    shutdown_event,
+                    overall_deadline,
+                    sse_started,
+                )
+                if dropped:
+                    return 0, {}, None, False, True
                 resp = conn.getresponse()
                 result, reusable, retry_auth = self._handle_jsonrpc_response(
                     conn,
@@ -561,6 +614,8 @@ class UpstreamColabClient:
                     on_sse_start,
                     shutdown_event,
                     scrub_response,
+                    sse_started=sse_started,
+                    deadline=overall_deadline,
                 )
                 if retry_auth:
                     auth_retried = True

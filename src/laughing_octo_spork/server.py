@@ -504,6 +504,8 @@ class McpRequestHandler(http.server.BaseHTTPRequestHandler):
 
         def _start_sse(hdrs: dict[str, str]) -> None:
             nonlocal sse_open
+            if sse_open:
+                return
             sse_open = True
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")

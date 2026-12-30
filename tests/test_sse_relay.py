@@ -23,10 +23,12 @@ from laughing_octo_spork.sse import (
     process_sse_frame,
 )
 from laughing_octo_spork.sse_relay import (
+    SSE_KEEPALIVE_FRAME,
     _SseBodyReader,
     _client_disconnected,
     _wait_sse_ready,
     relay_sse,
+    wait_for_upstream_response,
 )
 from laughing_octo_spork.upstream_colab import (
     OUTPUT_CAP_BYTES,
@@ -940,3 +942,152 @@ class TestSseRelay(unittest.TestCase):
         self.assertIn("[REDACTED]", joined)
         self.assertIsNotNone(msg)
         self.assertEqual(sc.scrub_text(tok), "[REDACTED]")
+
+    def test_wait_for_upstream_response_keepalive_and_disconnect(self) -> None:
+        up_r, up_w = socket.socketpair()
+        cli_r, cli_w = socket.socketpair()
+        self.addCleanup(up_r.close)
+        self.addCleanup(up_w.close)
+        self.addCleanup(cli_r.close)
+        self.addCleanup(cli_w.close)
+
+        starts: list[dict[str, str]] = []
+        events: list[bytes] = []
+
+        def _send_delayed() -> None:
+            time.sleep(0.13)
+            up_w.sendall(b"HTTP/1.1 200 OK\r\n")
+
+        writer = threading.Thread(target=_send_delayed, daemon=True)
+        writer.start()
+        dropped, started = wait_for_upstream_response(
+            up_r,
+            cli_r,
+            events.append,
+            timeout_s=2.0,
+            keepalive_interval_s=0.05,
+            on_sse_start=starts.append,
+        )
+        writer.join(timeout=2)
+        self.assertFalse(dropped)
+        self.assertTrue(started)
+        self.assertEqual(len(starts), 1)
+        self.assertGreaterEqual(len(events), 1)
+        self.assertTrue(all(ev == SSE_KEEPALIVE_FRAME for ev in events))
+        # Must not consume upstream response bytes.
+        self.assertEqual(up_r.recv(64), b"HTTP/1.1 200 OK\r\n")
+
+        up2_r, up2_w = socket.socketpair()
+        cli2_r, cli2_w = socket.socketpair()
+        self.addCleanup(up2_r.close)
+        self.addCleanup(up2_w.close)
+        self.addCleanup(cli2_r.close)
+        cli2_w.close()
+        dropped2, _ = wait_for_upstream_response(
+            up2_r,
+            cli2_r,
+            lambda _b: None,
+            timeout_s=2.0,
+            keepalive_interval_s=0.5,
+        )
+        self.assertTrue(dropped2)
+
+    def test_relay_sse_already_started_and_idle_gap_keepalive(self) -> None:
+        ev = {"jsonrpc": "2.0", "id": 1, "result": {"stdout": "done"}}
+        frame1 = b": upstream-init\n\n"
+        frame2 = f"data: {json.dumps(ev)}\n\n".encode("utf-8")
+
+        def _stream(
+            req: http.server.BaseHTTPRequestHandler, _raw: bytes
+        ) -> None:
+            req.send_response(200)
+            req.send_header("Content-Type", "text/event-stream")
+            req.send_header("Transfer-Encoding", "chunked")
+            req.end_headers()
+            req.wfile.write(f"{len(frame1):x}\r\n".encode("ascii"))
+            req.wfile.write(frame1 + b"\r\n")
+            req.wfile.flush()
+            time.sleep(0.14)
+            req.wfile.write(f"{len(frame2):x}\r\n".encode("ascii"))
+            req.wfile.write(frame2 + b"\r\n0\r\n\r\n")
+            req.wfile.flush()
+
+        with FakeUpstreamServer() as srv:
+            srv.add_route("POST", "/mcp", _stream)
+            port = int(srv.url.rsplit(":", 1)[1])
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            self.addCleanup(conn.close)
+            conn.request("POST", "/mcp", body=b"{}")
+            resp = conn.getresponse()
+            hdrs = {k.lower(): v for k, v in resp.getheaders()}
+            starts: list[dict[str, str]] = []
+            events: list[bytes] = []
+            st, _, msg, _, dropped, _ = relay_sse(
+                conn,
+                resp,
+                hdrs,
+                None,
+                events.append,
+                True,
+                timeout_s=2.0,
+                keepalive_interval_s=0.05,
+                already_started=True,
+                on_sse_start=starts.append,
+            )
+        self.assertEqual(st, 200)
+        self.assertFalse(dropped)
+        self.assertEqual(starts, [])
+        self.assertIn(SSE_KEEPALIVE_FRAME, events)
+        self.assertEqual(msg, ev)
+
+    def test_delayed_execute_code_emits_keepalive_before_headers(self) -> None:
+        sc = SecretScrubber()
+        ev = {"jsonrpc": "2.0", "id": 1, "result": {"stdout": "slept"}}
+        payload = f"data: {json.dumps(ev)}\n\n".encode("utf-8")
+
+        def _delayed_sse(
+            req: http.server.BaseHTTPRequestHandler, _raw: bytes
+        ) -> None:
+            time.sleep(0.16)
+            req.send_response(200)
+            req.send_header("Content-Type", "text/event-stream")
+            req.send_header("Content-Length", str(len(payload)))
+            req.end_headers()
+            req.wfile.write(payload)
+            req.wfile.flush()
+
+        with FakeUpstreamServer() as srv:
+            srv.add_json_route(
+                "POST", "/token", 200, {"access_token": "ya29.a"}
+            )
+            srv.add_route("POST", "/mcp", _delayed_sse)
+            client = UpstreamColabClient(
+                _adc(),
+                sc,
+                mcp_url=f"{srv.url}/mcp",
+                token_url=f"{srv.url}/token",
+                sse_keepalive_s=0.05,
+            )
+            starts: list[dict[str, str]] = []
+            chunks: list[bytes] = []
+            try:
+                st, _, msg, _, dropped = client.forward_jsonrpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {"name": "execute_code", "arguments": {}},
+                    },
+                    request_id="req-keepalive",
+                    on_sse_start=starts.append,
+                    on_sse_event=chunks.append,
+                    is_execute_code=True,
+                )
+            finally:
+                client.close()
+        self.assertEqual(st, 200)
+        self.assertFalse(dropped)
+        self.assertEqual(len(starts), 1)
+        self.assertGreaterEqual(chunks.count(SSE_KEEPALIVE_FRAME), 1)
+        self.assertEqual(msg, ev)
+        self.assertTrue(b"".join(chunks).endswith(payload))

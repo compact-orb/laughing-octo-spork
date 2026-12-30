@@ -2987,3 +2987,75 @@ class TestServer(unittest.TestCase):
                 th.join(timeout=5)
                 upstream.close()
                 app.audit.close()
+
+    def test_delayed_json_execute_code_after_keepalive_delivers_payload(
+        self,
+    ) -> None:
+        resp_obj = {
+            "jsonrpc": "2.0",
+            "id": 7,
+            "result": {"content": [{"type": "text", "text": "ok"}]},
+        }
+        body_bytes = json.dumps(resp_obj).encode("utf-8")
+
+        def _delayed_json(
+            req: http.server.BaseHTTPRequestHandler, _raw: bytes
+        ) -> None:
+            time.sleep(0.16)
+            req.send_response(200)
+            req.send_header("Content-Type", "application/json")
+            req.send_header("Content-Length", str(len(body_bytes)))
+            req.end_headers()
+            req.wfile.write(body_bytes)
+            req.wfile.flush()
+
+        with (
+            tempfile.TemporaryDirectory() as tmp_dir,
+            FakeUpstreamServer() as up,
+        ):
+            up.add_json_route(
+                "POST", "/token", 200, {"access_token": "ya29.k"}
+            )
+            up.add_route("POST", "/mcp", _delayed_json)
+            cfg = _cfg(tmp_dir)
+            scrubber = SecretScrubber()
+            upstream = UpstreamColabClient(
+                cfg.colab_adc,
+                scrubber,
+                mcp_url=f"{up.url}/mcp",
+                token_url=f"{up.url}/token",
+                sse_keepalive_s=0.05,
+            )
+            app = BrokerApp(cfg, upstream=upstream, scrubber=scrubber)
+            srv = BoundedThreadingHTTPServer(
+                ("127.0.0.1", 0), McpRequestHandler, app
+            )
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                req_body = json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 7,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "execute_code",
+                            "arguments": {
+                                "session": "sessions/s1",
+                                "code": "print('ok')",
+                            },
+                        },
+                    }
+                ).encode("utf-8")
+                st, hdrs, raw = _http_req(port, "POST", "/mcp", req_body)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                th.join(timeout=5)
+                upstream.close()
+                app.audit.close()
+        self.assertEqual(st, 200)
+        self.assertIn("text/event-stream", hdrs.get("content-type", ""))
+        self.assertIn(": keepalive\n\n", raw)
+        self.assertIn(f"data: {json.dumps(resp_obj)}\n\n", raw)

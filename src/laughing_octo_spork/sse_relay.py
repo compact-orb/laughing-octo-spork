@@ -15,7 +15,15 @@ from .http_transport import ChunkedDecoder, is_reusable_response
 from .scrub import SecretScrubber
 from .sse import SseFrameBuffer, process_sse_frame as _process_sse_frame
 
-__all__ = ["relay_sse"]
+__all__ = [
+    "SSE_KEEPALIVE_FRAME",
+    "SSE_KEEPALIVE_INTERVAL_S",
+    "relay_sse",
+    "wait_for_upstream_response",
+]
+
+SSE_KEEPALIVE_INTERVAL_S = 15.0
+SSE_KEEPALIVE_FRAME = b": keepalive\n\n"
 
 
 def _client_disconnected(client_sock: socket.socket) -> bool:
@@ -154,6 +162,7 @@ class _SseFrameEmitter:
         on_sse_event: Callable[[bytes], None],
         scrubber: SecretScrubber | None = None,
         redact_payload: Callable[[Any], bool] | None = None,
+        already_started: bool = False,
     ) -> None:
         self._resp_hdrs = resp_hdrs
         self._is_execute_code = is_execute_code
@@ -164,7 +173,18 @@ class _SseFrameEmitter:
         self._frame_buf = SseFrameBuffer()
         self._last_msg: dict[str, Any] | None = None
         self._any_truncated = False
-        self._started = False
+        self._started = already_started
+
+    def emit_keepalive(self) -> bool:
+        """Emit an SSE comment keepalive frame; True if client dropped."""
+        try:
+            if not self._started and self._on_sse_start is not None:
+                self._on_sse_start(self._resp_hdrs)
+                self._started = True
+            self._on_sse_event(SSE_KEEPALIVE_FRAME)
+        except OSError:
+            return True
+        return False
 
     def _emit(self, frame: bytes) -> bool:
         out_frame, msg, did_trunc = _process_sse_frame(
@@ -231,12 +251,16 @@ def _wait_sse_ready(
     deadline: float,
     clock: Callable[[], float],
     shutdown_event: threading.Event | None,
+    next_keepalive: float | None = None,
 ) -> tuple[bool, bool]:
     """Wait for upstream readiness or client disconnect.
 
     Returns (up_ready, client_disconnected).
     """
-    timeout = min(0.2, max(0.0, deadline - clock()))
+    wait_until = (
+        deadline if next_keepalive is None else min(deadline, next_keepalive)
+    )
+    timeout = min(0.2, max(0.0, wait_until - clock()))
     ready = sel.select(timeout=timeout)
     if shutdown_event is not None and shutdown_event.is_set():
         raise BrokerError("server_shutdown", "broker shutting down")
@@ -266,6 +290,7 @@ def _read_sse_step(
     clock: Callable[[], float],
     shutdown_event: threading.Event | None,
     want_write: bool = False,
+    next_keepalive: float | None = None,
 ) -> tuple[bytes | None, bool, bool, bool]:
     """Read next raw SSE bytes.
 
@@ -280,7 +305,12 @@ def _read_sse_step(
         return chunk, (not chunk), False, False
     if want_write or not _tls_has_pending(up_sock):
         up_ready, dropped = _wait_sse_ready(
-            sel, client_sock, deadline, clock, shutdown_event
+            sel,
+            client_sock,
+            deadline,
+            clock,
+            shutdown_event,
+            next_keepalive=next_keepalive,
         )
         if dropped:
             return None, False, True, want_write
@@ -321,6 +351,88 @@ def _setup_sse_relay(
     return False
 
 
+def _send_pre_header_keepalive(
+    on_sse_start: Callable[[dict[str, str]], None] | None,
+    on_sse_event: Callable[[bytes], None],
+    started: bool,
+) -> tuple[bool, bool]:
+    """Emit a pre-header keepalive comment; returns (dropped, started)."""
+    try:
+        if not started and on_sse_start is not None:
+            on_sse_start({})
+            started = True
+        on_sse_event(SSE_KEEPALIVE_FRAME)
+    except OSError:
+        return True, started
+    return False, started
+
+
+def wait_for_upstream_response(
+    up_sock: socket.socket | None,
+    client_sock: socket.socket | None,
+    on_sse_event: Callable[[bytes], None],
+    *,
+    timeout_s: float,
+    keepalive_interval_s: float = SSE_KEEPALIVE_INTERVAL_S,
+    clock: Callable[[], float] = time.monotonic,
+    on_sse_start: Callable[[dict[str, str]], None] | None = None,
+    shutdown_event: threading.Event | None = None,
+    already_started: bool = False,
+    deadline: float | None = None,
+) -> tuple[bool, bool]:
+    """Wait for upstream response bytes while emitting SSE keepalives.
+
+    Returns (client_disconnected, sse_started). Never modifies up_sock
+    blocking mode or consumes bytes from up_sock.
+    """
+    started = already_started
+    if not isinstance(up_sock, socket.socket) or _tls_has_pending(up_sock):
+        return False, started
+    watch_client = (
+        client_sock if isinstance(client_sock, socket.socket) else None
+    )
+    eff_deadline = (clock() + timeout_s) if deadline is None else deadline
+    next_keepalive = (
+        (clock() + keepalive_interval_s)
+        if keepalive_interval_s > 0
+        else None
+    )
+    sel = selectors.DefaultSelector()
+    try:
+        sel.register(up_sock, selectors.EVENT_READ, "up")
+        if watch_client is not None:
+            sel.register(watch_client, selectors.EVENT_READ, "client")
+        while True:
+            _check_sse_limits(eff_deadline, timeout_s, clock, shutdown_event)
+            if watch_client is not None and _client_disconnected(
+                watch_client
+            ):
+                return True, started
+            if _tls_has_pending(up_sock):
+                return False, started
+            if next_keepalive is not None and clock() >= next_keepalive:
+                dropped, started = _send_pre_header_keepalive(
+                    on_sse_start, on_sse_event, started
+                )
+                if dropped:
+                    return True, started
+                next_keepalive = clock() + keepalive_interval_s
+            up_ready, dropped = _wait_sse_ready(
+                sel,
+                watch_client,
+                eff_deadline,
+                clock,
+                shutdown_event,
+                next_keepalive=next_keepalive,
+            )
+            if dropped:
+                return True, started
+            if up_ready:
+                return False, started
+    finally:
+        sel.close()
+
+
 def _pump_sse_loop(
     resp: http.client.HTTPResponse,
     up_sock: socket.socket | None,
@@ -331,12 +443,19 @@ def _pump_sse_loop(
     timeout_s: float,
     clock: Callable[[], float],
     shutdown_event: threading.Event | None,
+    keepalive_interval_s: float = SSE_KEEPALIVE_INTERVAL_S,
+    deadline: float | None = None,
 ) -> bool:
     """Stream SSE chunks until completion or EOF; True if dropped."""
-    deadline = clock() + timeout_s
+    eff_deadline = (clock() + timeout_s) if deadline is None else deadline
+    next_keepalive = (
+        (clock() + keepalive_interval_s)
+        if keepalive_interval_s > 0
+        else None
+    )
     want_write = False
     while not body_reader.finished:
-        _check_sse_limits(deadline, timeout_s, clock, shutdown_event)
+        _check_sse_limits(eff_deadline, timeout_s, clock, shutdown_event)
         if client_sock is not None and _client_disconnected(client_sock):
             return True
         raw_chunk, eof, dropped, want_write = _read_sse_step(
@@ -344,17 +463,24 @@ def _pump_sse_loop(
             up_sock,
             sel,
             client_sock,
-            deadline,
+            eff_deadline,
             clock,
             shutdown_event,
             want_write,
+            next_keepalive=next_keepalive,
         )
         if dropped:
             return True
         if raw_chunk is None:
+            if next_keepalive is not None and clock() >= next_keepalive:
+                if emitter.emit_keepalive():
+                    return True
+                next_keepalive = clock() + keepalive_interval_s
             continue
         if eof:
             break
+        if next_keepalive is not None:
+            next_keepalive = clock() + keepalive_interval_s
         # Gate body_reader on up_sock: the resp.read1()/read() fallback path
         # already de-chunks the HTTP response body.
         decoded = (
@@ -374,6 +500,9 @@ def relay_sse(
     is_execute_code: bool,
     *,
     timeout_s: float,
+    keepalive_interval_s: float = SSE_KEEPALIVE_INTERVAL_S,
+    already_started: bool = False,
+    deadline: float | None = None,
     clock: Callable[[], float] = time.monotonic,
     on_sse_start: Callable[[dict[str, str]], None] | None = None,
     shutdown_event: threading.Event | None = None,
@@ -395,6 +524,7 @@ def relay_sse(
         on_sse_event,
         scrubber=scrubber,
         redact_payload=redact_payload,
+        already_started=already_started,
     )
     body_reader = _SseBodyReader(resp)
     sel = selectors.DefaultSelector()
@@ -413,6 +543,8 @@ def relay_sse(
             timeout_s,
             clock,
             shutdown_event,
+            keepalive_interval_s=keepalive_interval_s,
+            deadline=deadline,
         ):
             return (*emitter.result(resp.status, dropped=True), False)
         # Only verify chunk/length completion when reading raw up_sock bytes.
