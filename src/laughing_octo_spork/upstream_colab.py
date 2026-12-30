@@ -184,7 +184,7 @@ def _redact_embedded_text(
     vend = str_match.end()
     raw_str = val[vstart:vend]
     if "connectionInfo" not in raw_str and "\\u" not in raw_str:
-        return None, vend
+        return None, max(vstart + 1, vend - 1)
     try:
         decoded = json.loads(raw_str)
     except (json.JSONDecodeError, RecursionError):
@@ -193,7 +193,7 @@ def _redact_embedded_text(
         redacted = _redact_json_text(decoded, scrubber)
         if redacted is not None:
             return json.dumps(redacted, ensure_ascii=False), vend
-    return None, vend
+    return None, max(vstart + 1, vend - 1)
 
 
 def _redact_embedded_json(val: str, scrubber: SecretScrubber) -> str | None:

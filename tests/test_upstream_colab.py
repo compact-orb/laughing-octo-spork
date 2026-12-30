@@ -1535,3 +1535,31 @@ class TestUpstreamColab(unittest.TestCase):
         self.assertNotIn(tok_str, out)
         self.assertIn("[REDACTED]", out)
         self.assertEqual(scrubber.scrub_text(tok_str), "[REDACTED]")
+
+    def test_unmatched_text_quote_does_not_skip_following_redaction(
+        self,
+    ) -> None:
+        inner = json.dumps({"connectionInfo": {"token": "rt-unmatched-3"}})
+        cases = (
+            (
+                'prefix "text": "unterminated prose '
+                '{"connectionInfo": {"token": "rt-unmatched-1"}}',
+                "rt-unmatched-1",
+            ),
+            (
+                'line1 "text": "truncated\n'
+                'line2 {"connectionInfo": {"token": "rt-unmatched-2"}}',
+                "rt-unmatched-2",
+            ),
+            (
+                f'log "text": "oops {{"text": {json.dumps(inner)}}}',
+                "rt-unmatched-3",
+            ),
+        )
+        for payload, tok in cases:
+            scrubber = SecretScrubber()
+            out = _redact_json_text(payload, scrubber)
+            assert out is not None
+            self.assertNotIn(tok, out)
+            self.assertIn("[REDACTED]", out)
+            self.assertEqual(scrubber.scrub_text(tok), "[REDACTED]")
