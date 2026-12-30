@@ -480,6 +480,8 @@ def _scan_file(
     state: _ScanState,
     entries: list[dict[str, Any]],
     iter_lines: _LineIterFn = iter_lines_reverse,
+    *,
+    filter_cursor_key: bool = True,
 ) -> None:
     since_cutoff = (
         params.since_dt - _SEEK_SAFETY_MARGIN
@@ -495,7 +497,11 @@ def _scan_file(
         if since_cutoff is not None and ekey[0] < since_cutoff:
             state.reached_since_cutoff = True
             return
-        if params.cursor_key is not None and ekey >= params.cursor_key:
+        if (
+            filter_cursor_key
+            and params.cursor_key is not None
+            and ekey >= params.cursor_key
+        ):
             continue
         anchor = _Anchor(
             entry=entry, file_id=snap.file_id, byte_offset=line_offset
@@ -649,7 +655,15 @@ def query_snapshots(
         )
         if start_pos is None:
             continue
-        _scan_file(snap, start_pos, params, state, entries, iter_lines)
+        _scan_file(
+            snap,
+            start_pos,
+            params,
+            state,
+            entries,
+            iter_lines,
+            filter_cursor_key=(cursor_pos is None),
+        )
         if _should_stop_after_file(snap, idx, len(snapshots), state):
             break
 

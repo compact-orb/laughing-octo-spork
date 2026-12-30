@@ -80,6 +80,11 @@ def map_http_error(
     )
 
 
+def is_safe_header_value(value: str) -> bool:
+    """Return True if value contains only printable ASCII (0x20..0x7E)."""
+    return all(0x20 <= ord(ch) <= 0x7E for ch in value)
+
+
 def scrub_error_body(
     raw: bytes | str,
     scrubber: SecretScrubber,
@@ -507,7 +512,12 @@ class ChunkedDecoder:
             raise http.client.HTTPException("chunk size line too long")
         raw_line = bytes(self._buf[:nl])
         del self._buf[: nl + 2]
-        size_part = raw_line.split(b";", 1)[0].strip(b" \t")
+        if b"\r" in raw_line or b"\n" in raw_line:
+            raise http.client.HTTPException("bare CR/LF in chunk size line")
+        if b";" in raw_line:
+            size_part = raw_line.split(b";", 1)[0].rstrip(b" \t")
+        else:
+            size_part = raw_line
         if not size_part:
             raise http.client.HTTPException("empty chunk size")
         if _HEX_CHUNK_SIZE_RE.fullmatch(size_part) is None:
@@ -556,6 +566,9 @@ class ChunkedDecoder:
                 if self._trailer_bytes + len(self._buf) > MAX_TRAILER_BYTES:
                     raise http.client.HTTPException("chunk trailers too large")
                 return False
+            trailer_line = self._buf[:nl]
+            if b"\r" in trailer_line or b"\n" in trailer_line:
+                raise http.client.HTTPException("bare CR/LF in chunk trailer")
             self._trailer_bytes += nl + 2
             if self._trailer_bytes > MAX_TRAILER_BYTES:
                 raise http.client.HTTPException("chunk trailers too large")

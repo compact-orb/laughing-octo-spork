@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from typing import Any
 
@@ -50,7 +51,10 @@ __all__ = [
     "build_setup_snippet",
     "mint_token",
     "validate_permissions",
+    "validate_repositories",
 ]
+
+_GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 def validate_permissions(
@@ -114,16 +118,32 @@ def build_setup_snippet(path: str = GITHUB_TOKEN_VM_PATH) -> str:
 
 
 def validate_repositories(repositories: Any) -> list[str] | None:
-    """Validate optional GitHub App repository scope list."""
+    """Validate optional GitHub App bare repository scope list."""
     if repositories is None:
         return None
-    if not isinstance(repositories, list) or not all(
-        isinstance(r, str) and r.strip() for r in repositories
-    ):
+    if not isinstance(repositories, list):
         raise BrokerError(
-            "policy_rejected", "repositories must be non-empty strings"
+            "policy_rejected", "repositories must be a list of repo names"
         )
-    return [r.strip() for r in repositories]
+    cleaned: list[str] = []
+    for repo in repositories:
+        if not isinstance(repo, str):
+            raise BrokerError(
+                "policy_rejected", "repositories must be non-empty strings"
+            )
+        name = repo.strip()
+        if (
+            not name
+            or name in (".", "..")
+            or _GITHUB_REPO_RE.fullmatch(name) is None
+        ):
+            raise BrokerError(
+                "policy_rejected",
+                "repositories must be bare repository names "
+                "(no 'owner/' prefix or path segments)",
+            )
+        cleaned.append(name)
+    return cleaned
 
 
 def _build_request_body(
@@ -210,6 +230,7 @@ def mint_token(
     api_base: str = "https://api.github.com",
 ) -> dict[str, Any]:
     """Mint a 1-hour GitHub App installation token."""
+    scrubber.register_static_secret(cfg.private_key_pem)
     perms, req_body = _build_request_body(permissions, repositories)
     jwt_tok = build_app_jwt(cfg, scrubber=scrubber)
     url = (

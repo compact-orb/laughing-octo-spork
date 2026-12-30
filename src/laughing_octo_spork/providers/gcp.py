@@ -135,6 +135,7 @@ def mint_token(
     token_uri_override: str | None = None,
 ) -> dict[str, Any]:
     """Mint a fresh 1-hour Compute Engine OAuth2 access token."""
+    scrubber.register_static_secret(cfg.private_key_pem)
     assertion = build_jwt_assertion(cfg, scrubber=scrubber)
     target_url = token_uri_override or cfg.token_uri
     body = urllib.parse.urlencode(

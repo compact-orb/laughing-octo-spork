@@ -857,6 +857,32 @@ class TestSseRelay(unittest.TestCase):
         self.assertEqual(parsed_r, {"secret": "[REDACTED]"})
         self.assertNotIn(b"val", out_r)
 
+        # Newly discovered connectionInfo.token is registered before non-data
+        # SSE lines (comments/id) in the same frame are scrubbed.
+        sc = SecretScrubber()
+        fresh_tok = "fresh-sse-comment-token-12345"
+
+        def _redact_and_reg(obj: dict[str, Any]) -> bool:
+            tok_v = obj.get("token")
+            if isinstance(tok_v, str):
+                sc.register_secret(tok_v)
+                obj["token"] = "[REDACTED]"
+                return True
+            return False
+
+        frame_with_comment = (
+            f": debug {fresh_tok}\n"
+            f'data: {{"token": "{fresh_tok}"}}'
+        ).encode("utf-8")
+        out_c, _, _ = process_sse_frame(
+            frame_with_comment,
+            False,
+            scrubber=sc,
+            redact_payload=_redact_and_reg,
+        )
+        self.assertNotIn(fresh_tok.encode("utf-8"), out_c)
+        self.assertIn(b": debug [REDACTED]", out_c)
+
     def test_streamed_sse_redacts_connection_info_token(self) -> None:
         sc = SecretScrubber()
         tok = "streamed-runtime-proxy-secret-99999"

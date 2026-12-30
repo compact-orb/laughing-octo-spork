@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import collections
 import json
+import math
 import socket
 import sys
 import threading
@@ -13,6 +14,7 @@ from typing import Any, Callable
 from . import __version__
 from .audit import AuditLogger, AuditWriteError
 from .config import AppConfig, BrokerError
+from .http_transport import is_safe_header_value
 from .scrub import SecretScrubber
 from .tools import (
     CUSTOM_TOOLS,
@@ -165,6 +167,7 @@ class BrokerApp:
     ) -> None:
         self.config = config
         self.scrubber = scrubber or SecretScrubber()
+        self._register_static_secrets(config)
         self.audit = audit or AuditLogger(config.state_dir, self.scrubber)
         self.upstream = upstream or UpstreamColabClient(
             config.colab_adc, self.scrubber
@@ -178,6 +181,20 @@ class BrokerApp:
         self.gcp_token_uri_override = gcp_token_uri_override
         self.github_api_base = github_api_base
         self.s3_endpoint_override = s3_endpoint_override
+
+    def _register_static_secrets(self, config: AppConfig) -> None:
+        self.scrubber.register_static_secret(config.colab_adc.client_secret)
+        self.scrubber.register_static_secret(config.colab_adc.refresh_token)
+        if config.bunny_s3 is not None:
+            self.scrubber.register_static_secret(
+                config.bunny_s3.secret_access_key
+            )
+        if config.gcp_sa is not None:
+            self.scrubber.register_static_secret(config.gcp_sa.private_key_pem)
+        if config.github_app is not None:
+            self.scrubber.register_static_secret(
+                config.github_app.private_key_pem
+            )
 
     def healthz(self) -> tuple[int, dict[str, Any]]:
         audit_degraded = self.audit.degraded
@@ -341,38 +358,9 @@ class BrokerApp:
 
         Returns (http_status, json_body_or_None, extra_response_headers).
         """
-        if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
-            return (
-                400,
-                _jsonrpc_error(
-                    None,
-                    -32600,
-                    "invalid JSON-RPC request: expected JSON object with "
-                    "jsonrpc='2.0'",
-                ),
-                {},
-            )
-
-        method = msg.get("method")
-        if "id" not in msg or (
-            isinstance(method, str) and method.startswith("notifications/")
-        ):
-            return 202, None, {}
-
-        rpc_id = msg.get("id")
-        if not isinstance(method, str) or not method:
-            return (
-                400,
-                _jsonrpc_error(
-                    rpc_id,
-                    -32600,
-                    "invalid JSON-RPC request: missing string 'method'",
-                ),
-                {},
-            )
-        params = msg.get("params")
-        if params is None:
-            params = {}
+        early, rpc_id, method, params = _parse_jsonrpc_envelope(msg)
+        if early is not None:
+            return early
 
         if method == "initialize":
             return (
@@ -832,12 +820,99 @@ def _is_upstream_error_body(body: Any) -> bool:
     return isinstance(res, dict) and bool(res.get("isError"))
 
 
-def _is_safe_header_value(value: str) -> bool:
-    return "\r" not in value and "\n" not in value and "\x00" not in value
+def _is_valid_jsonrpc_id(val: Any) -> bool:
+    if val is None or isinstance(val, str):
+        return True
+    if isinstance(val, bool):
+        return False
+    if isinstance(val, int):
+        return True
+    if isinstance(val, float):
+        return math.isfinite(val)
+    return False
+
+
+def _parse_jsonrpc_envelope(
+    msg: Any,
+) -> tuple[
+    tuple[int, dict[str, Any] | None, dict[str, str]] | None,
+    Any,
+    str,
+    Any,
+]:
+    if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
+        return (
+            (
+                400,
+                _jsonrpc_error(
+                    None,
+                    -32600,
+                    "invalid JSON-RPC request: expected JSON object with "
+                    "jsonrpc='2.0'",
+                ),
+                {},
+            ),
+            None,
+            "",
+            None,
+        )
+    has_id = "id" in msg
+    rpc_id = msg.get("id")
+    if has_id and not _is_valid_jsonrpc_id(rpc_id):
+        return (
+            (
+                400,
+                _jsonrpc_error(
+                    None,
+                    -32600,
+                    "invalid JSON-RPC request: 'id' must be string, "
+                    "number, or null",
+                ),
+                {},
+            ),
+            None,
+            "",
+            None,
+        )
+    method = msg.get("method")
+    if not isinstance(method, str) or not method:
+        return (
+            (
+                400,
+                _jsonrpc_error(
+                    rpc_id if has_id else None,
+                    -32600,
+                    "invalid JSON-RPC request: missing string 'method'",
+                ),
+                {},
+            ),
+            None,
+            "",
+            None,
+        )
+    if not has_id or method.startswith("notifications/"):
+        return (202, None, {}), None, "", None
+    params = msg.get("params")
+    if params is None:
+        params = {}
+    elif method != "tools/call" and not isinstance(params, dict):
+        return (
+            (
+                200,
+                _jsonrpc_error(
+                    rpc_id, -32602, "params must be a JSON object"
+                ),
+                {},
+            ),
+            None,
+            "",
+            None,
+        )
+    return None, rpc_id, method, params
 
 
 def _session_header(up_hdrs: dict[str, str]) -> dict[str, str]:
     val = up_hdrs.get("mcp-session-id")
-    if isinstance(val, str) and _is_safe_header_value(val):
+    if isinstance(val, str) and is_safe_header_value(val):
         return {"Mcp-Session-Id": val}
     return {}

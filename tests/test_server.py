@@ -2935,6 +2935,49 @@ class TestServer(unittest.TestCase):
                 self.assertTrue(
                     resp_err["error"]["data"]["audit_degraded"]
                 )
+
+                # 6. C0/DEL control chars rejected on headers; JSON-RPC id,
+                # missing method (without id), and non-object params enforced.
+                for bad_hdr in ("ok\x0bval", "ok\x1b[31m", "ok\x7fdel"):
+                    st_rid, _, raw_rid = _http_req(
+                        port,
+                        "POST",
+                        "/mcp",
+                        json.dumps(
+                            {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+                        ).encode("utf-8"),
+                        headers={"X-Request-ID": bad_hdr},
+                    )
+                    self.assertEqual(st_rid, 400)
+                    self.assertEqual(
+                        json.loads(raw_rid)["error"]["code"], -32600
+                    )
+
+                for bad_msg in (
+                    {"jsonrpc": "2.0"},
+                    {"jsonrpc": "2.0", "method": 123},
+                    {"jsonrpc": "2.0", "id": True, "method": "ping"},
+                    {"jsonrpc": "2.0", "id": [1], "method": "ping"},
+                ):
+                    st_j, body_j, _ = app.dispatch_jsonrpc(
+                        bad_msg, request_id="req-bad-rpc"
+                    )
+                    self.assertEqual(st_j, 400)
+                    assert body_j is not None
+                    self.assertEqual(body_j["error"]["code"], -32600)
+
+                st_p, body_p, _ = app.dispatch_jsonrpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 9,
+                        "method": "ping",
+                        "params": "bad",
+                    },
+                    request_id="req-bad-params",
+                )
+                self.assertEqual(st_p, 200)
+                assert body_p is not None
+                self.assertEqual(body_p["error"]["code"], -32602)
             finally:
                 srv.shutdown()
                 srv.server_close()

@@ -111,6 +111,8 @@ class AdcTokenCache:
     ) -> None:
         self._adc = adc
         self._scrubber = scrubber
+        scrubber.register_static_secret(adc.client_secret)
+        scrubber.register_static_secret(adc.refresh_token)
         self._token_url = token_url
         self._clock = clock
         self._is_closed = is_closed

@@ -249,14 +249,16 @@ def _scrub_sse_payload(
 ) -> tuple[list[str] | None, dict[str, Any], bool]:
     rebuilt_needed = False
     other_lines: list[str] | None = None
+    # Run redact_payload before scrubbing other_spans so newly discovered
+    # runtime tokens are registered before SSE comments/headers are scrubbed.
+    if redact_payload is not None and redact_payload(parsed):
+        rebuilt_needed = True
     if other_spans:
         other_lines = _decode_spans(frame, other_spans)
         scrubbed_other = [scrubber.scrub_text(ln) for ln in other_lines]
         if any(s is not orig for s, orig in zip(scrubbed_other, other_lines)):
             other_lines = scrubbed_other
             rebuilt_needed = True
-    if redact_payload is not None and redact_payload(parsed):
-        rebuilt_needed = True
     scrubbed_parsed = scrubber.scrub_obj(parsed)
     if scrubbed_parsed is not parsed:
         parsed = scrubbed_parsed

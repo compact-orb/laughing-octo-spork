@@ -161,6 +161,7 @@ def presign(
     now: dt.datetime | None = None,
 ) -> dict[str, Any]:
     """Sign a path-style AWS4-HMAC-SHA256 presigned GET or PUT URL."""
+    scrubber.register_static_secret(cfg.secret_access_key)
     validate_key(key)
     if method not in ("GET", "PUT"):
         raise BrokerError("policy_rejected", "method must be GET or PUT")
@@ -275,6 +276,7 @@ def list_objects(
     now: dt.datetime | None = None,
 ) -> dict[str, Any]:
     """Run ListObjectsV2 host-side against Bunny Storage S3."""
+    scrubber.register_static_secret(cfg.secret_access_key)
     if isinstance(limit, bool) or not isinstance(limit, int):
         raise BrokerError("policy_rejected", "limit must be an integer")
     if not (1 <= limit <= MAX_LIST_LIMIT):

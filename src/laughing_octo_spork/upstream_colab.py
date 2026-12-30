@@ -57,6 +57,8 @@ COLAB_MCP_URL = "https://colaboratory.googleapis.com/mcp"
 UPSTREAM_CONNECT_TIMEOUT_S = 30
 UPSTREAM_TIMEOUT_S = 660
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+MAX_ERROR_READ_BYTES = 65536
+MAX_ERROR_DETAIL_CHARS = 2048
 MAX_IDLE_CONNECTIONS = MAX_IDLE_PER_HOST
 
 _IDEMPOTENT_METHODS = frozenset({"initialize", "ping", "tools/list"})
@@ -127,19 +129,58 @@ def _parse_connection_info(
     return url, token
 
 
+def _next_json_start(val: str, start: int) -> int:
+    brace = val.find("{", start)
+    bracket = val.find("[", start)
+    if brace == -1:
+        return bracket
+    if bracket == -1:
+        return brace
+    return min(brace, bracket)
+
+
+def _redact_embedded_json(val: str, scrubber: SecretScrubber) -> str | None:
+    decoder = json.JSONDecoder()
+    out_parts: list[str] = []
+    emit_pos = 0
+    scan_pos = 0
+    changed = False
+    n = len(val)
+    while scan_pos < n:
+        idx = _next_json_start(val, scan_pos)
+        if idx == -1:
+            break
+        try:
+            nested, end = decoder.raw_decode(val, idx)
+        except json.JSONDecodeError:
+            scan_pos = idx + 1
+            continue
+        if _redact_connection_tokens(nested, scrubber):
+            out_parts.append(val[emit_pos:idx])
+            out_parts.append(json.dumps(nested, ensure_ascii=False))
+            emit_pos = end
+            changed = True
+        scan_pos = end
+    if not changed:
+        return None
+    out_parts.append(val[emit_pos:])
+    return "".join(out_parts)
+
+
 def _redact_json_text(val: str, scrubber: SecretScrubber) -> str | None:
-    """Parse JSON-encoded MCP text fields to redact nested runtime tokens."""
+    """Parse JSON-encoded or prose-wrapped JSON text to redact tokens."""
     if "connectionInfo" not in val:
         return None
-    if not val.lstrip().startswith(("{", "[")):
-        return None
-    try:
-        nested = json.loads(val)
-    except json.JSONDecodeError:
-        return None
-    if _redact_connection_tokens(nested, scrubber):
-        return json.dumps(nested, ensure_ascii=False)
-    return None
+    if val.lstrip().startswith(("{", "[")):
+        try:
+            nested = json.loads(val)
+        except json.JSONDecodeError:
+            pass
+        else:
+            if _redact_connection_tokens(nested, scrubber):
+                return json.dumps(nested, ensure_ascii=False)
+            return None
+    return _redact_embedded_json(val, scrubber)
 
 
 def _redact_connection_tokens(obj: Any, scrubber: SecretScrubber) -> bool:
@@ -278,7 +319,11 @@ class UpstreamColabClient:
     def _raise_upstream_http_error(
         self, resp: http.client.HTTPResponse
     ) -> NoReturn:
-        err_raw = resp.read(2048).decode("utf-8", errors="replace")
+        # Read up to 64 KiB before scrubbing so full PEM blocks or long
+        # tokens are redacted cleanly before slicing the error detail.
+        err_raw = resp.read(MAX_ERROR_READ_BYTES).decode(
+            "utf-8", errors="replace"
+        )
         detail = err_raw.strip()
         if not detail:
             detail = (
@@ -286,7 +331,7 @@ class UpstreamColabClient:
                 if resp.status == 401
                 else f"HTTP {resp.status}"
             )
-        msg = self._scrubber.scrub_text(detail)
+        msg = self._scrubber.scrub_text(detail)[:MAX_ERROR_DETAIL_CHARS]
         raise map_http_error(resp.status, msg)
 
     def _decode_buffered_response(

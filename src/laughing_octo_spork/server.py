@@ -29,7 +29,7 @@ from .dispatch import (
     _mcp_tool_ok,
 )
 from .contents_api import abort_contents_connections, close_contents_pool
-from .http_transport import ChunkedDecoder
+from .http_transport import ChunkedDecoder, is_safe_header_value
 from .providers._common import (
     abort_provider_connections,
     close_provider_pool,
@@ -302,10 +302,6 @@ class BoundedThreadingHTTPServer(http.server.HTTPServer):
             )
 
 
-def _is_safe_header_text(value: str) -> bool:
-    return "\r" not in value and "\n" not in value and "\x00" not in value
-
-
 def _is_single_chunked_te(te_headers: list[str]) -> bool:
     codings = [
         part.strip().lower()
@@ -336,7 +332,7 @@ class McpRequestHandler(http.server.BaseHTTPRequestHandler):
         self, extra_headers: dict[str, str] | None
     ) -> None:
         for k, v in (extra_headers or {}).items():
-            if _is_safe_header_text(k) and _is_safe_header_text(v):
+            if is_safe_header_value(k) and is_safe_header_value(v):
                 self.send_header(k, v)
 
     def _send_json(
@@ -480,14 +476,14 @@ class McpRequestHandler(http.server.BaseHTTPRequestHandler):
             )
             return
         request_id = self.headers.get("X-Request-ID") or str(uuid.uuid4())
-        if not _is_safe_header_text(request_id):
+        if not is_safe_header_value(request_id):
             self._send_json(
                 400,
                 _jsonrpc_error(None, -32600, "invalid X-Request-ID header"),
             )
             return
         session_id = self.headers.get("Mcp-Session-Id")
-        if session_id is not None and not _is_safe_header_text(session_id):
+        if session_id is not None and not is_safe_header_value(session_id):
             self._send_json(
                 400,
                 _jsonrpc_error(None, -32600, "invalid Mcp-Session-Id header"),
@@ -515,7 +511,7 @@ class McpRequestHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Transfer-Encoding", "chunked")
             self.send_header("Connection", "close")
             sess = hdrs.get("mcp-session-id")
-            if isinstance(sess, str) and _is_safe_header_text(sess):
+            if isinstance(sess, str) and is_safe_header_value(sess):
                 self.send_header("Mcp-Session-Id", sess)
             self.end_headers()
 

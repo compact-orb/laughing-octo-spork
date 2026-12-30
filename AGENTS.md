@@ -12,8 +12,9 @@ JSONL audit logs.
 
 - `src/laughing_octo_spork/config.py`: Env and credentials-directory loader
   with startup validation across all providers (`ConfigError`, `BrokerError`).
-- `src/laughing_octo_spork/scrub.py`: Mutex-guarded exact-value TTL scrubber
-  with dual 64-entry 90m rings (`register_secret()` and
+- `src/laughing_octo_spork/scrub.py`: Mutex-guarded exact-value scrubber with a
+  non-expiring static host-credential set (`register_static_secret()`), dual
+  64-entry 90m TTL rings (`register_secret()` and
   `register_ephemeral_secret()`, each capping raw + URL-encoded forms),
   linear-pass `_scrub_pem()`, regex backstops, and string dict-key scrubbing
   (`_scrub_dict_with_snapshot()`).

@@ -49,7 +49,16 @@ class TestUpstreamColab(unittest.TestCase):
         with self.assertRaises(http.client.IncompleteRead):
             dec2.finish()
 
-        for bad_chunk in (b"ZZZZ\r\n", b"1_0\r\n", b"+5\r\n", b"0x5\r\n"):
+        for bad_chunk in (
+            b"ZZZZ\r\n",
+            b"1_0\r\n",
+            b"+5\r\n",
+            b"0x5\r\n",
+            b"  5\r\nhello\r\n0\r\n\r\n",
+            b"5 \r\nhello\r\n0\r\n\r\n",
+            b"5;ext\nbar\r\nhello\r\n0\r\n\r\n",
+            b"0\r\nX-T: a\nb\r\n\r\n",
+        ):
             with self.assertRaises(http.client.HTTPException):
                 ChunkedDecoder().feed(bad_chunk)
 
@@ -1266,5 +1275,87 @@ class TestUpstreamColab(unittest.TestCase):
                     client.get_runtime_connection_info("rt-1", "req-b")
                 self.assertNotIn("rt-boundary-secret", ctx.exception.message)
                 self.assertIn("[REDACTED]", ctx.exception.message)
+            finally:
+                client.close()
+
+    def test_upstream_http_error_scrubs_pem_longer_than_2048_bytes(
+        self,
+    ) -> None:
+        scrubber = SecretScrubber()
+        pem_body = "MIIE" + ("A" * 3000) + "ZZZZ"
+        pem = (
+            "-----BEGIN RSA PRIVATE KEY-----\n"
+            f"{pem_body}\n"
+            "-----END RSA PRIVATE KEY-----"
+        )
+        with FakeUpstreamServer() as srv:
+            srv.add_json_route(
+                "POST", "/token", 200, {"access_token": "ya29.a"}
+            )
+            srv.add_raw_route(
+                "POST",
+                "/mcp",
+                500,
+                f"leaked key: {pem}".encode("utf-8"),
+                "text/plain",
+            )
+            client = UpstreamColabClient(
+                _adc(),
+                scrubber,
+                mcp_url=f"{srv.url}/mcp",
+                token_url=f"{srv.url}/token",
+            )
+            try:
+                with self.assertRaises(BrokerError) as ctx:
+                    client.forward_jsonrpc(
+                        {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                        request_id="req-pem-500",
+                    )
+                self.assertNotIn("MIIE", ctx.exception.message)
+                self.assertNotIn("BEGIN RSA PRIVATE KEY", ctx.exception.message)
+                self.assertIn("[REDACTED]", ctx.exception.message)
+            finally:
+                client.close()
+
+    def test_prose_wrapped_json_connection_info_token_redacted(self) -> None:
+        scrubber = SecretScrubber()
+        tok = "rt-prose-wrapped-secret-987654"
+        prose = (
+            'bad { prefix Runtime info: '
+            f'{{"connectionInfo": {{"token": "{tok}"}}}} (done)'
+        )
+        with FakeUpstreamServer() as srv:
+            srv.add_json_route(
+                "POST", "/token", 200, {"access_token": "ya29.a"}
+            )
+            srv.add_json_route(
+                "POST",
+                "/mcp",
+                200,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {
+                        "content": [{"type": "text", "text": prose}]
+                    },
+                },
+            )
+            client = UpstreamColabClient(
+                _adc(),
+                scrubber,
+                mcp_url=f"{srv.url}/mcp",
+                token_url=f"{srv.url}/token",
+            )
+            try:
+                _, _, body, _, _ = client.forward_jsonrpc(
+                    {"jsonrpc": "2.0", "id": 1, "method": "tools/call"},
+                    request_id="req-prose",
+                )
+                assert body is not None
+                out_text = body["result"]["content"][0]["text"]
+                self.assertNotIn(tok, out_text)
+                self.assertIn("bad { prefix Runtime info:", out_text)
+                self.assertIn("[REDACTED]", out_text)
+                self.assertEqual(scrubber.scrub_text(tok), "[REDACTED]")
             finally:
                 client.close()

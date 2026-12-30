@@ -1025,3 +1025,22 @@ class TestProviders(unittest.TestCase):
         self.assertTrue(captured_sig[0])
         self.assertNotIn(captured_sig[0], ctx.exception.message)
         self.assertIn("[REDACTED]", ctx.exception.message)
+
+    def test_github_validate_repositories_rejects_owner_prefix_and_dots(
+        self,
+    ) -> None:
+        self.assertEqual(
+            github.validate_repositories(["  my-repo_1.0  "]),
+            ["my-repo_1.0"],
+        )
+        for bad in (
+            ["owner/repo"],
+            ["../evil"],
+            ["."],
+            [".."],
+            ["a/b/c"],
+            ["bad name"],
+        ):
+            with self.assertRaises(BrokerError) as ctx:
+                github.validate_repositories(bad)
+            self.assertEqual(ctx.exception.error_class, "policy_rejected")

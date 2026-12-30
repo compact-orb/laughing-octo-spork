@@ -26,12 +26,15 @@ _CI_REGEX_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
     ),
     (
         "aws4-hmac-sha256",
-        re.compile(r"(?i)(Authorization:\s*AWS4-HMAC-SHA256\s+)[^\r\n]+"),
+        re.compile(r'(?i)(AWS4-HMAC-SHA256\s+)[^\r\n"\']+'),
         r"\1[REDACTED]",
     ),
     (
         "x-colab-runtime-proxy-token",
-        re.compile(r"(?i)(X-Colab-Runtime-Proxy-Token[:=]\s*)[^\s\"',}]+"),
+        re.compile(
+            r'(?i)(X-Colab-Runtime-Proxy-Token["\']?\s*[:=]\s*["\']?)'
+            r'[^\s"\',}]+'
+        ),
         r"\1[REDACTED]",
     ),
     (
@@ -133,6 +136,9 @@ class SecretScrubber:
         self._ephemeral_entries: collections.OrderedDict[str, float] = (
             collections.OrderedDict()
         )
+        # Non-expiring, non-evictable set for static host-owned credentials
+        # (ADC refresh token/client secret, S3 secret key, provider PEMs).
+        self._static_entries: set[str] = set()
         self._cached_secrets: tuple[str, ...] = ()
         self._min_secret_len: int = 0
         self._next_expiry: float = float("inf")
@@ -154,14 +160,22 @@ class SecretScrubber:
         self._evict_ring(self._ephemeral_entries, now, self._max_entries)
 
     def _rebuild_cache_locked(self) -> None:
-        if not self._entries and not self._ephemeral_entries:
+        if (
+            not self._entries
+            and not self._ephemeral_entries
+            and not self._static_entries
+        ):
             self._cached_secrets = ()
             self._min_secret_len = 0
             self._next_expiry = float("inf")
             return
         # Replace longest secrets first so shorter substrings cannot leave
         # partial fragments of a longer secret unredacted.
-        all_keys = set(self._entries) | set(self._ephemeral_entries)
+        all_keys = (
+            set(self._entries)
+            | set(self._ephemeral_entries)
+            | self._static_entries
+        )
         ordered = tuple(sorted(all_keys, key=len, reverse=True))
         self._cached_secrets = ordered
         self._min_secret_len = len(ordered[-1])
@@ -204,6 +218,23 @@ class SecretScrubber:
 
     def register_ephemeral_secret(self, value: str) -> None:
         self._register_in_ring(self._ephemeral_entries, value)
+
+    def register_static_secret(self, value: str) -> None:
+        """Register a non-expiring host credential (raw and URL-encoded)."""
+        if not value or len(value) < 6:
+            return
+        forms = [value]
+        encoded = urllib.parse.quote(value, safe="")
+        if encoded != value:
+            forms.append(encoded)
+        with self._lock:
+            changed = False
+            for form in forms:
+                if form not in self._static_entries:
+                    self._static_entries.add(form)
+                    changed = True
+            if changed:
+                self._rebuild_cache_locked()
 
     @staticmethod
     def _scrub_text_with_snapshot(

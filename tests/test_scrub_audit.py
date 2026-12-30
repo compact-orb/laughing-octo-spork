@@ -25,7 +25,13 @@ from laughing_octo_spork.audit import (
     _decode_cursor,
     _encode_cursor,
 )
-from laughing_octo_spork.config import AppConfig, ColabAdcConfig
+from laughing_octo_spork.config import (
+    AppConfig,
+    BunnyS3Config,
+    ColabAdcConfig,
+    GcpSaConfig,
+    GitHubAppConfig,
+)
 from laughing_octo_spork.dispatch import BrokerApp
 from laughing_octo_spork.scrub import _CI_CUE_CHUNK_CHARS, SecretScrubber
 from laughing_octo_spork.sse import process_sse_frame
@@ -1754,3 +1760,102 @@ class TestScrubAndAudit(unittest.TestCase):
             self.assertNotIn(leaked, out)
         self.assertIn("x-amz-signature=[REDACTED]", out)
         self.assertIn("awsaccesskeyid=[REDACTED]", out)
+
+    def test_static_host_secrets_and_json_header_redaction(self) -> None:
+        now = [100.0]
+        sc = SecretScrubber(max_entries=2, ttl_s=10.0, clock=lambda: now[0])
+        adc = ColabAdcConfig(
+            client_id="cid-1",
+            client_secret="GOCSPX-static-client-secret",
+            refresh_token="1//0gStaticRefreshTokenValue",
+            quota_project_id="qp-1",
+        )
+        s3 = BunnyS3Config(
+            region="sg",
+            bucket="my-zone",
+            access_key_id="my-zone",
+            secret_access_key="bunny-static-secret-key-999",
+        )
+        gcp_pem = "-----BEGIN RSA PRIVATE KEY-----\nGCPKEY\n-----END RSA"
+        gh_pem = "-----BEGIN RSA PRIVATE KEY-----\nGHKEY\n-----END RSA"
+        cfg = AppConfig(
+            host="127.0.0.1",
+            port=8003,
+            credentials_dir=self._tmp.name,
+            state_dir=self._tmp.name,
+            colab_adc=adc,
+            gcp_sa=GcpSaConfig(
+                project_id="p",
+                client_email="sa@p.iam.gserviceaccount.com",
+                private_key_pem=gcp_pem,
+                token_uri="https://oauth2.googleapis.com/token",
+            ),
+            github_app=GitHubAppConfig(
+                app_id="1",
+                installation_id="2",
+                private_key_pem=gh_pem,
+            ),
+            bunny_s3=s3,
+        )
+        app = BrokerApp(cfg, scrubber=sc)
+        try:
+            # Flood both TTL rings and advance clock well past TTL.
+            for idx in range(10):
+                sc.register_secret(f"primary-secret-{idx:04d}")
+                sc.register_ephemeral_secret(f"ephem-secret-{idx:04d}")
+            now[0] = 9999.0
+            for val in (
+                adc.client_secret,
+                adc.refresh_token,
+                urllib.parse.quote(adc.refresh_token, safe=""),
+                s3.secret_access_key,
+                gcp_pem,
+                gh_pem,
+            ):
+                self.assertEqual(sc.scrub_text(f"err:{val}"), "err:[REDACTED]")
+
+            # JSON-formatted SigV4 and proxy token headers are redacted.
+            json_hdrs = (
+                '{"Authorization": "AWS4-HMAC-SHA256 '
+                'Credential=ak/scope, Signature=deadbeef1234", '
+                '"X-Colab-Runtime-Proxy-Token": "rt_tok_json_999"}'
+            )
+            scrubbed_json = sc.scrub_text(json_hdrs)
+            self.assertNotIn("deadbeef1234", scrubbed_json)
+            self.assertNotIn("rt_tok_json_999", scrubbed_json)
+            # Presigned query algorithm param stays intact.
+            qs = "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Date=20261229T000000Z"
+            self.assertIn(
+                "X-Amz-Algorithm=AWS4-HMAC-SHA256&", sc.scrub_text(qs)
+            )
+        finally:
+            app.upstream.close()
+            app.audit.close()
+
+    def test_positioned_cursor_preserves_duplicate_key_entries(self) -> None:
+        audit = AuditLogger(self._tmp.name, self.scrubber)
+        try:
+            ts = "2026-12-29T09:15:00.000001Z"
+            for seq in (1, 2):
+                audit.write_event(
+                    {
+                        "ts": ts,
+                        "request_id": "req-dup",
+                        "tool": "s3_list",
+                        "phase": "completed",
+                        "status": "ok",
+                        "summary": {"seq": seq},
+                    }
+                )
+            p1 = audit.query(limit=1)
+            self.assertEqual(
+                [e["summary"]["seq"] for e in p1["entries"]], [2]
+            )
+            self.assertIsNotNone(p1["next_cursor"])
+            p2 = audit.query(limit=1, cursor=p1["next_cursor"])
+            self.assertEqual(
+                [e["summary"]["seq"] for e in p2["entries"]], [1]
+            )
+            self.assertIsNone(p2["next_cursor"])
+        finally:
+            audit.close()
