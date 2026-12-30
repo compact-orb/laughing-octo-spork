@@ -15,8 +15,11 @@ logs.
   entries across raw + URL-encoded forms, up to 32 distinct secrets when both
   differ, 90m TTL) plus regex backstops.
 - `src/colab_mcp/audit.py`: `RotatingFileHandler` (`5x10 MiB`, bare
-  `%(message)s`), `schema_version: 1`, 8 KiB cap, 64 KiB backward chunked scan
-  with 4 MiB budget and positioned opaque cursor.
+  `%(message)s`), `schema_version: 1`, 8 KiB cap, monotonic UTC timestamps,
+  write-health tracking, and descriptor snapshot delegation.
+- `src/colab_mcp/audit_reader.py`: Read-only cursor codec, file-bound probing,
+  timestamp binary search, 64 KiB backward chunked scan with 4 MiB budget,
+  `since` cutoff early exit, and byte-position resume checkpoints.
 - `src/colab_mcp/http_transport.py`: Shared stdlib HTTP/HTTPS connection
   helpers, cached TLS context, `ChunkedDecoder`, bounded reads, and HTTP error
   mapping.
