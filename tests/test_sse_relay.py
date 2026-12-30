@@ -883,6 +883,14 @@ class TestSseRelay(unittest.TestCase):
         self.assertNotIn(fresh_tok.encode("utf-8"), out_c)
         self.assertIn(b": debug [REDACTED]", out_c)
 
+        # Non-object JSON frames (arrays/strings) decode \uXXXX escapes
+        # before scrubbing and preserve None for the dict message return.
+        sc.register_secret("my-secret-value-123")
+        arr_frame = b'data: ["my-secret-\\u0076alue-123"]'
+        out_arr, msg_arr, _ = process_sse_frame(arr_frame, False, scrubber=sc)
+        self.assertIsNone(msg_arr)
+        self.assertEqual(out_arr, b'data: ["[REDACTED]"]')
+
     def test_streamed_sse_redacts_connection_info_token(self) -> None:
         sc = SecretScrubber()
         tok = "streamed-runtime-proxy-secret-99999"

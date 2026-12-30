@@ -1034,6 +1034,7 @@ class TestProviders(unittest.TestCase):
             ["my-repo_1.0"],
         )
         for bad in (
+            [],
             ["owner/repo"],
             ["../evil"],
             ["."],

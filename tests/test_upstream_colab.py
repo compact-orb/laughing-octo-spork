@@ -1359,3 +1359,45 @@ class TestUpstreamColab(unittest.TestCase):
                 self.assertEqual(scrubber.scrub_text(tok), "[REDACTED]")
             finally:
                 client.close()
+
+    def test_unicode_escaped_connection_info_key_redacted(self) -> None:
+        scrubber = SecretScrubber()
+        tok = "rt-unicode-escaped-secret-7777"
+        escaped = (
+            r'{"connection\u0049nfo": {"url": "https://x", '
+            f'"token": "{tok}"}}}}'
+        )
+        with FakeUpstreamServer() as srv:
+            srv.add_json_route(
+                "POST", "/token", 200, {"access_token": "ya29.a"}
+            )
+            srv.add_json_route(
+                "POST",
+                "/mcp",
+                200,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {
+                        "content": [{"type": "text", "text": escaped}]
+                    },
+                },
+            )
+            client = UpstreamColabClient(
+                _adc(),
+                scrubber,
+                mcp_url=f"{srv.url}/mcp",
+                token_url=f"{srv.url}/token",
+            )
+            try:
+                _, _, body, _, _ = client.forward_jsonrpc(
+                    {"jsonrpc": "2.0", "id": 1, "method": "tools/call"},
+                    request_id="req-unicode-esc",
+                )
+                assert body is not None
+                out_text = body["result"]["content"][0]["text"]
+                self.assertNotIn(tok, out_text)
+                self.assertIn("[REDACTED]", out_text)
+                self.assertEqual(scrubber.scrub_text(tok), "[REDACTED]")
+            finally:
+                client.close()

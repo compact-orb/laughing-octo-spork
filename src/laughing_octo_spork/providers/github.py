@@ -121,9 +121,11 @@ def validate_repositories(repositories: Any) -> list[str] | None:
     """Validate optional GitHub App bare repository scope list."""
     if repositories is None:
         return None
-    if not isinstance(repositories, list):
+    if not isinstance(repositories, list) or not repositories:
         raise BrokerError(
-            "policy_rejected", "repositories must be a list of repo names"
+            "policy_rejected",
+            "repositories must be a non-empty list of repo names "
+            "(omit for all)",
         )
     cleaned: list[str] = []
     for repo in repositories:

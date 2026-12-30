@@ -169,7 +169,7 @@ def _redact_embedded_json(val: str, scrubber: SecretScrubber) -> str | None:
 
 def _redact_json_text(val: str, scrubber: SecretScrubber) -> str | None:
     """Parse JSON-encoded or prose-wrapped JSON text to redact tokens."""
-    if "connectionInfo" not in val:
+    if "connectionInfo" not in val and "\\u" not in val:
         return None
     if val.lstrip().startswith(("{", "[")):
         try:

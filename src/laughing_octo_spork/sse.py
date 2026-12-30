@@ -176,7 +176,7 @@ def _skip_leading_ws_bytes(frame: bytes, start: int, end: int) -> int:
 
 def _parse_sse_frame_bytes(
     frame: bytes,
-) -> tuple[list[tuple[int, int]], bool, dict[str, Any] | None]:
+) -> tuple[list[tuple[int, int]], bool, Any]:
     """Split SSE frame bytes into non-data spans and parsed JSON payload."""
     other_spans: list[tuple[int, int]] = []
     data_spans: list[tuple[int, int]] = []
@@ -215,7 +215,9 @@ def _parse_sse_frame_bytes(
         parsed = json.loads(payload_str)
     except json.JSONDecodeError:
         return other_spans, True, None
-    return other_spans, True, parsed if isinstance(parsed, dict) else None
+    if isinstance(parsed, (dict, list, str)):
+        return other_spans, True, parsed
+    return other_spans, True, None
 
 
 def parse_sse_events(raw: bytes) -> list[dict[str, Any]]:
@@ -228,7 +230,7 @@ def parse_sse_events(raw: bytes) -> list[dict[str, Any]]:
     events: list[dict[str, Any]] = []
     for frame in frames:
         _, _, parsed = _parse_sse_frame_bytes(frame)
-        if parsed is not None:
+        if isinstance(parsed, dict):
             events.append(parsed)
     return events
 
@@ -243,10 +245,10 @@ def _decode_spans(
 def _scrub_sse_payload(
     frame: bytes,
     other_spans: list[tuple[int, int]],
-    parsed: dict[str, Any],
+    parsed: Any,
     scrubber: SecretScrubber,
-    redact_payload: Callable[[dict[str, Any]], bool] | None,
-) -> tuple[list[str] | None, dict[str, Any], bool]:
+    redact_payload: Callable[[Any], bool] | None,
+) -> tuple[list[str] | None, Any, bool]:
     rebuilt_needed = False
     other_lines: list[str] | None = None
     # Run redact_payload before scrubbing other_spans so newly discovered
@@ -270,7 +272,7 @@ def process_sse_frame(
     frame: bytes,
     is_execute_code: bool,
     scrubber: SecretScrubber | None = None,
-    redact_payload: Callable[[dict[str, Any]], bool] | None = None,
+    redact_payload: Callable[[Any], bool] | None = None,
 ) -> tuple[bytes, dict[str, Any] | None, bool]:
     """Decode one SSE frame, scrub secrets, and truncate execute_code output."""
     other_spans, has_data, parsed = _parse_sse_frame_bytes(frame)
@@ -294,19 +296,20 @@ def process_sse_frame(
         rebuilt_needed = True
 
     did_trunc = False
-    if is_execute_code and "result" in parsed:
+    if is_execute_code and isinstance(parsed, dict) and "result" in parsed:
         parsed, did_trunc = truncate_execute_code_message(parsed)
         if did_trunc:
             rebuilt_needed = True
 
+    parsed_msg = parsed if isinstance(parsed, dict) else None
     if rebuilt_needed:
         if other_lines is None:
             other_lines = _decode_spans(frame, other_spans)
         rebuilt = other_lines + [
             f"data: {json.dumps(parsed, ensure_ascii=False)}"
         ]
-        return "\n".join(rebuilt).encode("utf-8"), parsed, did_trunc
-    return frame, parsed, False
+        return "\n".join(rebuilt).encode("utf-8"), parsed_msg, did_trunc
+    return frame, parsed_msg, False
 
 
 class SseFrameBuffer:

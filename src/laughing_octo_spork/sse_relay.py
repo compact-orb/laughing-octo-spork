@@ -153,7 +153,7 @@ class _SseFrameEmitter:
         on_sse_start: Callable[[dict[str, str]], None] | None,
         on_sse_event: Callable[[bytes], None],
         scrubber: SecretScrubber | None = None,
-        redact_payload: Callable[[dict[str, Any]], bool] | None = None,
+        redact_payload: Callable[[Any], bool] | None = None,
     ) -> None:
         self._resp_hdrs = resp_hdrs
         self._is_execute_code = is_execute_code
@@ -378,7 +378,7 @@ def relay_sse(
     on_sse_start: Callable[[dict[str, str]], None] | None = None,
     shutdown_event: threading.Event | None = None,
     scrubber: SecretScrubber | None = None,
-    redact_payload: Callable[[dict[str, Any]], bool] | None = None,
+    redact_payload: Callable[[Any], bool] | None = None,
 ) -> tuple[int, dict[str, str], dict[str, Any] | None, bool, bool, bool]:
     """Stream SSE frames from upstream to client with disconnect detection."""
     up_sock = _response_socket(conn, resp)
