@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=61"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,7 +7,8 @@ name = "laughing-octo-spork"
 version = "0.2.0"
 description = "Single-user Google Colab MCP broker with scoped token minting"
 requires-python = ">=3.11"
-license = {text = "Unlicense"}
+license = "Unlicense"
+license-files = ["LICENSE"]
 dependencies = ["cryptography"]
 
 [project.optional-dependencies]

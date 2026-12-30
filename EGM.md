@@ -49,9 +49,10 @@ return `auth_error` when called.
   or non-`2.0` JSON-RPC payloads.
 - `GET /mcp` returns `405` (`Allow: POST, DELETE`); `DELETE /mcp` returns
   `204`; unknown routes return `404`; any `notifications/*` or `id`-less
-  request returns HTTP `202`; unrecognized methods return JSON-RPC `-32601`,
-  schema/argument errors return `-32602`, and `tools/list` failures return
-  `-32603` on HTTP `200`.
+  request returns HTTP `202`; unrecognized methods return JSON-RPC `-32601`;
+  schema/argument errors return `-32602`; `tools/list` propagates scrubbed
+  upstream JSON-RPC error objects with their original code on HTTP `200` and
+  returns `-32603` for broker-originated or malformed errors.
 - `GET /healthz` returns `200` when Colab ADC is configured, the audit log is
   writable, and live `audit_degraded` is `false`; otherwise `503` (recovers to
   `200` once a subsequent audit write succeeds).

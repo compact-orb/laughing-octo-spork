@@ -1,3 +1,3 @@
-"""Colab Broker MCP server package."""
+"""laughing-octo-spork MCP server package."""
 
 __version__ = "0.2.0"
