@@ -425,9 +425,9 @@ CUSTOM_TOOL_SPECS: tuple[ToolSpec, ...] = (
                     "type": "array",
                     "items": {"type": "string"},
                     "description": (
-                        "Optional bare repository names (without an owner/ "
-                        "prefix) to scope the installation token; omit to "
-                        "include all installed repositories."
+                        "Optional non-empty list of bare repository names "
+                        "(without an owner/ prefix) to scope the installation "
+                        "token; omit to include all installed repositories."
                     ),
                 },
                 "permissions": {

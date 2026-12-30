@@ -21,10 +21,12 @@ from laughing_octo_spork.dispatch import CONTROL_CONCURRENCY
 from laughing_octo_spork.providers import github
 from laughing_octo_spork.scrub import SecretScrubber
 from laughing_octo_spork.tools import (
+    CUSTOM_TOOL_MAP,
     ProviderAdapters,
     ToolContext,
     _run_inject_gcp_token,
     _run_inject_github_token,
+    validate_tool_schema,
 )
 from tests.helpers import cached_rsa_keypair_pem
 
@@ -342,3 +344,23 @@ class TestConcurrentTokenInjection(unittest.TestCase):
         finally:
             release.set()
             fut.result(timeout=5.0)
+
+
+class TestToolSchemas(unittest.TestCase):
+    def test_inject_github_token_documents_non_empty_repositories(
+        self,
+    ) -> None:
+        tool = CUSTOM_TOOL_MAP["inject_github_token"]
+        repo_schema = tool["inputSchema"]["properties"]["repositories"]
+        desc = repo_schema["description"]
+        self.assertIn("non-empty", desc.lower())
+        self.assertNotIn("minItems", repo_schema)
+        self.assertIsNone(
+            validate_tool_schema(
+                "inject_github_token",
+                {"runtime_id": "runtimes/1", "repositories": []},
+            )
+        )
+        with self.assertRaises(BrokerError) as err_ctx:
+            github.validate_repositories([])
+        self.assertEqual(err_ctx.exception.error_class, "policy_rejected")

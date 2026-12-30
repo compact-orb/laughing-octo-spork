@@ -35,7 +35,9 @@ Keep `laughing-octo-spork` bound to loopback (default `127.0.0.1:8003`) behind
 your own TLS-terminating authenticating reverse proxy (for example NGINX,
 Caddy, Traefik, or an OAuth/OIDC MCP auth proxy). Configure the proxy to:
 
-- Disable response buffering and compression for SSE streaming (`execute_code`).
+- Disable response buffering and compression for SSE streaming (`execute_code`);
+  the broker emits 15s `: keepalive` SSE comments while waiting for upstream
+  `execute_code` responses.
 - Allow read/send timeouts of at least `720s` (60s margin over the broker's
   `660s` upstream timeout) so the broker returns structured timeout errors.
 - Limit POST bodies to ~1 MiB (matching `MAX_POST_BODY_BYTES = 1048576`).

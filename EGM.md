@@ -70,7 +70,11 @@ return `auth_error` when called.
   `token_inject` (combined `inject_*`) `10/min`, `s3_presign` `30/min`,
   `s3_list` `60/min`.
 - `execute_code` streams SSE via `selectors.DefaultSelector`, closes upstream on
-  client disconnect, and truncates final text output to 64 KiB head/tail.
+  client disconnect, emits 15s `: keepalive\n\n` SSE comments while waiting for
+  upstream response headers (`wait_for_upstream_response()` in `sse_relay.py`),
+  wraps any delayed JSON response in a `data:` frame via `_finish_sse()` in
+  `server.py` after pre-header keepalives, and truncates final text output to
+  64 KiB head/tail.
 
 ## Two-Phase Audit & Scrubbing
 
@@ -80,9 +84,11 @@ return `auth_error` when called.
   `create_session`, `execute_code`, `inject_gcp_token`, `inject_github_token`,
   and `s3_presign`; teardown and read-only calls degrade to `stderr`.
 - Post-call audit write failure sets `"audit_degraded": true` via
-  `_mark_audit_degraded` in `result` or `error.data` on non-streamed responses
-  only (creating `error.data` when absent and skipping non-dict `error.data`);
-  an already-started `execute_code` SSE stream cannot be modified.
+  `_mark_audit_degraded()` in `dispatch.py` inside `result` or `error.data`
+  (creating `error.data` when absent and skipping non-dict `error.data`),
+  including after pre-header keepalives until non-keepalive data sets
+  `sse_relayed`; once non-keepalive SSE data has been relayed, the stream
+  cannot be modified.
 - `SecretScrubber` maintains a non-expiring static set
   (`register_static_secret()`) for host-owned credentials (ADC refresh token
   and client secret, S3 secret key, configured provider PEMs) plus dual
@@ -93,7 +99,10 @@ return `auth_error` when called.
   secrets per ring when both forms differ), alongside linear-pass PEM scrubbing
   (`_scrub_pem()`), string dict-key scrubbing (`_scrub_dict_with_snapshot()`),
   and regex backstops for Google/GitHub/Bearer/SigV4/Colab tokens and AWS query
-  params.
+  params. On scrubbed 2xx responses, `upstream_colab.py` structurally registers
+  and redacts `connectionInfo.token` values across nested, embedded, and
+  unicode-escaped JSON strings; `sse.py` parses JSON `dict`, `list`, and `str`
+  SSE `data:` frames and runs `redact_payload` before scrubbing non-data lines.
 - Records cap at 8 KiB with `"truncated": true` via a 5-stage fallback
   (truncate `summary` strings to 256 chars, omit `summary`, truncate non-fixed
   envelope strings to 256 chars, drop non-envelope keys, shrink remaining
