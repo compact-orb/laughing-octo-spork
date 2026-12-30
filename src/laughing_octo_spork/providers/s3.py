@@ -169,11 +169,13 @@ def presign(
     endpoint_override: str | None = None,
     now: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Sign a path-style AWS4-HMAC-SHA256 presigned GET or PUT URL."""
+    """Sign a path-style AWS4-HMAC-SHA256 presigned GET, PUT, or DELETE URL."""
     scrubber.register_static_secret(cfg.secret_access_key)
     validate_key(key)
-    if method not in ("GET", "PUT"):
-        raise BrokerError("policy_rejected", "method must be GET or PUT")
+    if method not in ("GET", "PUT", "DELETE"):
+        raise BrokerError(
+            "policy_rejected", "method must be GET, PUT, or DELETE"
+        )
     if isinstance(expires_seconds, bool) or not isinstance(
         expires_seconds, int
     ):

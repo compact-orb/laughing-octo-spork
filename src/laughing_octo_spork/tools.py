@@ -492,8 +492,8 @@ CUSTOM_TOOL_SPECS: tuple[ToolSpec, ...] = (
     ToolSpec(
         name="s3_presign",
         description=(
-            "Mint a short-lived AWS SigV4 presigned GET or PUT URL for the "
-            "S3-compatible bucket."
+            "Mint a short-lived AWS SigV4 presigned GET, PUT, or DELETE URL "
+            "for the S3-compatible bucket."
         ),
         input_schema={
             "type": "object",
@@ -507,9 +507,10 @@ CUSTOM_TOOL_SPECS: tuple[ToolSpec, ...] = (
                 },
                 "method": {
                     "type": "string",
-                    "enum": ["GET", "PUT"],
+                    "enum": ["GET", "PUT", "DELETE"],
                     "description": (
-                        "HTTP method for the presigned URL (GET or PUT)."
+                        "HTTP method for the presigned URL "
+                        "(GET, PUT, or DELETE)."
                     ),
                 },
                 "expires_seconds": {

@@ -364,8 +364,14 @@ class TestProviders(unittest.TestCase):
             with self.assertRaises(BrokerError) as ctx:
                 s3.validate_key(bad_key)
             self.assertEqual(ctx.exception.error_class, "policy_rejected")
+        rd = s3.presign(cfg, self.scrubber, "ok", "DELETE", 900, now=fixed)
+        self.assertEqual(rd["method"], "DELETE")
+        self.assertIn("X-Amz-Signature=", rd["url"])
+        del_sig = rd["url"].split("X-Amz-Signature=", 1)[1]
+        self.assertEqual(len(del_sig), 64)
+        self.assertEqual(self.scrubber.scrub_text(del_sig), "[REDACTED]")
         with self.assertRaises(BrokerError):
-            s3.presign(cfg, self.scrubber, "ok", "DELETE", 900)
+            s3.presign(cfg, self.scrubber, "ok", "POST", 900)
         with self.assertRaises(BrokerError):
             s3.presign(cfg, self.scrubber, "ok", "GET", 3601)
         with self.assertRaises(BrokerError) as int_ctx:

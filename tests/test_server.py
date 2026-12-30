@@ -211,7 +211,7 @@ class TestServer(unittest.TestCase):
         self.assertIsNotNone(
             _validate_tool_schema(
                 "s3_presign",
-                {"key": "a", "method": "DELETE"},
+                {"key": "a", "method": "POST"},
             )
         )
         self.assertIsNotNone(
@@ -230,6 +230,12 @@ class TestServer(unittest.TestCase):
             _validate_tool_schema(
                 "s3_presign",
                 {"key": "a", "method": "GET", "expires_seconds": 60},
+            )
+        )
+        self.assertIsNone(
+            _validate_tool_schema(
+                "s3_presign",
+                {"key": "a", "method": "DELETE"},
             )
         )
 
