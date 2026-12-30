@@ -2953,12 +2953,13 @@ class TestServer(unittest.TestCase):
                         json.loads(raw_rid)["error"]["code"], -32600
                     )
 
-                for bad_msg in (
+                bad_msgs: list[dict[str, Any]] = [
                     {"jsonrpc": "2.0"},
                     {"jsonrpc": "2.0", "method": 123},
                     {"jsonrpc": "2.0", "id": True, "method": "ping"},
                     {"jsonrpc": "2.0", "id": [1], "method": "ping"},
-                ):
+                ]
+                for bad_msg in bad_msgs:
                     st_j, body_j, _ = app.dispatch_jsonrpc(
                         bad_msg, request_id="req-bad-rpc"
                     )
