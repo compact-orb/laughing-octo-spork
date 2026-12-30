@@ -12,6 +12,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SRC_PKG_DIR = REPO_ROOT / "src" / "laughing_octo_spork"
 AGENTS_MD = REPO_ROOT / "AGENTS.md"
 EGM_MD = REPO_ROOT / "EGM.md"
+README_MD = REPO_ROOT / "README.md"
 FLAKE8_INI = REPO_ROOT / ".flake8"
 LINT_SH = REPO_ROOT / "lint.sh"
 DISPATCH_PY = SRC_PKG_DIR / "dispatch.py"
@@ -195,3 +196,88 @@ class TestModuleMapDrift(unittest.TestCase):
                     normalized,
                     f"{label} regressed to stale regex-PEM phrase {phrase!r}",
                 )
+
+    def test_docs_sse_keepalive_and_audit_degraded_contract(self) -> None:
+        egm_text = EGM_MD.read_text(encoding="utf-8")
+        egm_wire = re.sub(
+            r"\s+",
+            " ",
+            _extract_section(egm_text, "## MCP Wire Contract", level=2),
+        )
+        for token in (
+            "15s",
+            ": keepalive\\n\\n",
+            "wait_for_upstream_response()",
+            "sse_relay.py",
+            "_finish_sse()",
+            "server.py",
+            "`data:`",
+        ):
+            self.assertIn(token, egm_wire, f"EGM.md wire missing {token!r}")
+
+        egm_audit = re.sub(
+            r"\s+",
+            " ",
+            _extract_section(
+                egm_text, "## Two-Phase Audit & Scrubbing", level=2
+            ),
+        )
+        for token in (
+            "_mark_audit_degraded()",
+            "dispatch.py",
+            "pre-header keepalives",
+            "sse_relayed",
+        ):
+            self.assertIn(token, egm_audit, f"EGM.md audit missing {token!r}")
+        self.assertNotIn(
+            "an already-started `execute_code` SSE stream cannot be modified",
+            egm_audit,
+        )
+
+        agents_map = re.sub(
+            r"\s+",
+            " ",
+            _extract_section(
+                AGENTS_MD.read_text(encoding="utf-8"),
+                "## Source Map",
+                level=2,
+            ),
+        )
+        self.assertIn("wait_for_upstream_response()", agents_map)
+        self.assertIn("15s SSE keepalive comments", agents_map)
+
+        readme_proxy = re.sub(
+            r"\s+",
+            " ",
+            _extract_section(
+                README_MD.read_text(encoding="utf-8"),
+                "## Reverse Proxy & Authentication",
+                level=2,
+            ),
+        )
+        self.assertIn("15s `: keepalive` SSE comments", readme_proxy)
+        self.assertIn("`execute_code`", readme_proxy)
+
+    def test_docs_connection_token_redaction_contract(self) -> None:
+        egm_audit = re.sub(
+            r"\s+",
+            " ",
+            _extract_section(
+                EGM_MD.read_text(encoding="utf-8"),
+                "## Two-Phase Audit & Scrubbing",
+                level=2,
+            ),
+        )
+        for token in (
+            "connectionInfo.token",
+            "upstream_colab.py",
+            "embedded",
+            "unicode-escaped",
+            "sse.py",
+            "`dict`, `list`, and `str`",
+            "redact_payload",
+            "non-data lines",
+        ):
+            self.assertIn(
+                token, egm_audit, f"EGM.md redaction missing {token!r}"
+            )

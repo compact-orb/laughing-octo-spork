@@ -33,8 +33,9 @@ JSONL audit logs.
   parsing/scrubbing, and 64 KiB UTF-8 head/tail `execute_code` output
   truncation.
 - `src/laughing_octo_spork/sse_relay.py`: Non-blocking
-  `selectors.DefaultSelector` SSE relay (`relay_sse()`) with peer disconnect
-  detection and TLS renegotiation handling.
+  `selectors.DefaultSelector` SSE relay (`relay_sse()`) and
+  `wait_for_upstream_response()` with 15s SSE keepalive comments, peer
+  disconnect detection, and TLS renegotiation handling.
 - `src/laughing_octo_spork/adc_auth.py`: Coalesced ADC OAuth2 token refresh
   cache (`AdcTokenCache`, `_RefreshFlight`) with CAS invalidation and socket
   lifecycle hooks.
