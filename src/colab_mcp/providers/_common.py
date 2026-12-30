@@ -40,7 +40,6 @@ READ_TIMEOUT_S = 30
 MAX_PROVIDER_RESPONSE_BYTES = 1024 * 1024
 
 _IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
-_HostConnectionPool = HttpConnectionPool
 
 
 def b64url(raw: bytes) -> str:
@@ -237,16 +236,17 @@ def check_http_error(
     """Raise a scrubbed BrokerError when a provider HTTP status >= 400."""
     if status < 400:
         return
-    msg = scrub_error_body(raw, scrubber)
+    msg = scrub_error_body(raw, scrubber).strip()
     prefix = status_prefixes.get(status)
     if prefix is not None:
-        detail = f"{prefix}: {msg}"
+        base = prefix
     elif status == 429:
-        detail = f"{label} rate limited (HTTP 429): {msg}"
+        base = f"{label} rate limited (HTTP 429)"
     elif status == 504:
-        detail = f"{label} endpoint timed out (HTTP 504): {msg}"
+        base = f"{label} endpoint timed out (HTTP 504)"
     else:
-        detail = f"{label} endpoint HTTP {status}: {msg}"
+        base = f"{label} endpoint HTTP {status}"
+    detail = f"{base}: {msg}" if msg else base
     raise map_http_error(status, detail, overrides=status_overrides)
 
 

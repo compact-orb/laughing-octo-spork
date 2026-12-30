@@ -149,11 +149,21 @@ class AdcTokenCache:
         detail = (
             f"HTTP {status}: {err_body}" if err_body else f"HTTP {status}"
         )
-        raise BrokerError(
-            "auth_error",
-            f"ADC refresh failed (re-authenticate colab_adc.json): {detail}",
-            status,
-        )
+        if status in (400, 401, 403):
+            msg = (
+                f"ADC refresh failed (re-authenticate colab_adc.json): "
+                f"{detail}"
+            )
+        elif status == 429:
+            msg = f"ADC refresh rate limited (retry later): {detail}"
+        elif 500 <= status < 600:
+            msg = (
+                f"ADC refresh upstream error (transient outage; retry): "
+                f"{detail}"
+            )
+        else:
+            msg = f"ADC refresh failed: {detail}"
+        raise BrokerError("auth_error", msg, status)
 
     def _fetch_access_token(self) -> tuple[str, float]:
         body = urllib.parse.urlencode(
@@ -187,10 +197,11 @@ class AdcTokenCache:
             http.client.HTTPException,
         ) as exc:
             msg = self._scrubber.scrub_text(str(exc))
-            raise BrokerError(
-                "auth_error",
-                f"ADC refresh failed (re-authenticate colab_adc.json): {msg}",
-            ) from exc
+            if isinstance(exc, (socket.timeout, TimeoutError)):
+                err_msg = f"ADC refresh timed out: {msg}"
+            else:
+                err_msg = f"ADC refresh transport error: {msg}"
+            raise BrokerError("auth_error", err_msg) from exc
         finally:
             self._discard_and_close_conn(conn, resp)
         if status != 200:
@@ -232,6 +243,8 @@ class AdcTokenCache:
             return _await_refresh_flight(flight)
         try:
             token, expires_in = self._fetch_access_token()
+            # Register the secret before publishing so no waiter can log it
+            # unredacted.
             self._scrubber.register_secret(token)
             with self._token_lock:
                 self._access_token = token
@@ -249,6 +262,8 @@ class AdcTokenCache:
             flight.error_message = f"ADC refresh failed: {msg}"
             raise
         finally:
+            # Clear _refresh_flight under _token_lock before waking waiters so
+            # subsequent callers cannot rejoin a completed flight.
             with self._token_lock:
                 if self._refresh_flight is flight:
                     self._refresh_flight = None

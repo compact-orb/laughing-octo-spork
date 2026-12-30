@@ -19,7 +19,6 @@ from colab_mcp.config import BrokerError, ColabAdcConfig
 from colab_mcp.scrub import SecretScrubber
 from colab_mcp.sse import (
     SseFrameBuffer,
-    extract_sse_data,
     parse_sse_events,
     process_sse_frame,
 )
@@ -725,20 +724,13 @@ class TestSseRelay(unittest.TestCase):
                 client.close()
 
     def test_sse_byte_span_parsing_edge_cases(self) -> None:
-        # extract_sse_data strips ASCII and Unicode whitespace after "data:".
-        other, data = extract_sse_data(
-            "event: message\ndata: \t\u00a0{\"ok\": 1}\ndata:\n:comment"
-        )
-        self.assertEqual(other, ["event: message", ":comment"])
-        self.assertEqual(data, ['{"ok": 1}', ""])
-
         sc = SecretScrubber()
         sc.register_secret("top-secret-header-val")
 
-        # Multi-line data: with Unicode whitespace and non-data header lines.
+        # Multi-line data: with ASCII/Unicode whitespace and non-data headers.
         multi = (
             b"event: message\n"
-            b'data: {"a":\n'
+            b'data: \t{"a":\n'
             b"data: \xc2\xa0\xe3\x80\x801}\n"
             b"id: 7"
         )

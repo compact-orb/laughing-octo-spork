@@ -6,6 +6,7 @@ import http.client
 import http.server
 import json
 import socket
+import threading
 import time
 import unittest
 from unittest import mock
@@ -974,7 +975,7 @@ class TestUpstreamColab(unittest.TestCase):
     ) -> None:
         scrubber = SecretScrubber()
         client_ports: list[int] = []
-        first_sock: list[socket.socket] = []
+        close_peer = threading.Event()
 
         with FakeUpstreamServer(keep_alive=True) as srv:
             srv.add_json_route(
@@ -985,8 +986,6 @@ class TestUpstreamColab(unittest.TestCase):
                 req: http.server.BaseHTTPRequestHandler, _raw: bytes
             ) -> None:
                 client_ports.append(int(req.client_address[1]))
-                if len(client_ports) == 1:
-                    first_sock.append(req.connection)
                 body = b'{"jsonrpc":"2.0","id":1,"result":{"ok":true}}'
                 req.send_response(200)
                 req.send_header("Content-Type", "application/json")
@@ -995,7 +994,8 @@ class TestUpstreamColab(unittest.TestCase):
                 req.wfile.write(body)
                 req.wfile.flush()
                 if len(client_ports) == 1:
-                    # Simulate peer idle-closing socket after response.
+                    # Wait until client pools the socket, then idle-close it.
+                    close_peer.wait(timeout=3.0)
                     req.close_connection = True
 
             srv.add_route("POST", "/mcp", _mcp)
@@ -1012,6 +1012,7 @@ class TestUpstreamColab(unittest.TestCase):
                 )
                 self.assertEqual(st1, 200)
                 self.assertEqual(len(client._pool), 1)
+                close_peer.set()
                 # Give server handler a moment to finish and send TCP FIN.
                 time.sleep(0.05)
 
@@ -1033,6 +1034,7 @@ class TestUpstreamColab(unittest.TestCase):
                 self.assertEqual(len(client_ports), 2)
                 self.assertEqual(len(set(client_ports)), 2)
             finally:
+                close_peer.set()
                 client.close()
 
     def test_scrubbed_upstream_redacts_connection_info_token(self) -> None:

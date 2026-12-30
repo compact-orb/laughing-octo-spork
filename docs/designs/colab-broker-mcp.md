@@ -294,10 +294,11 @@ server code because `mail-mcp` is an upstream Rust binary (`axum`/`rmcp`).
     drains queued connections, waits up to `SHUTDOWN_GRACE_S = 15.0` for active
     requests before calling `app.upstream.abort_active()`,
     `abort_provider_connections()`, `abort_contents_connections()`, and
-    `shutdown(SHUT_RDWR)` on lingering client sockets, joins worker threads via
+    `shutdown(SHUT_RDWR)` on lingering client sockets, waits via
+    `_wait_for_active_requests(0.5)`, joins worker threads via
     `_join_workers(0.5)`, and records `server.drained` within
     `TimeoutStopSec=30s`. `main()` then closes upstream sockets, calls
-    `close_contents_pool()`, `close_provider_pool()`, and
+    `close_provider_pool()`, `close_contents_pool()`, and
     `close_token_inject_executor()`, and closes `app.audit.close()` only when
     `server.drained` is `True`.
 *   **Single external dependency:** `dev-python/cryptography` (in `::gentoo`)
@@ -601,16 +602,16 @@ Runtime/policy/upstream tool errors return MCP `isError: true` with
 
 | Upstream / Condition | `error_class` |
 | --- | --- |
-| Missing/invalid ADC, unconfigured provider, invalid/non-RSA PEM, unsupported provider URL scheme, token refresh failure, or HTTP `401` (GCP HTTP `400`/`401`) on GCP/GitHub provider calls | `auth_error` |
+| Missing/invalid ADC, unconfigured provider, invalid/non-RSA PEM, unsupported GCP/GitHub/ADC URL scheme, token refresh failure, or HTTP `401` (GCP HTTP `400`/`401`) on GCP/GitHub provider calls | `auth_error` |
 | HTTP `401` on Colab MCP (after single token-invalidation retry) or Contents API call | `token_expired` |
 | HTTP `403`, bad S3 key, disallowed GitHub permission or invalid `repositories`, `execute_code` with both `session` and `runtime`, malformed `since`/`until` or invalid `cursor`, S3 `AccessDenied`/`SignatureDoesNotMatch` | `policy_rejected` |
 | HTTP `404` on Colab runtime/session, Contents API, or GitHub installation/repository, `get_runtime` `isError`, or S3 `NoSuchBucket`/`NoSuchKey` | `runtime_not_found` |
 | HTTP `429`, S3 `SlowDown`, lane full, or rate limit exceeded | `quota_exceeded` |
 | Socket timeout, SSE deadline exceeded, or HTTP `504` | `upstream_timeout` |
 | Pre-flight `started` audit write I/O error | `audit_write_failed` |
-| Broker shutting down during an active SSE relay | `server_shutdown` |
+| Broker shutting down during an active SSE relay or on a closed connection pool | `server_shutdown` |
 | Unexpected uncaught exception inside tool dispatch | `internal_error` |
-| Other HTTP 4xx/5xx, XML/JSON error, response cap exceeded, or transport error | `upstream_error` |
+| Other HTTP 4xx/5xx, unsupported Bunny S3 URL scheme, XML/JSON error, response cap exceeded, or transport error | `upstream_error` |
 
 ### Audit Log Schema, Rotation & Secret Scrubbing
 
@@ -658,11 +659,11 @@ precision so `[ts, request_id, phase]` uniquely orders every record.
     across raw and `urllib.parse.quote` URL-encoded forms, i.e., 32 distinct
     secrets when both forms differ, 90-minute TTL) storing every minted
     GCP/GitHub token, presigned URL signature, and fetched
-    `connectionInfo.token`. Regex rules backstop
-    unknown formats: `ya29.*`, `ghs_*`/`ghp_*`/`github_pat_*`, `Bearer *`,
-    `Authorization: AWS4-HMAC-SHA256 *`, `X-Colab-Runtime-Proxy-Token`, PEM
-    blocks, and AWS query params (preserving the key name:
-    `X-Amz-Signature=[REDACTED]`, `X-Amz-Credential=[REDACTED]`,
+    `connectionInfo.token`. Regex rules backstop unknown formats: `ya29.*`,
+    `gh[pousr]_*` (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`) and `github_pat_*`,
+    `Bearer *`, `Authorization: AWS4-HMAC-SHA256 *`,
+    `X-Colab-Runtime-Proxy-Token`, PEM blocks, and AWS query params (preserving
+    the key name: `X-Amz-Signature=[REDACTED]`, `X-Amz-Credential=[REDACTED]`,
     `X-Amz-Security-Token=[REDACTED]`, `AWSAccessKeyId=[REDACTED]`).
 *   **Rotation & size cap:** Stdlib `RotatingFileHandler` with bare
     `%(message)s` formatter under a mutex caps storage at 50 MiB
@@ -1005,10 +1006,10 @@ once deployed behind `mcp-auth-proxy@colab-mcp`.
         raw and `urllib.parse.quote` URL-encoded forms as separate entries
         against the 64-entry cap), `scrub_text(text: str) -> str`, and
         `scrub_obj(obj: Any) -> Any`. Backstop regexes redact `ya29.*`,
-        `ghs_*`, `ghp_*`, `github_pat_*`, `Bearer *`,
-        `Authorization: AWS4-HMAC-SHA256 *`, `X-Colab-Runtime-Proxy-Token`,
-        PEM blocks, and AWS query params preserving key names
-        (`X-Amz-Signature=[REDACTED]`, etc.).
+        `gh[pousr]_*` (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`),
+        `github_pat_*`, `Bearer *`, `Authorization: AWS4-HMAC-SHA256 *`,
+        `X-Colab-Runtime-Proxy-Token`, PEM blocks, and AWS query params
+        preserving key names (`X-Amz-Signature=[REDACTED]`, etc.).
 7.  `src/colab_mcp/audit.py` (Implemented)
     *   **Type / Scope:** Audit Writer & Snapshot Delegation
     *   **Implemented:** Wrap stdlib `RotatingFileHandler` with bare
@@ -1055,10 +1056,9 @@ once deployed behind `mcp-auth-proxy@colab-mcp`.
     *   **Type / Scope:** Pure SSE Parser, Scrubber & Truncator
     *   **Implemented:** Socket-free `SseFrameBuffer` (O(n) incremental
         splitting with CRLF/CR normalization and `MAX_SSE_FRAME_BYTES = 4 MiB`
-        cap), `extract_sse_data()`, `decode_sse_json()`, `parse_sse_events()`,
-        `process_sse_frame()` (scrubbing before truncation), and
-        `truncate_text()` / `truncate_execute_code_message()` enforcing
-        `OUTPUT_CAP_BYTES = 65536` head/tail UTF-8 truncation on both
+        cap), `parse_sse_events()`, `process_sse_frame()` (scrubbing before
+        truncation), and `truncate_text()` / `truncate_execute_code_message()`
+        enforcing `OUTPUT_CAP_BYTES = 65536` head/tail UTF-8 truncation on both
         `result.structuredContent` and `result.content[].text`.
 11. `src/colab_mcp/sse_relay.py` (Implemented)
     *   **Type / Scope:** Non-Blocking SSE Socket Relay
@@ -1186,12 +1186,13 @@ once deployed behind `mcp-auth-proxy@colab-mcp`.
         `MAX_PENDING_REQUESTS = 16`, `SHUTDOWN_GRACE_S = 15.0`,
         `server_close()` drain + `abort_active()` +
         `abort_provider_connections()` + `abort_contents_connections()` +
-        `_join_workers(0.5)` + `server.drained` tracking), `McpRequestHandler`
-        (`Connection: close`, `socket.settimeout(30)`,
-        `MAX_POST_BODY_BYTES = 1024 * 1024` returning HTTP `413`, chunked POST
-        decoding via `ChunkedDecoder`, `405 Allow: POST, DELETE`, `204`, `404`,
-        SSE chunked streaming), `SIGINT`/`SIGTERM` graceful shutdown in
-        `main()` calling `close_contents_pool()`, `close_provider_pool()`,
+        `_wait_for_active_requests(0.5)` + `_join_workers(0.5)` +
+        `server.drained` tracking), `McpRequestHandler` (`Connection: close`,
+        `socket.settimeout(30)`, `MAX_POST_BODY_BYTES = 1024 * 1024` returning
+        HTTP `413`, chunked POST decoding via `ChunkedDecoder`,
+        `405 Allow: POST, DELETE`, `204`, `404`, SSE chunked streaming),
+        `SIGINT`/`SIGTERM` graceful shutdown in `main()` calling
+        `close_provider_pool()`, `close_contents_pool()`,
         `close_token_inject_executor()`, and drained-guarded
         `app.audit.close()`, and compatibility re-exports.
 22. `tests/helpers.py` (Implemented)
@@ -1200,7 +1201,7 @@ once deployed behind `mcp-auth-proxy@colab-mcp`.
         `127.0.0.1` port `0` with `add_route()`, `add_raw_route()`,
         `add_json_route()`, default `Connection: close` (opt-in `keep_alive`),
         and clean teardown; `make_rsa_keypair_pem()` /
-        `cached_rsa_keypair_pem()`; credential fixture builders.
+        `cached_rsa_keypair_pem()`; `write_json()`.
 23. `tests/test_config.py`, `tests/test_http_transport.py`,
     `tests/test_scrub_audit.py`, `tests/test_sse_relay.py`,
     `tests/test_adc_auth.py`, `tests/test_upstream_colab.py`,
@@ -1221,9 +1222,9 @@ once deployed behind `mcp-auth-proxy@colab-mcp`.
         `lint.sh` and Python files under `src` and `tests` with no exemptions,
         `shellcheck`, fail-on-missing `flake8 src tests` (enforcing `.flake8`
         `max-line-length = 80` and `max-complexity = 15`) and `mypy --strict`,
-        and `python3 -W error::ResourceWarning -m unittest discover --pattern
-        "test_*.py" --start-directory tests --verbose` (no custom
-        `tests/run_tests.py`).
+        and `PYTHONPATH=src python3 -W error::ResourceWarning -m unittest
+        discover --pattern "test_*.py" --start-directory tests --verbose` (no
+        custom `tests/run_tests.py`).
 25. `AGENTS.md`, `EGM.md`, `README.md` (Implemented)
     *   **Type / Scope:** Blueprint & Operator Documentation
     *   **Implemented:** `AGENTS.md` (<=160 lines), `EGM.md` blueprint,
@@ -1357,8 +1358,8 @@ with zero changes to `roles/mail_mcp/*`.
 *   **Phase 1b (`laughing-octo-spork`):** `./lint.sh` (syntax, 80-col,
     `shellcheck`, fail-on-missing `flake8 src tests` with `.flake8`
     `max-line-length = 80` and `max-complexity = 15`, `mypy --strict`, and
-    `python3 -W error::ResourceWarning -m unittest discover --pattern
-    "test_*.py" --start-directory tests --verbose`).
+    `PYTHONPATH=src python3 -W error::ResourceWarning -m unittest discover
+    --pattern "test_*.py" --start-directory tests --verbose`).
 *   **Phase 2 (`automatic-journey`):** `./lint.sh`,
     `tests/test-mcp-auth-proxy-ebuild.sh`, `tests/test-colab-mcp-ebuild.sh`.
 *   **Phase 3 (`potential-memory`):** `./lint.sh` (`yamllint`, `ansible-lint`,

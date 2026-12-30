@@ -25,6 +25,7 @@ from colab_mcp.config import (
     GitHubAppConfig,
     _validate_rsa_pem,
 )
+from colab_mcp.http_transport import HttpConnectionPool
 from colab_mcp.providers import _common, bunny_s3, gcp, github
 from colab_mcp.scrub import SecretScrubber
 from tests.helpers import FakeUpstreamServer, cached_rsa_keypair_pem
@@ -660,9 +661,44 @@ class TestProviders(unittest.TestCase):
             self.assertEqual(ctx.exception.error_class, "upstream_error")
             self.assertIn("128", ctx.exception.message)
 
+    def test_check_http_error_omits_colon_on_empty_or_whitespace_body(
+        self,
+    ) -> None:
+        prefixes = {401: "GCP auth rejected"}
+        for raw_body in (b"", b" \n\t "):
+            for status, expected_msg in (
+                (401, "GCP auth rejected"),
+                (429, "GCP rate limited (HTTP 429)"),
+                (504, "GCP endpoint timed out (HTTP 504)"),
+                (500, "GCP endpoint HTTP 500"),
+            ):
+                with self.assertRaises(BrokerError) as ctx:
+                    _common.check_http_error(
+                        status,
+                        raw_body,
+                        self.scrubber,
+                        label="GCP",
+                        status_prefixes=prefixes,
+                    )
+                self.assertEqual(ctx.exception.message, expected_msg)
+                self.assertFalse(ctx.exception.message.endswith(": "))
+
+        with self.assertRaises(BrokerError) as non_empty:
+            _common.check_http_error(
+                500,
+                b"  upstream boom \n",
+                self.scrubber,
+                label="GCP",
+                status_prefixes=prefixes,
+            )
+        self.assertEqual(
+            non_empty.exception.message,
+            "GCP endpoint HTTP 500: upstream boom",
+        )
+
     def test_host_connection_pool_lifo_eviction_ttl_and_close(self) -> None:
         now = [100.0]
-        pool = _common._HostConnectionPool(
+        pool = HttpConnectionPool(
             max_per_host=2,
             max_hosts=2,
             idle_ttl_s=60.0,

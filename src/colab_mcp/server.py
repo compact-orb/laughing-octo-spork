@@ -208,6 +208,8 @@ class BoundedThreadingHTTPServer(http.server.HTTPServer):
     ) -> None:
         sock = request if isinstance(request, socket.socket) else request[1]
         try:
+            # Call SHUT_RDWR only (never close) so _handle_task remains the
+            # single owner closing the fd and avoids fd-reuse races.
             sock.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
@@ -321,11 +323,8 @@ class McpRequestHandler(http.server.BaseHTTPRequestHandler):
         status: int,
         payload: dict[str, Any],
         extra_headers: dict[str, str] | None = None,
-        json_bytes: bytes | None = None,
     ) -> None:
-        if json_bytes is not None:
-            body = json_bytes
-        elif (
+        if (
             isinstance(payload, PreSerializedJson)
             and payload.json_bytes is not None
         ):
@@ -538,6 +537,8 @@ def main() -> int:
         close_provider_pool()
         close_contents_pool()
         close_token_inject_executor()
+        # Gate audit teardown on server.drained so lingering daemon workers
+        # cannot race with a closed audit file descriptor.
         if server.drained:
             app.audit.close()
     return 0

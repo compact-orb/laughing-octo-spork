@@ -153,11 +153,24 @@ def close_token_inject_executor(wait: bool = False) -> None:
         executor = _TOKEN_INJECT_EXECUTOR
         _TOKEN_INJECT_EXECUTOR = None
     if executor is not None:
+        # Default wait=False avoids hanging process exit on stalled HTTP I/O.
         executor.shutdown(wait=wait, cancel_futures=True)
 
 
-_close_token_inject_executor = close_token_inject_executor
 atexit.register(close_token_inject_executor)
+
+
+def _attach_mint_audit_summary(
+    exc: BaseException, minted: dict[str, Any] | None
+) -> None:
+    if not isinstance(exc, BrokerError) or not isinstance(minted, dict):
+        return
+    summary: dict[str, Any] = {}
+    for key in ("token_fingerprint", "expires_at"):
+        if key in minted:
+            summary[key] = minted[key]
+    if summary:
+        exc.audit_summary = summary
 
 
 def _fetch_runtime_and_mint_token(
@@ -196,6 +209,7 @@ def _fetch_runtime_and_mint_token(
             ctx.scrubber.register_secret(raw_tok)
 
     if rt_exc is not None:
+        _attach_mint_audit_summary(rt_exc, minted)
         raise rt_exc
     if mint_exc is not None:
         raise mint_exc

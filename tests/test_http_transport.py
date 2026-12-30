@@ -210,3 +210,48 @@ class TestHttpTransport(unittest.TestCase):
         with self.assertRaises(BrokerError) as err_ctx:
             closed_pool.acquire(key)
         self.assertEqual(err_ctx.exception.error_class, "server_shutdown")
+
+    def test_is_connection_alive_and_release_reject_non_idle_http_conn(
+        self,
+    ) -> None:
+        cs_req_sent = getattr(http.client, "_CS_REQ_SENT")
+        cs_idle = getattr(http.client, "_CS_IDLE")
+        s1, s2 = socket.socketpair()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", 8080)
+            conn.sock = s1
+            self.assertTrue(http_transport.is_connection_alive(conn))
+
+            # Non-idle HTTPConnection (e.g. timed-out _CS_REQ_SENT) is rejected.
+            setattr(conn, "_HTTPConnection__state", cs_req_sent)
+            self.assertFalse(http_transport.is_connection_alive(conn))
+
+            # Reset to idle, then attach an open unread response.
+            setattr(conn, "_HTTPConnection__state", cs_idle)
+            open_resp = mock.MagicMock()
+            open_resp.isclosed.return_value = False
+            setattr(conn, "_HTTPConnection__response", open_resp)
+            self.assertFalse(http_transport.is_connection_alive(conn))
+
+            # Closed response on an idle connection is healthy again.
+            open_resp.isclosed.return_value = True
+            self.assertTrue(http_transport.is_connection_alive(conn))
+        finally:
+            s1.close()
+            s2.close()
+
+        # HttpConnectionPool.release rejects non-idle HTTPConnection and
+        # closes it immediately without pooling.
+        s3, s4 = socket.socketpair()
+        try:
+            pool = http_transport.HttpConnectionPool()
+            key = ("http", "127.0.0.1", 8080)
+            dirty = http.client.HTTPConnection("127.0.0.1", 8080)
+            dirty.sock = s3
+            setattr(dirty, "_HTTPConnection__state", cs_req_sent)
+            pool.release(key, dirty, True)
+            self.assertEqual(len(pool), 0)
+            self.assertIsNone(dirty.sock)
+        finally:
+            s3.close()
+            s4.close()
