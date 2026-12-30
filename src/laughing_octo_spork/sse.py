@@ -17,6 +17,8 @@ _ASCII_WS_BYTES = frozenset(b" \t\r\n\v\f")
 def truncate_text(text: str, cap: int = OUTPUT_CAP_BYTES) -> tuple[str, bool]:
     """Truncate UTF-8 text to head + marker + tail within cap bytes."""
     raw = text.encode("utf-8")
+    if cap <= 0:
+        return "", len(raw) > 0
     if len(raw) <= cap:
         return text, False
     omitted = len(raw) - cap
@@ -286,6 +288,8 @@ def process_sse_frame(
         other_lines, parsed, rebuilt_needed = _scrub_sse_payload(
             frame, other_spans, parsed, scrubber, redact_payload
         )
+    elif redact_payload is not None and redact_payload(parsed):
+        rebuilt_needed = True
 
     did_trunc = False
     if is_execute_code and "result" in parsed:

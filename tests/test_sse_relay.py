@@ -833,10 +833,29 @@ class TestSseRelay(unittest.TestCase):
 
     def test_truncate_text_multibyte_respects_tight_caps(self) -> None:
         sample = "\U0001f600" * 50
+        for cap in (-5, -1, 0):
+            self.assertEqual(truncate_text(sample, cap=cap), ("", True))
+            self.assertEqual(truncate_text("", cap=cap), ("", False))
         for cap in range(20, 60):
             out, did = truncate_text(sample, cap=cap)
             self.assertTrue(did)
             self.assertLessEqual(len(out.encode("utf-8")), cap)
+
+        # redact_payload runs even when scrubber is None.
+        def _redact(obj: dict[str, Any]) -> bool:
+            if "secret" in obj:
+                obj["secret"] = "[REDACTED]"
+                return True
+            return False
+
+        out_r, parsed_r, _ = process_sse_frame(
+            b'data: {"secret": "val"}',
+            False,
+            scrubber=None,
+            redact_payload=_redact,
+        )
+        self.assertEqual(parsed_r, {"secret": "[REDACTED]"})
+        self.assertNotIn(b"val", out_r)
 
     def test_streamed_sse_redacts_connection_info_token(self) -> None:
         sc = SecretScrubber()

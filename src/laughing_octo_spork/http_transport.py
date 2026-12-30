@@ -398,7 +398,7 @@ class HttpConnectionPool:
     ) -> None:
         """Return a reusable socket to the pool or close it immediately."""
         now = self._clock()
-        pre_gen = self._abort_gen
+        pre_gen = self.abort_generation
         can_pool = reusable and is_connection_alive(conn)
         to_close: list[http.client.HTTPConnection] = []
         with self._lock:
