@@ -96,18 +96,19 @@ class TestConcurrentTokenInjection(unittest.TestCase):
 
     def test_gcp_and_github_lookup_and_mint_run_concurrently(self) -> None:
         for is_gcp in (True, False):
+            barrier = threading.Barrier(2, timeout=2.0)
             upstream = mock.MagicMock()
 
             def _slow_lookup(*_a: Any, **_kw: Any) -> tuple[str, str]:
-                time.sleep(0.08)
+                barrier.wait()
                 return "https://rt.example", "rt-proxy-tok"
 
             def _slow_gcp(*_a: Any, **_kw: Any) -> dict[str, Any]:
-                time.sleep(0.08)
+                barrier.wait()
                 return _fake_gcp_minted()
 
             def _slow_gh(*_a: Any, **_kw: Any) -> dict[str, Any]:
-                time.sleep(0.08)
+                barrier.wait()
                 return _fake_gh_minted()
 
             upstream.get_runtime_connection_info.side_effect = _slow_lookup
@@ -120,7 +121,6 @@ class TestConcurrentTokenInjection(unittest.TestCase):
                     contents_ensure_dir_and_put_file=writer,
                 ),
             )
-            t0 = time.monotonic()
             if is_gcp:
                 out, summary = _run_inject_gcp_token(
                     ctx, {"runtime_id": "runtimes/1"}, "req-par-gcp"
@@ -129,8 +129,6 @@ class TestConcurrentTokenInjection(unittest.TestCase):
                 out, summary = _run_inject_github_token(
                     ctx, {"runtime_id": "runtimes/1"}, "req-par-gh"
                 )
-            elapsed = time.monotonic() - t0
-            self.assertLess(elapsed, 0.15)
             self.assertIn("token_fingerprint", out)
             self.assertIn("token_fingerprint", summary)
             writer.assert_called_once()
