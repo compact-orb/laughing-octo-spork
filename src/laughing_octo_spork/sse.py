@@ -29,6 +29,9 @@ def truncate_text(text: str, cap: int = OUTPUT_CAP_BYTES) -> tuple[str, bool]:
     remain = cap - len(marker_b)
     head_len = remain // 2
     tail_len = remain - head_len
+    # Slicing raw UTF-8 bytes mid-codepoint with errors="replace" can expand
+    # 1-2 truncated bytes into 3-byte U+FFFD replacement chars and exceed cap,
+    # so shrink tail/head and recompute the omitted-byte marker until it fits.
     while True:
         head = raw[:head_len].decode("utf-8", errors="replace")
         tail = (

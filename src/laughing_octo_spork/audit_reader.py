@@ -497,6 +497,9 @@ def _scan_file(
         if since_cutoff is not None and ekey[0] < since_cutoff:
             state.reached_since_cutoff = True
             return
+        # Only filter by cursor_key when falling back without a verified byte
+        # offset; positioned cursors disable this to keep duplicate
+        # (ts, request_id, phase) keys and out-of-order timestamps.
         if (
             filter_cursor_key
             and params.cursor_key is not None
@@ -655,6 +658,9 @@ def query_snapshots(
         )
         if start_pos is None:
             continue
+        # Positioned cursors already start strictly before the verified byte
+        # offset; disable key filtering to preserve entries sharing the same
+        # (ts, request_id, phase) tuple or out-of-order timestamps.
         _scan_file(
             snap,
             start_pos,
