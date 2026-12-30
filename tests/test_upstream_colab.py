@@ -9,6 +9,7 @@ import socket
 import threading
 import time
 import unittest
+from typing import Any
 from unittest import mock
 
 from laughing_octo_spork.config import BrokerError, ColabAdcConfig
@@ -18,6 +19,8 @@ from laughing_octo_spork.sse import SseFrameBuffer, process_sse_frame
 from laughing_octo_spork.upstream_colab import (
     UPSTREAM_CONNECT_TIMEOUT_S,
     UpstreamColabClient,
+    _redact_connection_tokens,
+    _redact_json_text,
 )
 from tests.helpers import FakeUpstreamServer
 
@@ -1401,3 +1404,162 @@ class TestUpstreamColab(unittest.TestCase):
                 self.assertEqual(scrubber.scrub_text(tok), "[REDACTED]")
             finally:
                 client.close()
+
+    def test_redact_embedded_json_linear_scaling_adversarial(self) -> None:
+        scrubber = SecretScrubber()
+        tok = "rt-nested-unclosed-secret-1234"
+        payloads = [
+            "[" * 16000 + " connectionInfo",
+            "{" * 16000 + " connectionInfo",
+            '[{"a": 1},' * 2000 + ' "connectionInfo"',
+            ("{'k': [1, 2], 'v': {'x': 3}}\n" * 18000) + "connectionInfo",
+            ('{"event": "log", "data": {"n": 1}}\n' * 15000)
+            + "connectionInfo",
+        ]
+        for payload in payloads:
+            t0 = time.monotonic()
+            self.assertIsNone(_redact_json_text(payload, scrubber))
+            self.assertLess(time.monotonic() - t0, 1.0)
+
+        nested_unclosed = (
+            '{"connectionInfo": {"a": ' * 4000
+            + f'{{"connectionInfo": {{"token": "{tok}"}}}}'
+        )
+        t0 = time.monotonic()
+        out = _redact_json_text(nested_unclosed, scrubber)
+        self.assertLess(time.monotonic() - t0, 1.0)
+        assert out is not None
+        self.assertNotIn(tok, out)
+        self.assertIn("[REDACTED]", out)
+        self.assertEqual(scrubber.scrub_text(tok), "[REDACTED]")
+
+        unicode_nonmatch_payloads = [
+            '{"\\u0061\\u0062\\u0063": {"x": 1}}\n' * 15000,
+            '{"\\u0063onnectionX": {"x": 1}}\n' * 15000,
+            '{"\\u0074est": "value"}\n' * 15000,
+        ]
+        for payload in unicode_nonmatch_payloads:
+            t0 = time.monotonic()
+            self.assertIsNone(_redact_json_text(payload, scrubber))
+            self.assertLess(time.monotonic() - t0, 1.0)
+
+        tok_u = "rt-unicode-unclosed-secret-5678"
+        unicode_nested_unclosed = (
+            '{"\\u0063onnectionInfo": {"a": ' * 4000
+            + f'{{"\\u0063onnection\\u0049nfo": {{"token": "{tok_u}"}}}}'
+        )
+        t0 = time.monotonic()
+        out_u = _redact_json_text(unicode_nested_unclosed, scrubber)
+        self.assertLess(time.monotonic() - t0, 1.0)
+        assert out_u is not None
+        self.assertNotIn(tok_u, out_u)
+        self.assertIn("[REDACTED]", out_u)
+        self.assertEqual(scrubber.scrub_text(tok_u), "[REDACTED]")
+
+    def test_prose_wrapped_unicode_escaped_keys_redacted(self) -> None:
+        scrubber = SecretScrubber()
+        tok1 = "rt-prose-uni-conn-1111"
+        tok2 = "rt-prose-uni-mixed-2222"
+        tok3 = "rt-prose-uni-text-3333"
+        tok4 = "rt-prose-uni-both-4444"
+        inner_plain = json.dumps({"connectionInfo": {"token": tok3}})
+        inner_uni = (
+            'inner {"\\u0063onnection\\u0049nf\\u006F": '
+            f'{{"\\u0074oken": "{tok4}"}}}} tail'
+        )
+        prose = (
+            'prefix {"\\u0063onnectionInfo": '
+            f'{{"token": "{tok1}"}}}} '
+            'mid {"c\\u006fnnecti\\u006Fn\\u0049nf\\u006f": '
+            f'{{"\\u0074oken": "{tok2}"}}}} '
+            f'doc1 {{"t\\u0065xt": {json.dumps(inner_plain)}}} '
+            f'doc2 {{"\\u0074e\\u0078t": {json.dumps(inner_uni)}}} end'
+        )
+        out = _redact_json_text(prose, scrubber)
+        assert out is not None
+        for tok in (tok1, tok2, tok3, tok4):
+            self.assertNotIn(tok, out)
+            self.assertEqual(scrubber.scrub_text(tok), "[REDACTED]")
+        self.assertEqual(out.count("[REDACTED]"), 4)
+        self.assertIn("prefix ", out)
+        self.assertIn(" end", out)
+
+    def test_redact_embedded_json_edge_cases(self) -> None:
+        scrubber = SecretScrubber()
+        tok1 = "rt-multi-first-secret-1111"
+        tok2 = 'rt-brace}quote"slash\\-2222'
+        tok3 = "rt-double-encoded-secret-3333"
+        short_tok = "ab"
+        tok2_json = json.dumps(tok2)
+        double_inner = json.dumps({"connectionInfo": {"token": tok3}})
+        prose = (
+            'unmatched " quote and { brace prefix '
+            f'{{"connectionInfo": {{"token": "{tok1}"}}}} middle '
+            f'{{"connectionInfo": {{"url": "https://x/a}}b", '
+            f'"token": {tok2_json}}}}} '
+            f'nested text {{"text": {json.dumps(double_inner)}}} '
+            f'short {{"connectionInfo": {{"token": "{short_tok}"}}}} tail'
+        )
+        out = _redact_json_text(prose, scrubber)
+        assert out is not None
+        self.assertNotIn(tok1, out)
+        self.assertNotIn(tok2, out)
+        self.assertNotIn(tok3, out)
+        self.assertNotIn(f'"token": "{short_tok}"', out)
+        self.assertEqual(out.count("[REDACTED]"), 4)
+        self.assertEqual(scrubber.scrub_text(tok1), "[REDACTED]")
+        self.assertEqual(scrubber.scrub_text(tok2), "[REDACTED]")
+        self.assertEqual(scrubber.scrub_text(tok3), "[REDACTED]")
+
+    def test_redact_connection_tokens_deep_nesting_no_recursion_error(
+        self,
+    ) -> None:
+        scrubber = SecretScrubber()
+        tok_obj = "rt-deep-nested-obj-secret-4444"
+        leaf: dict[str, Any] = {"connectionInfo": {"token": tok_obj}}
+        nested: Any = leaf
+        for i in range(2100):
+            nested = [nested] if i % 2 else {"child": nested}
+        self.assertTrue(_redact_connection_tokens(nested, scrubber))
+        self.assertEqual(leaf["connectionInfo"]["token"], "[REDACTED]")
+        self.assertEqual(scrubber.scrub_text(tok_obj), "[REDACTED]")
+
+        tok_str = "rt-deep-nested-str-secret-5555"
+        deep_json = (
+            "[" * 2100
+            + f'{{"connectionInfo": {{"token": "{tok_str}"}}}}'
+            + "]" * 2100
+        )
+        out = _redact_json_text(deep_json, scrubber)
+        assert out is not None
+        self.assertNotIn(tok_str, out)
+        self.assertIn("[REDACTED]", out)
+        self.assertEqual(scrubber.scrub_text(tok_str), "[REDACTED]")
+
+    def test_unmatched_text_quote_does_not_skip_following_redaction(
+        self,
+    ) -> None:
+        inner = json.dumps({"connectionInfo": {"token": "rt-unmatched-3"}})
+        cases = (
+            (
+                'prefix "text": "unterminated prose '
+                '{"connectionInfo": {"token": "rt-unmatched-1"}}',
+                "rt-unmatched-1",
+            ),
+            (
+                'line1 "text": "truncated\n'
+                'line2 {"connectionInfo": {"token": "rt-unmatched-2"}}',
+                "rt-unmatched-2",
+            ),
+            (
+                f'log "text": "oops {{"text": {json.dumps(inner)}}}',
+                "rt-unmatched-3",
+            ),
+        )
+        for payload, tok in cases:
+            scrubber = SecretScrubber()
+            out = _redact_json_text(payload, scrubber)
+            assert out is not None
+            self.assertNotIn(tok, out)
+            self.assertIn("[REDACTED]", out)
+            self.assertEqual(scrubber.scrub_text(tok), "[REDACTED]")
