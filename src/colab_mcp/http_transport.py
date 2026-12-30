@@ -240,7 +240,13 @@ def is_reusable_response(
 
 
 def _is_http_conn_idle(conn: http.client.HTTPConnection) -> bool:
-    """Return False if a real HTTPConnection is mid-request or unread."""
+    """Return False if a real HTTPConnection is mid-request or unread.
+
+    stdlib http.client exposes no public idle/unread-response check, so we
+    inspect CPython's private state and response attributes via getattr.
+    Missing attributes default to True to preserve compatibility with mock
+    connections and alternative Python implementations.
+    """
     if not isinstance(conn, http.client.HTTPConnection):
         return True
     state = getattr(conn, "_HTTPConnection__state", None)

@@ -163,6 +163,12 @@ atexit.register(close_token_inject_executor)
 def _attach_mint_audit_summary(
     exc: BaseException, minted: dict[str, Any] | None
 ) -> None:
+    """Preserve token_fingerprint and expires_at on rt_exc on partial failure.
+
+    When runtime lookup fails after concurrent token minting succeeds, attach
+    non-secret mint metadata so the completed error audit record still tracks
+    the minted token.
+    """
     if not isinstance(exc, BrokerError) or not isinstance(minted, dict):
         return
     summary: dict[str, Any] = {}

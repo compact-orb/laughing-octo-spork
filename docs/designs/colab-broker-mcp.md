@@ -331,6 +331,7 @@ server code because `mail-mcp` is an upstream Rust binary (`axum`/`rmcp`).
 | `runtime_create` | `create_runtime` | `4` |
 | `token_inject` | `inject_gcp_token` + `inject_github_token` (combined) | `10` |
 | `s3_presign` | `s3_presign` | `30` |
+| `s3_list` | `s3_list` | `60` |
 
 Excess calls return `quota_exceeded`. (No stateful active-runtime count is
 tracked in memory; Colab's `list_runtimes` is the source of truth.)
@@ -361,7 +362,7 @@ src/colab_mcp/
     gcp.py             SA RS256 JWT -> 1-hour Compute Engine OAuth2 token
     github.py          App RS256 JWT -> 1-hour installation token
     bunny_s3.py        Path-style SigV4 ListObjectsV2 + presigned GET/PUT
-  scrub.py             Exact-value TTL ring + regex secret scrubber
+  scrub.py             Dual exact-value TTL rings + regex secret scrubber
   audit.py             RotatingFileHandler JSONL writer + snapshot delegation
   audit_reader.py      Read-only cursor codec + bounded reverse log scanner
 ```
@@ -456,7 +457,12 @@ Front-door proxy files (`mcp-auth-proxy@colab-mcp`, matching
         connections (`IDLE_CONNECTION_TTL_S = 60.0`), retries stale pooled
         sockets on pre-write failures or idempotent methods/tools, caps
         buffered responses at `MAX_RESPONSE_BYTES = 4 MiB` and SSE frames at
-        `MAX_SSE_FRAME_BYTES = 4 MiB`, and scrubs HTTP 2xx JSON/SSE payloads.
+        `MAX_SSE_FRAME_BYTES = 4 MiB`, and scrubs HTTP 2xx JSON/SSE payloads
+        (recursively registering and structurally redacting
+        `connectionInfo.token`, including nested JSON inside `text` fields, on
+        scrubbed 2xx responses, while internal `get_runtime_connection_info()`
+        passes `scrub_response=False` to extract and register the raw proxy
+        token).
     *   `request_id` comes from `X-Request-ID` (or generated UUIDv4), recorded
         in audit entries, and forwarded upstream (accepted in Phase 0).
     *   **Truncation vs. SSE streaming:** SSE progress notifications relay
@@ -655,16 +661,21 @@ precision so `[ts, request_id, phase]` uniquely orders every record.
     `read_audit_log`) never abort on audit write errors (logging fallback to
     `stderr`/`journald`).
 *   **Exact-value + regex scrubbing (`scrub.py`):** Enforces exact-value
-    scrubbing via a mutex-guarded in-process TTL set (max 64 entries total
-    across raw and `urllib.parse.quote` URL-encoded forms, i.e., 32 distinct
-    secrets when both forms differ, 90-minute TTL) storing every minted
-    GCP/GitHub token, presigned URL signature, and fetched
-    `connectionInfo.token`. Regex rules backstop unknown formats: `ya29.*`,
-    `gh[pousr]_*` (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`) and `github_pat_*`,
-    `Bearer *`, `Authorization: AWS4-HMAC-SHA256 *`,
-    `X-Colab-Runtime-Proxy-Token`, PEM blocks, and AWS query params (preserving
-    the key name: `X-Amz-Signature=[REDACTED]`, `X-Amz-Credential=[REDACTED]`,
-    `X-Amz-Security-Token=[REDACTED]`, `AWSAccessKeyId=[REDACTED]`).
+    scrubbing via dual mutex-guarded in-process 90-minute TTL rings (each
+    capped at 64 entries across raw and `urllib.parse.quote` URL-encoded forms,
+    i.e., up to 32 distinct secrets per ring when both forms differ): a primary
+    ring (`register_secret()`) storing minted GCP/GitHub tokens and fetched
+    `connectionInfo.token` values, and an isolated ephemeral ring
+    (`register_ephemeral_secret()`, used by `bunny_s3.py`) storing presigned
+    URL signatures so high-volume signing cannot evict primary tokens. Redacts
+    PEM blocks in a single linear pass via `_scrub_pem()` and scrubs string
+    dictionary keys via `_scrub_dict_with_snapshot()`. Regex rules backstop
+    unknown formats: `ya29.*`, `gh[pousr]_*` (`ghp_`, `gho_`, `ghu_`, `ghs_`,
+    `ghr_`) and `github_pat_*`, `Bearer *`,
+    `Authorization: AWS4-HMAC-SHA256 *`, `X-Colab-Runtime-Proxy-Token`, and AWS
+    query params (preserving the key name: `X-Amz-Signature=[REDACTED]`,
+    `X-Amz-Credential=[REDACTED]`, `X-Amz-Security-Token=[REDACTED]`,
+    `AWSAccessKeyId=[REDACTED]`).
 *   **Rotation & size cap:** Stdlib `RotatingFileHandler` with bare
     `%(message)s` formatter under a mutex caps storage at 50 MiB
     (`maxBytes=10*1024*1024`, `backupCount=4`). Before JSON serialization,
@@ -1001,15 +1012,20 @@ once deployed behind `mcp-auth-proxy@colab-mcp`.
         `bunny_s3.json`. Missing optional providers become `unconfigured`.
 6.  `src/colab_mcp/scrub.py` (Implemented)
     *   **Type / Scope:** Exact-Value + Regex Secret Scrubber
-    *   **Implemented:** Mutex-guarded TTL set (`max_entries=64`,
-        `ttl_s=5400`) exposing `register_secret(value: str) -> None` (stores
-        raw and `urllib.parse.quote` URL-encoded forms as separate entries
-        against the 64-entry cap), `scrub_text(text: str) -> str`, and
-        `scrub_obj(obj: Any) -> Any`. Backstop regexes redact `ya29.*`,
+    *   **Implemented:** Dual mutex-guarded 90-minute TTL rings
+        (`max_entries=64` per ring, `ttl_s=5400`) exposing
+        `register_secret(value: str) -> None` (primary ring) and
+        `register_ephemeral_secret(value: str) -> None` (isolated ephemeral
+        ring used by `bunny_s3.py`), each storing raw and `urllib.parse.quote`
+        URL-encoded forms as separate entries against its own 64-entry cap;
+        `scrub_text(text: str) -> str`; and `scrub_obj(obj: Any) -> Any`
+        (including string dict-key scrubbing via
+        `_scrub_dict_with_snapshot()`). Redacts PEM blocks in a single linear
+        pass via `_scrub_pem()`. Backstop regexes redact `ya29.*`,
         `gh[pousr]_*` (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`),
         `github_pat_*`, `Bearer *`, `Authorization: AWS4-HMAC-SHA256 *`,
-        `X-Colab-Runtime-Proxy-Token`, PEM blocks, and AWS query params
-        preserving key names (`X-Amz-Signature=[REDACTED]`, etc.).
+        `X-Colab-Runtime-Proxy-Token`, and AWS query params preserving key
+        names (`X-Amz-Signature=[REDACTED]`, etc.).
 7.  `src/colab_mcp/audit.py` (Implemented)
     *   **Type / Scope:** Audit Writer & Snapshot Delegation
     *   **Implemented:** Wrap stdlib `RotatingFileHandler` with bare
@@ -1046,12 +1062,14 @@ once deployed behind `mcp-auth-proxy@colab-mcp`.
         Decoder
     *   **Implemented:** Cached process-wide TLS `SSLContext`,
         `open_host_connection()`, `open_connection()`,
-        `connect_with_read_timeout()`, `is_connection_alive()`,
-        `HttpConnectionPool` (LIFO per-host idle pooling, TTL expiry,
-        pre-checkout liveness probe, active-socket tracking, `abort_active()`,
-        and `close()`), `read_bounded()`, `map_http_error()`,
-        `scrub_transport_error()`, and incremental `ChunkedDecoder` with
-        bounded chunk lines (`8192` bytes) and trailers (`16384` bytes).
+        `connect_with_read_timeout()`, `is_connection_alive()` (including the
+        `HTTPConnection` idle-state check in `_is_http_conn_idle()`),
+        `HttpConnectionPool` (LIFO per-host idle pooling, TTL expiry, both
+        pre-checkout and release-time liveness probing in `release()`,
+        active-socket tracking, `abort_active()`, and `close()`),
+        `read_bounded()`, `map_http_error()`, `scrub_transport_error()`, and
+        incremental `ChunkedDecoder` with bounded chunk lines (`8192` bytes)
+        and trailers (`16384` bytes).
 10. `src/colab_mcp/sse.py` (Implemented)
     *   **Type / Scope:** Pure SSE Parser, Scrubber & Truncator
     *   **Implemented:** Socket-free `SseFrameBuffer` (O(n) incremental
@@ -1083,8 +1101,12 @@ once deployed behind `mcp-auth-proxy@colab-mcp`.
         stale-socket retries); enforce split `30s` connect / `660s` read
         timeouts (`UPSTREAM_CONNECT_TIMEOUT_S = 30`), single HTTP `401` retry
         before `token_expired`, `X-Goog-User-Project: <quota_project_id>` and
-        `X-Request-ID`, `4 MiB` buffered response cap, 2xx JSON/SSE scrubbing,
-        and `abort_active()` / `close()` lifecycle cleanup.
+        `X-Request-ID`, `4 MiB` buffered response cap, 2xx JSON/SSE scrubbing
+        with recursive structural `connectionInfo.token` redaction (including
+        nested JSON inside `text` fields via `_redact_connection_tokens()` and
+        `_redact_json_text()`), internal `scrub_response=False` bypass in
+        `get_runtime_connection_info()`, and `abort_active()` / `close()`
+        lifecycle cleanup.
 14. `src/colab_mcp/contents_api.py` (Implemented)
     *   **Type / Scope:** Jupyter Contents REST Adapter
     *   **Implemented:** Set `SUPPORTS_POSIX_MODE = False` and

@@ -128,6 +128,7 @@ def _parse_connection_info(
 
 
 def _redact_json_text(val: str, scrubber: SecretScrubber) -> str | None:
+    """Parse JSON-encoded MCP text fields to redact nested runtime tokens."""
     if "connectionInfo" not in val:
         return None
     if not val.lstrip().startswith(("{", "[")):
@@ -142,7 +143,12 @@ def _redact_json_text(val: str, scrubber: SecretScrubber) -> str | None:
 
 
 def _redact_connection_tokens(obj: Any, scrubber: SecretScrubber) -> bool:
-    """Register and structurally redact connectionInfo.token values."""
+    """Register and structurally redact connectionInfo.token values.
+
+    Only called when scrub_response=True so internal callers such as
+    get_runtime_connection_info() (scrub_response=False) can still read the
+    raw proxy token before registering it.
+    """
     if isinstance(obj, list):
         changed = False
         for item in obj:
@@ -160,6 +166,8 @@ def _redact_connection_tokens(obj: Any, scrubber: SecretScrubber) -> bool:
             conn_info["token"] = "[REDACTED]"
             changed = True
     for key, val in obj.items():
+        # Colab MCP embeds JSON-stringified runtime payloads in content[].text;
+        # parse and redact them before returning scrubbed 2xx responses.
         if key == "text" and isinstance(val, str):
             redacted = _redact_json_text(val, scrubber)
             if redacted is not None:
@@ -301,6 +309,9 @@ class UpstreamColabClient:
                     "upstream_error",
                     f"invalid Colab MCP JSON response: {exc}",
                 ) from exc
+        # Gate structural redaction and scrubbing on scrub_response=True so
+        # get_runtime_connection_info() can pass scrub_response=False to read
+        # and register the raw proxy token.
         if scrub_response:
             _redact_connection_tokens(parsed_obj, self._scrubber)
             parsed_obj = self._scrubber.scrub_obj(parsed_obj)

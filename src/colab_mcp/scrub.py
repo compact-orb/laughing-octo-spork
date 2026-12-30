@@ -75,7 +75,11 @@ def _matching_ci_rules(
 
 
 def _scrub_pem(text: str) -> str:
-    """Redact PEM private key blocks in a single linear pass."""
+    """Redact PEM private key blocks in a single linear pass.
+
+    Scanning with paired begin/end searches avoids quadratic regex
+    backtracking on inputs containing unclosed PEM headers.
+    """
     if "-----BEGIN " not in text or "-----END " not in text:
         return text
     parts: list[str] = []
@@ -105,8 +109,10 @@ class SecretScrubber:
         ttl_s: float = 5400.0,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        # 64-entry cap is shared by raw and URL-encoded forms; 90m TTL covers
-        # 1-hour tokens plus retry and audit-write tail.
+        # _evict_locked enforces _max_entries (64) separately per ring
+        # (_entries and _ephemeral_entries), with each ring's cap shared by
+        # raw and URL-encoded forms; 90m TTL covers 1-hour tokens plus retry
+        # and audit-write tail.
         self._max_entries = max_entries
         self._ttl_s = ttl_s
         self._clock = clock
@@ -220,6 +226,7 @@ class SecretScrubber:
     ) -> dict[Any, Any]:
         out_dict: dict[Any, Any] | None = None
         for idx, (k, v) in enumerate(obj.items()):
+            # Scrub string keys too so secrets echoed as dict keys never leak.
             sk = (
                 self._scrub_text_with_snapshot(k, secrets, min_len)
                 if isinstance(k, str)
@@ -230,6 +237,9 @@ class SecretScrubber:
                 out_dict[sk] = sv
             elif sk is not k or sv is not v:
                 out_dict = {}
+                # Stop the copy-on-write prefix loop by index (p_idx == idx)
+                # rather than key identity/equality, since scrubbing can
+                # rewrite k or collide with an earlier key.
                 for p_idx, (pk, pv) in enumerate(obj.items()):
                     if p_idx == idx:
                         break
