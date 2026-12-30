@@ -56,6 +56,8 @@ def build_jwt_assertion(
     )
 
 
+# Override http_transport defaults: 400/401 indicate SA auth failures, and
+# 404 from the GCP token endpoint is an upstream error, not a missing runtime.
 _GCP_STATUS_OVERRIDES: dict[int, str] = {
     400: "auth_error",
     401: "auth_error",

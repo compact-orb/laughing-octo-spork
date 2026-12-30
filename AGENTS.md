@@ -32,14 +32,18 @@ logs.
   `content/.colab-broker/...` (`SUPPORTS_POSIX_MODE = False`) with keep-alive
   reuse.
 - `src/colab_mcp/providers/_common.py`: Cached RSA PEM loader, RS256 JWT
-  signer, token fingerprinting, and shared provider HTTP/JSON helpers.
+  signer, token fingerprinting, `_HostConnectionPool` (`MAX_IDLE_PER_HOST=4`,
+  `MAX_IDLE_HOSTS=16`, `IDLE_CONNECTION_TTL_S=60.0`), stale-socket retry in
+  `http_request()`, `close_provider_pool()`, and `check_http_error()`.
 - `src/colab_mcp/providers/gcp.py`: RS256 JWT mint for sandbox Compute Engine.
 - `src/colab_mcp/providers/github.py`: RS256 JWT mint for GitHub App with
   strict allowlist `{contents, pull_requests, workflows, metadata}`.
 - `src/colab_mcp/providers/bunny_s3.py`: Path-style `AWS4-HMAC-SHA256` signer
   and `ListObjectsV2` parser.
 - `src/colab_mcp/tools.py`: Declarative custom tool registry (`ToolSpec`),
-  JSON Schema validation, prechecks, handlers, and audit summaries.
+  JSON Schema validation, prechecks, lazy 4-worker `token-inject` executor
+  (`_TOKEN_INJECT_MAX_WORKERS=4`, `_fetch_runtime_and_mint_token()`, `atexit`
+  cleanup), handlers, and audit summaries.
 - `src/colab_mcp/dispatch.py`: Transport-independent `BrokerApp`, JSON-RPC 2.0
   dispatch, `RateLimiter`, non-blocking lanes, two-phase audit writes, and
   `/healthz`.
@@ -54,8 +58,9 @@ logs.
   dependencies limited to Python stdlib plus `dev-python/cryptography`.
 - Format shell commands with sorted GNU `--long` flags where supported (except
   `awk`/`mawk`).
-- Keep `flake8 --max-line-length=80` and `mypy --strict` clean; run
-  `./lint.sh` before commits or pull requests.
+- Keep `flake8 src tests` (`.flake8`: `max-line-length = 80`,
+  `max-complexity = 15`) and `mypy --strict` clean; run `./lint.sh` before
+  commits or pull requests.
 
 ## Security & Protocol Invariants
 

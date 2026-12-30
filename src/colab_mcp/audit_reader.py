@@ -441,6 +441,8 @@ def _record_budget_exhausted(
 ) -> None:
     state.exhausted_budget = True
     next_off = pos + len(rem)
+    # Rewind next_off to pos on oversized newline-free corrupt lines so
+    # pagination always makes forward progress instead of stalling.
     if next_off >= init_pos or len(rem) > READ_CHUNK_BYTES:
         state.corrupt_seen = True
         next_off = pos

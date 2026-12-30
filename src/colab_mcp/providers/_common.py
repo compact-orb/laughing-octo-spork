@@ -293,6 +293,9 @@ def http_request(
             )
             return resp.status, data
         except (*_STALE_SOCKET_ERRORS, OSError) as exc:
+            # Retry a stale pooled socket once only before the request is
+            # written or for idempotent methods (avoiding double submits),
+            # and never on timeouts (avoiding timeout amplification).
             can_retry = (
                 reused
                 and attempt == 0

@@ -130,12 +130,16 @@ class SecretScrubber:
                 out = pattern.sub(repl, out)
         if "X-Amz-" in out or "AWSAccessKeyId=" in out:
             out = _AWS_QUERY_RE.sub(_AWS_QUERY_REPL, out)
+        # Preserve original identity when unchanged; callers (e.g. sse.py)
+        # rely on `is not` checks for copy-on-write fast paths.
         return text if out == text else out
 
     def scrub_text(self, text: str) -> str:
         secrets, min_len = self._snapshot_secrets()
         return self._scrub_text_with_snapshot(text, secrets, min_len)
 
+    # Preserve container identity when unchanged so copy-on-write callers
+    # (e.g. sse.py) can skip re-encoding clean payloads.
     def _scrub_obj_with_snapshot(
         self, obj: Any, secrets: tuple[str, ...], min_len: int
     ) -> Any:
