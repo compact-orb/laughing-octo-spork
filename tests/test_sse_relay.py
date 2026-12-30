@@ -10,13 +10,19 @@ import socket
 import ssl
 import threading
 import time
+import tracemalloc
 import unittest
 from typing import Any
 from unittest import mock
 
 from colab_mcp.config import BrokerError, ColabAdcConfig
 from colab_mcp.scrub import SecretScrubber
-from colab_mcp.sse import SseFrameBuffer
+from colab_mcp.sse import (
+    SseFrameBuffer,
+    extract_sse_data,
+    parse_sse_events,
+    process_sse_frame,
+)
 from colab_mcp.sse_relay import (
     _SseBodyReader,
     _client_disconnected,
@@ -717,3 +723,118 @@ class TestSseRelay(unittest.TestCase):
                 self.assertEqual(len(client._pool), 0)
             finally:
                 client.close()
+
+    def test_sse_byte_span_parsing_edge_cases(self) -> None:
+        # extract_sse_data strips ASCII and Unicode whitespace after "data:".
+        other, data = extract_sse_data(
+            "event: message\ndata: \t\u00a0{\"ok\": 1}\ndata:\n:comment"
+        )
+        self.assertEqual(other, ["event: message", ":comment"])
+        self.assertEqual(data, ['{"ok": 1}', ""])
+
+        sc = SecretScrubber()
+        sc.register_secret("top-secret-header-val")
+
+        # Multi-line data: with Unicode whitespace and non-data header lines.
+        multi = (
+            b"event: message\n"
+            b'data: {"a":\n'
+            b"data: \xc2\xa0\xe3\x80\x801}\n"
+            b"id: 7"
+        )
+        out_m, parsed_m, trunc_m = process_sse_frame(multi, False, scrubber=sc)
+        self.assertIs(out_m, multi)
+        self.assertEqual(parsed_m, {"a": 1})
+        self.assertFalse(trunc_m)
+        self.assertEqual(parse_sse_events(multi + b"\n\n"), [{"a": 1}])
+
+        # Secret in non-data header triggers rebuild and redaction.
+        hdr_dirty = (
+            b'event: top-secret-header-val\ndata: {"a": 1}'
+        )
+        out_hd, parsed_hd, _ = process_sse_frame(
+            hdr_dirty, False, scrubber=sc
+        )
+        self.assertNotIn(b"top-secret-header-val", out_hd)
+        self.assertIn(b"event: [REDACTED]", out_hd)
+        self.assertEqual(parsed_hd, {"a": 1})
+
+        # Empty data:, data-less, and non-JSON frames with/without scrubber.
+        for raw_frame in (b"data:\n", b"data:   ", b": keepalive", b"data: x"):
+            out_no_sc, p_no_sc, _ = process_sse_frame(raw_frame, False, None)
+            self.assertIs(out_no_sc, raw_frame)
+            self.assertIsNone(p_no_sc)
+            out_sc, p_sc, _ = process_sse_frame(raw_frame, False, scrubber=sc)
+            self.assertIs(out_sc, raw_frame)
+            self.assertIsNone(p_sc)
+
+        dirty_non_json = b"data: not-json top-secret-header-val"
+        out_nj, parsed_nj, _ = process_sse_frame(
+            dirty_non_json, False, scrubber=sc
+        )
+        self.assertIsNone(parsed_nj)
+        self.assertNotIn(b"top-secret-header-val", out_nj)
+        self.assertIn(b"[REDACTED]", out_nj)
+
+        dirty_dataless = b"comment: top-secret-header-val"
+        out_dl, parsed_dl, _ = process_sse_frame(
+            dirty_dataless, False, scrubber=sc
+        )
+        self.assertIsNone(parsed_dl)
+        self.assertNotIn(b"top-secret-header-val", out_dl)
+
+        # Malformed UTF-8 in data: and fallback frames uses errors="replace".
+        bad_utf8_json = b'data: {"msg": "\xff\xfe"}'
+        out_bu, parsed_bu, _ = process_sse_frame(
+            bad_utf8_json, False, scrubber=sc
+        )
+        self.assertIs(out_bu, bad_utf8_json)
+        self.assertEqual(parsed_bu, {"msg": "\ufffd\ufffd"})
+        self.assertEqual(
+            parse_sse_events(bad_utf8_json + b"\n\n"),
+            [{"msg": "\ufffd\ufffd"}],
+        )
+
+        bad_utf8_lead = b"data: \xc2 top-secret-header-val"
+        out_bl, parsed_bl, _ = process_sse_frame(
+            bad_utf8_lead, False, scrubber=sc
+        )
+        self.assertIsNone(parsed_bl)
+        self.assertIn("\ufffd".encode("utf-8"), out_bl)
+        self.assertNotIn(b"top-secret-header-val", out_bl)
+
+    def test_sse_large_unicode_frame_bounded_memory(self) -> None:
+        sc = SecretScrubber()
+        sc.register_secret("secret-token-value-123456")
+        payload_text = ("a" * (1024 * 1024)) + "\U0001f600"
+        msg = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {"structuredContent": {"stdout": payload_text}},
+        }
+        frame = b"data: " + json.dumps(msg, ensure_ascii=False).encode("utf-8")
+
+        tracemalloc.start()
+        try:
+            out_frame, parsed, did_trunc = process_sse_frame(
+                frame, True, scrubber=sc
+            )
+            _, peak_proc = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertTrue(did_trunc)
+        self.assertIsNotNone(parsed)
+        self.assertLess(len(out_frame), len(frame))
+        # 1 MiB ASCII + 1 emoji is 4 MiB in UCS-4; byte-span decode + chunked
+        # scrub keeps peak well under 14 MiB (vs ~28+ MiB before).
+        self.assertLess(peak_proc, 14 * 1024 * 1024)
+
+        raw = frame + b"\n\n"
+        tracemalloc.start()
+        try:
+            events = parse_sse_events(raw)
+            _, peak_parse = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(len(events), 1)
+        self.assertLess(peak_parse, 16 * 1024 * 1024)
