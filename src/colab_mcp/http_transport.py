@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import collections
 import http.client
+import selectors
 import socket
 import ssl
 import threading
+import time
 import urllib.parse
-from typing import Mapping
+from typing import Callable, Mapping
 
 from .config import BrokerError
 from .scrub import SecretScrubber
@@ -15,6 +18,17 @@ from .scrub import SecretScrubber
 MAX_CHUNK_LINE_BYTES = 8192
 MAX_TRAILER_BYTES = 16384
 MAX_ERROR_BODY_CHARS = 300
+MAX_IDLE_PER_HOST = 4
+MAX_IDLE_HOSTS = 16
+IDLE_CONNECTION_TTL_S = 60.0
+
+STALE_SOCKET_ERRORS = (
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    BrokenPipeError,
+    ConnectionResetError,
+)
+HostKey = tuple[str, str, int]
 
 _DEFAULT_HTTP_ERROR_CLASSES: dict[int, str] = {
     401: "token_expired",
@@ -169,6 +183,238 @@ def scrub_transport_error(
         return BrokerError("upstream_timeout", detail)
     detail = f"{prefix}error: {msg}" if prefix else msg
     return BrokerError("upstream_error", detail)
+
+
+def close_quietly(conn: http.client.HTTPConnection) -> None:
+    """Close an HTTPConnection, ignoring any OSError."""
+    try:
+        conn.close()
+    except OSError:
+        pass
+
+
+def abort_http_conn(conn: http.client.HTTPConnection) -> None:
+    """Shutdown and close an active HTTPConnection to unblock I/O."""
+    sock = getattr(conn, "sock", None)
+    if sock is not None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+    close_quietly(conn)
+
+
+def parse_pool_target(url: str) -> tuple[HostKey | None, str]:
+    """Parse URL into a normalized (scheme, host, port) pool key and path."""
+    parsed = urllib.parse.urlparse(url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+    if scheme in ("http", "https") and host:
+        port = parsed.port or (443 if scheme == "https" else 80)
+        return (scheme, host, port), path
+    return None, path
+
+
+def is_reusable_response(
+    conn: http.client.HTTPConnection,
+    resp: http.client.HTTPResponse,
+    resp_hdrs: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True if an HTTP/1.1 connection can be returned to the pool."""
+    if resp_hdrs is not None:
+        conn_hdr = resp_hdrs.get("connection", "").lower()
+    else:
+        raw_conn_hdr = resp.getheader("Connection")
+        conn_hdr = (
+            raw_conn_hdr.lower() if isinstance(raw_conn_hdr, str) else ""
+        )
+    return (
+        not bool(resp.will_close)
+        and "close" not in conn_hdr
+        and conn.sock is not None
+    )
+
+
+def is_connection_alive(conn: http.client.HTTPConnection) -> bool:
+    """Probe whether an idle pooled connection is still open and clean."""
+    sock = getattr(conn, "sock", None)
+    if sock is None:
+        return False
+    # Preserve compatibility with mock sockets in unit tests.
+    if not isinstance(sock, socket.socket):
+        return True
+    try:
+        if sock.fileno() < 0:
+            return False
+    except OSError:
+        return False
+    pending = getattr(sock, "pending", None)
+    if pending is not None:
+        try:
+            if pending() > 0:
+                return False
+        except OSError:
+            return False
+    sel = selectors.DefaultSelector()
+    try:
+        sel.register(sock, selectors.EVENT_READ)
+        return len(sel.select(timeout=0)) == 0
+    except (OSError, ValueError):
+        return False
+    finally:
+        sel.close()
+
+
+class HttpConnectionPool:
+    """Thread-safe per-host LIFO HTTP/1.1 pool with active-socket tracking."""
+
+    def __init__(
+        self,
+        *,
+        max_per_host: int = MAX_IDLE_PER_HOST,
+        max_hosts: int = MAX_IDLE_HOSTS,
+        idle_ttl_s: float = IDLE_CONNECTION_TTL_S,
+        clock: Callable[[], float] = time.monotonic,
+        reject_after_close: bool = False,
+    ) -> None:
+        self._max_per_host = max_per_host
+        self._max_hosts = max_hosts
+        self._idle_ttl_s = idle_ttl_s
+        self._clock = clock
+        self._reject_after_close = reject_after_close
+        self._lock = threading.Lock()
+        self._hosts: collections.OrderedDict[
+            HostKey,
+            collections.deque[tuple[http.client.HTTPConnection, float]],
+        ] = collections.OrderedDict()
+        self._active_conns: set[http.client.HTTPConnection] = set()
+        self._closed = False
+        self._abort_gen = 0
+
+    def __len__(self) -> int:
+        with self._lock:
+            return sum(len(dq) for dq in self._hosts.values())
+
+    @property
+    def abort_generation(self) -> int:
+        """Return the current monotonic abort generation counter."""
+        with self._lock:
+            return self._abort_gen
+
+    def was_aborted(self, generation: int) -> bool:
+        """Return True if abort_active() or close() ran since generation."""
+        with self._lock:
+            return self._abort_gen != generation or self._closed
+
+    def is_closed(self) -> bool:
+        """Return True if a reject-after-close pool has been closed."""
+        with self._lock:
+            return self._closed
+
+    def register_active(self, conn: http.client.HTTPConnection) -> None:
+        """Track a newly opened connection so abort_active() can cancel it."""
+        closed = False
+        with self._lock:
+            if self._closed:
+                closed = True
+            else:
+                self._active_conns.add(conn)
+        if closed:
+            abort_http_conn(conn)
+            raise BrokerError("server_shutdown", "broker shutting down")
+
+    def discard_active(self, conn: http.client.HTTPConnection) -> None:
+        """Remove a connection from active tracking without closing it."""
+        with self._lock:
+            self._active_conns.discard(conn)
+
+    def acquire(self, key: HostKey) -> http.client.HTTPConnection | None:
+        """Pop the newest live, non-expired idle socket for key (LIFO)."""
+        now = self._clock()
+        discarded: list[http.client.HTTPConnection] = []
+        conn: http.client.HTTPConnection | None = None
+        with self._lock:
+            if self._closed:
+                raise BrokerError("server_shutdown", "broker shutting down")
+            dq = self._hosts.get(key)
+            if dq is not None:
+                while dq:
+                    cand, idle_since = dq.pop()
+                    if (
+                        now - idle_since >= self._idle_ttl_s
+                        or not is_connection_alive(cand)
+                    ):
+                        discarded.append(cand)
+                        continue
+                    self._active_conns.add(cand)
+                    conn = cand
+                    break
+                if not dq:
+                    del self._hosts[key]
+                else:
+                    self._hosts.move_to_end(key)
+        for old in discarded:
+            close_quietly(old)
+        return conn
+
+    def release(
+        self,
+        key: HostKey,
+        conn: http.client.HTTPConnection,
+        reusable: bool,
+    ) -> None:
+        """Return a reusable socket to the pool or close it immediately."""
+        now = self._clock()
+        to_close: list[http.client.HTTPConnection] = []
+        with self._lock:
+            self._active_conns.discard(conn)
+            if reusable and not self._closed:
+                dq = self._hosts.get(key)
+                if dq is None:
+                    dq = collections.deque()
+                    self._hosts[key] = dq
+                while dq and now - dq[0][1] >= self._idle_ttl_s:
+                    to_close.append(dq.popleft()[0])
+                while len(dq) >= self._max_per_host:
+                    to_close.append(dq.popleft()[0])
+                dq.append((conn, now))
+                self._hosts.move_to_end(key)
+                while len(self._hosts) > self._max_hosts:
+                    _, evicted = self._hosts.popitem(last=False)
+                    to_close.extend(c for c, _ in evicted)
+            else:
+                to_close.append(conn)
+        for old in to_close:
+            close_quietly(old)
+
+    def abort_active(self) -> None:
+        """Shutdown and close all currently active connections."""
+        with self._lock:
+            self._abort_gen += 1
+            active = list(self._active_conns)
+        for conn in active:
+            abort_http_conn(conn)
+
+    def close(self) -> None:
+        """Close all idle pooled sockets and abort all active sockets."""
+        with self._lock:
+            self._abort_gen += 1
+            if self._reject_after_close:
+                self._closed = True
+            idle = [
+                conn
+                for dq in self._hosts.values()
+                for conn, _ in dq
+            ]
+            self._hosts.clear()
+            active = list(self._active_conns)
+        for conn in idle:
+            close_quietly(conn)
+        for conn in active:
+            abort_http_conn(conn)
 
 
 class ChunkedDecoder:

@@ -1,0 +1,719 @@
+"""Unit tests for colab_mcp.sse_relay and colab_mcp.sse."""
+
+from __future__ import annotations
+
+import http.client
+import http.server
+import json
+import selectors
+import socket
+import ssl
+import threading
+import time
+import unittest
+from typing import Any
+from unittest import mock
+
+from colab_mcp.config import BrokerError, ColabAdcConfig
+from colab_mcp.scrub import SecretScrubber
+from colab_mcp.sse import SseFrameBuffer
+from colab_mcp.sse_relay import (
+    _SseBodyReader,
+    _client_disconnected,
+    _wait_sse_ready,
+    relay_sse,
+)
+from colab_mcp.upstream_colab import (
+    OUTPUT_CAP_BYTES,
+    UpstreamColabClient,
+    truncate_execute_code_message,
+    truncate_text,
+)
+from tests.helpers import FakeUpstreamServer
+
+
+def _adc() -> ColabAdcConfig:
+    return ColabAdcConfig(
+        client_id="cid",
+        client_secret="csec",
+        refresh_token="rtok",
+        quota_project_id="quota-p",
+    )
+
+
+def _chunk(data: bytes) -> bytes:
+    return f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n"
+
+
+class TestSseRelay(unittest.TestCase):
+    def test_truncate_utf8_head_tail(self) -> None:
+        text = ("é" * 50000) + ("Z" * 10000)
+        out, did = truncate_text(text, OUTPUT_CAP_BYTES)
+        self.assertTrue(did)
+        self.assertLessEqual(len(out.encode("utf-8")), OUTPUT_CAP_BYTES)
+        self.assertIn("...[truncated ", out)
+        self.assertTrue(out.endswith("Z" * 100))
+
+    def test_truncate_execute_code_message_both_views(self) -> None:
+        big = "a" * (OUTPUT_CAP_BYTES + 4096)
+        payload = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "structuredContent": {"stdout": big, "executionCount": 1},
+                "content": [
+                    {
+                        "type": "text",
+                        "text": json.dumps(
+                            {"stdout": big, "executionCount": 1}
+                        ),
+                    }
+                ],
+            },
+        }
+        out, did = truncate_execute_code_message(payload)
+        self.assertTrue(did)
+        sc_stdout = out["result"]["structuredContent"]["stdout"]
+        txt_obj = json.loads(out["result"]["content"][0]["text"])
+        self.assertLessEqual(len(sc_stdout.encode("utf-8")), OUTPUT_CAP_BYTES)
+        self.assertLessEqual(
+            len(txt_obj["stdout"].encode("utf-8")), OUTPUT_CAP_BYTES
+        )
+
+    def test_truncate_execute_code_oversized_json_items(self) -> None:
+        big = "z" * (OUTPUT_CAP_BYTES + 4096)
+        cases = (
+            json.dumps([big]),
+            json.dumps(big),
+            json.dumps({"output": big}),
+            json.dumps({"stdout": big, "output": big}),
+        )
+        for text_val in cases:
+            payload = {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {"content": [{"type": "text", "text": text_val}]},
+            }
+            out, did = truncate_execute_code_message(payload)
+            self.assertTrue(did)
+            out_txt = out["result"]["content"][0]["text"]
+            self.assertLessEqual(
+                len(out_txt.encode("utf-8")), OUTPUT_CAP_BYTES
+            )
+            self.assertIn("...[truncated ", out_txt)
+
+        # Small valid JSON values remain untouched with did=False.
+        for small_val in (
+            json.dumps([1, 2, 3]),
+            json.dumps("hello"),
+            json.dumps({"output": "ok"}),
+        ):
+            payload = {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "result": {"content": [{"type": "text", "text": small_val}]},
+            }
+            out, did = truncate_execute_code_message(payload)
+            self.assertFalse(did)
+            self.assertEqual(out["result"]["content"][0]["text"], small_val)
+
+    def test_sse_frame_buffer_crlf_standalone_cr_split_and_flush(self) -> None:
+        buf = SseFrameBuffer()
+        frames: list[bytes] = []
+        # Split \r\n\r\n, standalone \r\r, and multiple frames in one chunk.
+        for chunk in (
+            b"data: one\r",
+            b"\n\r",
+            b"\ndata: two\r",
+            b"\rdata: three\n\ndata: four\r",
+        ):
+            frames.extend(buf.feed(chunk))
+        tail = buf.flush()
+        self.assertEqual(
+            frames, [b"data: one", b"data: two", b"data: three"]
+        )
+        # Pending trailing \r normalized to \n in flush().
+        self.assertEqual(tail, b"data: four\n")
+        # Buffer is reusable after flush().
+        self.assertEqual(buf.feed(b"data: five\n\n"), [b"data: five"])
+        self.assertIsNone(buf.flush())
+
+    def test_sse_frame_buffer_linear_scaling_and_max_frame_cap(self) -> None:
+        # 2 MiB frame fed in 4096-byte chunks should complete well under 1s.
+        payload = b"data: " + (b"A" * (2 * 1024 * 1024 - 8)) + b"\n\n"
+        buf = SseFrameBuffer()
+        t0 = time.monotonic()
+        out: list[bytes] = []
+        for i in range(0, len(payload), 4096):
+            out.extend(buf.feed(payload[i:i + 4096]))
+        elapsed = time.monotonic() - t0
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0], payload[:-2])
+        self.assertLess(elapsed, 1.0)
+
+        # Single oversized frame raises ValueError.
+        small_buf = SseFrameBuffer(max_frame_bytes=32)
+        with self.assertRaises(ValueError):
+            small_buf.feed(b"x" * 33)
+
+        # Many small valid frames in one chunk exceeding max_frame_bytes pass.
+        many_buf = SseFrameBuffer(max_frame_bytes=32)
+        many_chunk = b"data: 12345\n\n" * 10
+        self.assertGreater(len(many_chunk), 32)
+        self.assertEqual(len(many_buf.feed(many_chunk)), 10)
+
+    def test_sse_relay_closes_on_client_disconnect(self) -> None:
+        scrubber = SecretScrubber()
+        with FakeUpstreamServer() as srv:
+            srv.add_json_route(
+                "POST", "/token", 200, {"access_token": "ya29.x"}
+            )
+
+            def _sse(
+                req: http.server.BaseHTTPRequestHandler, _raw: bytes
+            ) -> None:
+                req.send_response(200)
+                req.send_header("Content-Type", "text/event-stream")
+                req.send_header("Transfer-Encoding", "chunked")
+                req.send_header("Mcp-Session-Id", "sess-chunk-1")
+                req.send_header("Connection", "close")
+                req.end_headers()
+                ev = b'data: {"jsonrpc":"2.0","method":"progress"}\r\n\r\n'
+                req.wfile.write(_chunk(ev))
+                req.wfile.flush()
+                srv.shutdown_event.wait(timeout=5.0)
+
+            srv.add_route("POST", "/mcp", _sse)
+            client = UpstreamColabClient(
+                _adc(),
+                scrubber,
+                mcp_url=f"{srv.url}/mcp",
+                token_url=f"{srv.url}/token",
+                timeout_s=10.0,
+            )
+            c_local, c_remote = socket.socketpair()
+            started_hdrs: list[dict[str, str]] = []
+            events: list[bytes] = []
+
+            def _on_event(ev: bytes) -> None:
+                events.append(ev)
+                c_remote.close()
+
+            try:
+                t0 = time.monotonic()
+                _, _, _, _, dropped = client.forward_jsonrpc(
+                    {"jsonrpc": "2.0", "id": 1, "method": "tools/call"},
+                    request_id="req-sse",
+                    client_sock=c_local,
+                    on_sse_event=_on_event,
+                    on_sse_start=started_hdrs.append,
+                    is_execute_code=True,
+                )
+                elapsed = time.monotonic() - t0
+                self.assertTrue(dropped)
+                self.assertEqual(len(events), 1)
+                self.assertEqual(
+                    started_hdrs[0].get("mcp-session-id"), "sess-chunk-1"
+                )
+                self.assertLess(elapsed, 1.5)
+            finally:
+                c_remote.close()
+                c_local.close()
+                client.close()
+
+    def test_sse_multiframe_split_crlf_truncation_and_trailing_flush(
+        self,
+    ) -> None:
+        scrubber = SecretScrubber()
+        big = "X" * (OUTPUT_CAP_BYTES + 2048)
+        ev1 = b'data: {"jsonrpc":"2.0","method":"progress"}\r\n\r\n'
+        ev2 = (
+            b"data: "
+            + json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "result": {"structuredContent": {"stdout": big}},
+                }
+            ).encode("utf-8")
+        )
+        with FakeUpstreamServer() as srv:
+            srv.add_json_route(
+                "POST", "/token", 200, {"access_token": "ya29.x"}
+            )
+
+            def _sse(
+                req: http.server.BaseHTTPRequestHandler, _raw: bytes
+            ) -> None:
+                req.send_response(200)
+                req.send_header("Content-Type", "text/event-stream")
+                req.send_header("Transfer-Encoding", "chunked")
+                req.send_header("Connection", "close")
+                req.end_headers()
+                # Split CRLF across two chunks and omit final \n\n to hit flush.
+                req.wfile.write(_chunk(ev1[:-3]))
+                req.wfile.flush()
+                req.wfile.write(_chunk(ev1[-3:] + ev2))
+                req.wfile.write(b"0\r\n\r\n")
+                req.wfile.flush()
+
+            srv.add_route("POST", "/mcp", _sse)
+            client = UpstreamColabClient(
+                _adc(),
+                scrubber,
+                mcp_url=f"{srv.url}/mcp",
+                token_url=f"{srv.url}/token",
+                timeout_s=5.0,
+            )
+            try:
+                events: list[bytes] = []
+                st, _, last_msg, truncated, dropped = client.forward_jsonrpc(
+                    {"jsonrpc": "2.0", "id": 7, "method": "tools/call"},
+                    request_id="req-multi",
+                    on_sse_event=events.append,
+                    is_execute_code=True,
+                )
+                self.assertEqual(st, 200)
+                self.assertFalse(dropped)
+                self.assertTrue(truncated)
+                self.assertEqual(len(events), 2)
+                assert last_msg is not None
+                stdout = last_msg["result"]["structuredContent"]["stdout"]
+                self.assertLessEqual(
+                    len(stdout.encode("utf-8")), OUTPUT_CAP_BYTES
+                )
+
+                # Buffered SSE (on_sse_event=None) exercises _parse_sse_events.
+                st2, _, body2, trunc2, _ = client.forward_jsonrpc(
+                    {"jsonrpc": "2.0", "id": 8, "method": "tools/call"},
+                    request_id="req-buf-sse",
+                    is_execute_code=True,
+                )
+                self.assertEqual(st2, 200)
+                self.assertTrue(trunc2)
+                assert body2 is not None
+                self.assertEqual(body2["id"], 7)
+            finally:
+                client.close()
+
+    def test_sse_deadline_timeout_and_shutdown_event(self) -> None:
+        scrubber = SecretScrubber()
+        with FakeUpstreamServer() as srv:
+            srv.add_json_route(
+                "POST", "/token", 200, {"access_token": "ya29.x"}
+            )
+
+            def _idle_sse(
+                req: http.server.BaseHTTPRequestHandler, _raw: bytes
+            ) -> None:
+                req.send_response(200)
+                req.send_header("Content-Type", "text/event-stream")
+                req.send_header("Transfer-Encoding", "chunked")
+                req.send_header("Connection", "close")
+                req.end_headers()
+                req.wfile.flush()
+                srv.shutdown_event.wait(timeout=5.0)
+
+            srv.add_route("POST", "/mcp", _idle_sse)
+            client_to = UpstreamColabClient(
+                _adc(),
+                scrubber,
+                mcp_url=f"{srv.url}/mcp",
+                token_url=f"{srv.url}/token",
+                timeout_s=0.15,
+            )
+            try:
+                with self.assertRaises(BrokerError) as t_ctx:
+                    client_to.forward_jsonrpc(
+                        {"jsonrpc": "2.0", "id": 1, "method": "tools/call"},
+                        request_id="req-to",
+                        on_sse_event=lambda _: None,
+                        is_execute_code=True,
+                    )
+                self.assertEqual(
+                    t_ctx.exception.error_class, "upstream_timeout"
+                )
+                self.assertIn("0.15s", t_ctx.exception.message)
+            finally:
+                client_to.close()
+
+            client_sd = UpstreamColabClient(
+                _adc(),
+                scrubber,
+                mcp_url=f"{srv.url}/mcp",
+                token_url=f"{srv.url}/token",
+                timeout_s=10.0,
+            )
+            sd_evt = threading.Event()
+            timer = threading.Timer(0.05, sd_evt.set)
+            timer.start()
+            try:
+                t0 = time.monotonic()
+                with self.assertRaises(BrokerError) as s_ctx:
+                    client_sd.forward_jsonrpc(
+                        {"jsonrpc": "2.0", "id": 2, "method": "tools/call"},
+                        request_id="req-sd",
+                        on_sse_event=lambda _: None,
+                        is_execute_code=True,
+                        shutdown_event=sd_evt,
+                    )
+                self.assertEqual(
+                    s_ctx.exception.error_class, "server_shutdown"
+                )
+                self.assertLess(time.monotonic() - t0, 1.5)
+            finally:
+                timer.cancel()
+                client_sd.close()
+
+    def test_sse_relay_unregisters_readable_non_eof_client_sock(self) -> None:
+        c_local, c_remote = socket.socketpair()
+        u_local, u_remote = socket.socketpair()
+        sel = selectors.DefaultSelector()
+        try:
+            c_remote.sendall(b"X")
+            sel.register(u_local, selectors.EVENT_READ, "up")
+            sel.register(c_local, selectors.EVENT_READ, "client")
+            deadline = time.monotonic() + 5.0
+            up_ready, dropped = _wait_sse_ready(
+                sel, c_local, deadline, time.monotonic, None
+            )
+            self.assertFalse(up_ready)
+            self.assertFalse(dropped)
+            # client_sock must now be unregistered to prevent busy-spin.
+            with self.assertRaises(KeyError):
+                sel.get_key(c_local)
+        finally:
+            sel.close()
+            c_local.close()
+            c_remote.close()
+            u_local.close()
+            u_remote.close()
+
+    def test_sse_relay_handles_ssl_want_write_error(self) -> None:
+        # _client_disconnected returns False on SSLWantWriteError.
+        fake_csock = mock.MagicMock()
+        fake_csock.gettimeout.return_value = 5.0
+        fake_csock.recv.side_effect = ssl.SSLWantWriteError("want write")
+        self.assertFalse(_client_disconnected(fake_csock))
+
+        # relay_sse switches up_sock to EVENT_WRITE and back to EVENT_READ.
+        u_local, u_remote = socket.socketpair()
+        try:
+            frame_bytes = (
+                b'data: {"jsonrpc":"2.0","id":1,"result":{"ok":1}}\n\n'
+            )
+            chunks_to_return: list[bytes | Exception] = [
+                ssl.SSLWantWriteError("rekey"),
+                frame_bytes,
+                b"",
+            ]
+
+            class _FakeTlsSock:
+                def fileno(self) -> int:
+                    return u_local.fileno()
+
+                def setblocking(self, flag: bool) -> None:
+                    u_local.setblocking(flag)
+
+                def pending(self) -> int:
+                    return 0
+
+                def recv(self, _n: int) -> bytes:
+                    nxt = chunks_to_return.pop(0)
+                    if isinstance(nxt, Exception):
+                        raise nxt
+                    return nxt
+
+            # Make u_local readable so select wakes immediately.
+            u_remote.sendall(b"1")
+            fake_sock = _FakeTlsSock()
+            fake_conn = mock.MagicMock()
+            fake_conn.sock = fake_sock
+            fake_resp = mock.MagicMock()
+            fake_resp.status = 200
+            fake_resp.chunked = False
+            fake_resp.length = len(frame_bytes)
+            fake_resp.fp = None
+
+            modify_events: list[int] = []
+
+            class _RecordingSelector(selectors.SelectSelector):
+                def modify(
+                    self, fileobj: Any, events: int, data: Any = None
+                ) -> selectors.SelectorKey:
+                    modify_events.append(events)
+                    return super().modify(fileobj, events, data)
+
+            emitted: list[bytes] = []
+            with mock.patch(
+                "colab_mcp.sse_relay.selectors.DefaultSelector",
+                _RecordingSelector,
+            ):
+                st, _, last_msg, _, dropped, _ = relay_sse(
+                    fake_conn,
+                    fake_resp,
+                    {"content-type": "text/event-stream"},
+                    None,
+                    emitted.append,
+                    False,
+                    timeout_s=5.0,
+                )
+            self.assertEqual(st, 200)
+            self.assertFalse(dropped)
+            self.assertEqual(len(emitted), 1)
+            self.assertEqual(
+                last_msg, {"jsonrpc": "2.0", "id": 1, "result": {"ok": 1}}
+            )
+            self.assertEqual(
+                modify_events, [selectors.EVENT_WRITE, selectors.EVENT_READ]
+            )
+        finally:
+            u_local.close()
+            u_remote.close()
+
+    def test_sse_buffered_and_streaming_keep_alive_reuse(self) -> None:
+        scrubber = SecretScrubber()
+        client_ports: list[int] = []
+        ev = b'data: {"jsonrpc":"2.0","id":1,"result":{"ok":true}}\n\n'
+        with FakeUpstreamServer(keep_alive=True) as srv:
+            srv.add_json_route(
+                "POST", "/token", 200, {"access_token": "ya29.sse-ka"}
+            )
+
+            def _sse_ka(
+                req: http.server.BaseHTTPRequestHandler, _raw: bytes
+            ) -> None:
+                client_ports.append(int(req.client_address[1]))
+                req.send_response(200)
+                req.send_header("Content-Type", "text/event-stream")
+                req.send_header("Transfer-Encoding", "chunked")
+                req.end_headers()
+                req.wfile.write(_chunk(ev) + b"0\r\n\r\n")
+                req.wfile.flush()
+
+            srv.add_route("POST", "/mcp", _sse_ka)
+            client = UpstreamColabClient(
+                _adc(),
+                scrubber,
+                mcp_url=f"{srv.url}/mcp",
+                token_url=f"{srv.url}/token",
+            )
+            try:
+                # Buffered SSE keep-alive reuse.
+                for i in range(3):
+                    st, _, body, _, dropped = client.forward_jsonrpc(
+                        {"jsonrpc": "2.0", "id": i, "method": "tools/list"},
+                        request_id=f"req-buf-{i}",
+                    )
+                    self.assertEqual(st, 200)
+                    self.assertFalse(dropped)
+                    self.assertEqual(
+                        body,
+                        {"jsonrpc": "2.0", "id": 1, "result": {"ok": True}},
+                    )
+                self.assertEqual(len(client._pool), 1)
+
+                # Streaming SSE keep-alive reuse on the same socket.
+                for i in range(3):
+                    events: list[bytes] = []
+                    st, _, body, _, dropped = client.forward_jsonrpc(
+                        {"jsonrpc": "2.0", "id": i, "method": "tools/call"},
+                        request_id=f"req-stream-{i}",
+                        on_sse_event=events.append,
+                    )
+                    self.assertEqual(st, 200)
+                    self.assertFalse(dropped)
+                    self.assertEqual(len(events), 1)
+                self.assertEqual(len(client._pool), 1)
+                self.assertEqual(len(client_ports), 6)
+                self.assertEqual(len(set(client_ports)), 1)
+            finally:
+                client.close()
+
+    def test_sse_pool_not_reused_on_disconnect_truncation_timeout_shutdown(
+        self,
+    ) -> None:
+        scrubber = SecretScrubber()
+        ev = b'data: {"jsonrpc":"2.0","id":1,"result":{"ok":true}}\n\n'
+        mode = ["trunc_chunked"]
+        with FakeUpstreamServer(keep_alive=True) as srv:
+            srv.add_json_route(
+                "POST", "/token", 200, {"access_token": "ya29.sse-neg"}
+            )
+
+            def _mcp(
+                req: http.server.BaseHTTPRequestHandler, _raw: bytes
+            ) -> None:
+                req.send_response(200)
+                req.send_header("Content-Type", "text/event-stream")
+                req.send_header("Transfer-Encoding", "chunked")
+                req.end_headers()
+                if mode[0] == "trunc_chunked":
+                    req.wfile.write(_chunk(ev))
+                    req.wfile.flush()
+                    req.close_connection = True
+                    return
+                req.wfile.write(_chunk(ev))
+                req.wfile.flush()
+                srv.shutdown_event.wait(timeout=1.5)
+                req.close_connection = True
+
+            srv.add_route("POST", "/mcp", _mcp)
+            client = UpstreamColabClient(
+                _adc(),
+                scrubber,
+                mcp_url=f"{srv.url}/mcp",
+                token_url=f"{srv.url}/token",
+                timeout_s=0.2,
+            )
+            try:
+                # Truncated chunked EOF -> upstream_error, pool empty.
+                with self.assertRaises(BrokerError) as err_ctx:
+                    client.forward_jsonrpc(
+                        {"jsonrpc": "2.0", "id": 1, "method": "tools/call"},
+                        request_id="req-trunc-c",
+                        on_sse_event=lambda _b: None,
+                    )
+                self.assertEqual(
+                    err_ctx.exception.error_class, "upstream_error"
+                )
+                self.assertEqual(len(client._pool), 0)
+
+                # Client disconnect -> dropped=True, pool empty.
+                mode[0] = "slow"
+                c_local, c_remote = socket.socketpair()
+                try:
+                    c_remote.close()
+                    _, _, _, _, dropped = client.forward_jsonrpc(
+                        {"jsonrpc": "2.0", "id": 2, "method": "tools/call"},
+                        request_id="req-disc",
+                        client_sock=c_local,
+                        on_sse_event=lambda _b: None,
+                    )
+                    self.assertTrue(dropped)
+                    self.assertEqual(len(client._pool), 0)
+                finally:
+                    c_local.close()
+
+                # Shutdown event -> server_shutdown, pool empty.
+                sd = threading.Event()
+                sd.set()
+                with self.assertRaises(BrokerError) as sd_ctx:
+                    client.forward_jsonrpc(
+                        {"jsonrpc": "2.0", "id": 3, "method": "tools/call"},
+                        request_id="req-sd",
+                        on_sse_event=lambda _b: None,
+                        shutdown_event=sd,
+                    )
+                self.assertEqual(
+                    sd_ctx.exception.error_class, "server_shutdown"
+                )
+                self.assertEqual(len(client._pool), 0)
+
+                # Timeout -> upstream_timeout, pool empty.
+                with self.assertRaises(BrokerError) as to_ctx:
+                    client.forward_jsonrpc(
+                        {"jsonrpc": "2.0", "id": 4, "method": "tools/call"},
+                        request_id="req-to",
+                        on_sse_event=lambda _b: None,
+                    )
+                self.assertEqual(
+                    to_ctx.exception.error_class, "upstream_timeout"
+                )
+                self.assertEqual(len(client._pool), 0)
+            finally:
+                client.close()
+
+    def test_sse_content_length_truncated_complete_and_close_delimited(
+        self,
+    ) -> None:
+        # Unit check on _SseBodyReader.finish().
+        resp_trunc = mock.MagicMock(chunked=False, length=100)
+        reader_trunc = _SseBodyReader(resp_trunc)
+        reader_trunc.feed(b"hello")
+        with self.assertRaises(http.client.IncompleteRead) as ir_ctx:
+            reader_trunc.finish()
+        self.assertEqual(ir_ctx.exception.expected, 95)
+
+        resp_none = mock.MagicMock(chunked=False, length=None)
+        reader_none = _SseBodyReader(resp_none)
+        reader_none.feed(b"hello")
+        reader_none.finish()  # Close-delimited stream finishes cleanly.
+
+        # Loopback check: truncated Content-Length raises upstream_error,
+        # complete Content-Length reuses socket, close-delimited finishes OK.
+        scrubber = SecretScrubber()
+        ev = b'data: {"jsonrpc":"2.0","id":1,"result":{"ok":true}}\n\n'
+        mode = ["truncated"]
+        with FakeUpstreamServer(keep_alive=True) as srv:
+            srv.add_json_route(
+                "POST", "/token", 200, {"access_token": "ya29.cl"}
+            )
+
+            def _mcp(
+                req: http.server.BaseHTTPRequestHandler, _raw: bytes
+            ) -> None:
+                req.send_response(200)
+                req.send_header("Content-Type", "text/event-stream")
+                if mode[0] == "truncated":
+                    req.send_header("Content-Length", "500")
+                    req.end_headers()
+                    req.wfile.write(ev)
+                    req.wfile.flush()
+                    req.close_connection = True
+                elif mode[0] == "complete":
+                    req.send_header("Content-Length", str(len(ev)))
+                    req.end_headers()
+                    req.wfile.write(ev)
+                    req.wfile.flush()
+                else:
+                    req.send_header("Connection", "close")
+                    req.end_headers()
+                    req.wfile.write(ev)
+                    req.wfile.flush()
+                    req.close_connection = True
+
+            srv.add_route("POST", "/mcp", _mcp)
+            client = UpstreamColabClient(
+                _adc(),
+                scrubber,
+                mcp_url=f"{srv.url}/mcp",
+                token_url=f"{srv.url}/token",
+            )
+            try:
+                with self.assertRaises(BrokerError) as err_ctx:
+                    client.forward_jsonrpc(
+                        {"jsonrpc": "2.0", "id": 1, "method": "tools/call"},
+                        request_id="req-cl-trunc",
+                        on_sse_event=lambda _b: None,
+                    )
+                self.assertEqual(
+                    err_ctx.exception.error_class, "upstream_error"
+                )
+                self.assertEqual(len(client._pool), 0)
+
+                mode[0] = "complete"
+                events: list[bytes] = []
+                st, _, _, _, dropped = client.forward_jsonrpc(
+                    {"jsonrpc": "2.0", "id": 2, "method": "tools/call"},
+                    request_id="req-cl-ok",
+                    on_sse_event=events.append,
+                )
+                self.assertEqual(st, 200)
+                self.assertFalse(dropped)
+                self.assertEqual(len(events), 1)
+                self.assertEqual(len(client._pool), 1)
+
+                mode[0] = "close_delim"
+                events2: list[bytes] = []
+                st2, _, _, _, dropped2 = client.forward_jsonrpc(
+                    {"jsonrpc": "2.0", "id": 3, "method": "tools/call"},
+                    request_id="req-cl-none",
+                    on_sse_event=events2.append,
+                )
+                self.assertEqual(st2, 200)
+                self.assertFalse(dropped2)
+                self.assertEqual(len(events2), 1)
+                self.assertEqual(len(client._pool), 0)
+            finally:
+                client.close()

@@ -21,20 +21,26 @@ logs.
   timestamp binary search, 64 KiB backward chunked scan with 4 MiB budget,
   `since` cutoff early exit, and byte-position resume checkpoints.
 - `src/colab_mcp/http_transport.py`: Shared stdlib HTTP/HTTPS connection
-  helpers, cached TLS context, `ChunkedDecoder`, bounded reads, and HTTP error
-  mapping.
+  helpers, cached TLS context, `HttpConnectionPool` with liveness probing and
+  active-socket abort, `ChunkedDecoder`, bounded reads, and HTTP error mapping.
 - `src/colab_mcp/sse.py`: Socket-free `SseFrameBuffer`, SSE parsing/scrubbing,
   and 64 KiB UTF-8 head/tail `execute_code` output truncation.
+- `src/colab_mcp/sse_relay.py`: Non-blocking `selectors.DefaultSelector` SSE
+  relay (`relay_sse()`) with peer disconnect detection and TLS renegotiation
+  handling.
+- `src/colab_mcp/adc_auth.py`: Coalesced ADC OAuth2 token refresh cache
+  (`AdcTokenCache`, `_RefreshFlight`) with CAS invalidation and socket
+  lifecycle hooks.
 - `src/colab_mcp/upstream_colab.py`: `http.client` adapter for Colab MCP with
-  coalesced ADC refresh, connection pooling, `X-Goog-User-Project`, `selectors`
-  SSE relay, and 2xx scrubbing.
+  split connect/read timeouts, `HttpConnectionPool`, `AdcTokenCache`,
+  `X-Goog-User-Project`, `relay_sse()`, and 2xx scrubbing.
 - `src/colab_mcp/contents_api.py`: Jupyter Contents API PUT adapter targeting
-  `content/.colab-broker/...` (`SUPPORTS_POSIX_MODE = False`) with keep-alive
-  reuse.
+  `content/.colab-broker/...` (`SUPPORTS_POSIX_MODE = False`) with pooled
+  keep-alive reuse, `abort_contents_connections()`, and `close_contents_pool()`.
 - `src/colab_mcp/providers/_common.py`: Cached RSA PEM loader, RS256 JWT
-  signer, token fingerprinting, `_HostConnectionPool` (`MAX_IDLE_PER_HOST=4`,
-  `MAX_IDLE_HOSTS=16`, `IDLE_CONNECTION_TTL_S=60.0`), stale-socket retry in
-  `http_request()`, `close_provider_pool()`, and `check_http_error()`.
+  signer, token fingerprinting, shared `HttpConnectionPool`, stale-socket retry
+  in `http_request()`, `abort_provider_connections()`, `close_provider_pool()`,
+  and `check_http_error()`.
 - `src/colab_mcp/providers/gcp.py`: RS256 JWT mint for sandbox Compute Engine.
 - `src/colab_mcp/providers/github.py`: RS256 JWT mint for GitHub App with
   strict allowlist `{contents, pull_requests, workflows, metadata}`.
@@ -42,7 +48,7 @@ logs.
   and `ListObjectsV2` parser.
 - `src/colab_mcp/tools.py`: Declarative custom tool registry (`ToolSpec`),
   JSON Schema validation, prechecks, lazy 4-worker `token-inject` executor
-  (`_TOKEN_INJECT_MAX_WORKERS=4`, `_fetch_runtime_and_mint_token()`, `atexit`
+  (`_TOKEN_INJECT_MAX_WORKERS=4`, `close_token_inject_executor()`, `atexit`
   cleanup), handlers, and audit summaries.
 - `src/colab_mcp/dispatch.py`: Transport-independent `BrokerApp`, JSON-RPC 2.0
   dispatch, `RateLimiter`, non-blocking lanes, two-phase audit writes, and

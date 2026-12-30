@@ -1,0 +1,420 @@
+"""Non-blocking selectors-based SSE relay for upstream Colab MCP responses."""
+
+from __future__ import annotations
+
+import http.client
+import selectors
+import socket
+import ssl
+import threading
+import time
+from typing import Any, Callable
+
+from .config import BrokerError
+from .http_transport import ChunkedDecoder, is_reusable_response
+from .scrub import SecretScrubber
+from .sse import SseFrameBuffer, process_sse_frame as _process_sse_frame
+
+__all__ = ["relay_sse"]
+
+
+def _client_disconnected(client_sock: socket.socket) -> bool:
+    # Non-destructive MSG_PEEK detects EOF without consuming stream bytes.
+    orig = client_sock.gettimeout()
+    client_sock.setblocking(False)
+    try:
+        peek = client_sock.recv(1, socket.MSG_PEEK)
+        return peek == b""
+    except (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError):
+        return False
+    except OSError:
+        return True
+    finally:
+        client_sock.settimeout(orig)
+
+
+def _response_socket(
+    conn: http.client.HTTPConnection, resp: http.client.HTTPResponse
+) -> socket.socket | None:
+    if conn.sock is not None:
+        return conn.sock
+    raw = getattr(resp.fp, "raw", None)
+    sock = getattr(raw, "_sock", None)
+    return sock if isinstance(sock, socket.socket) else None
+
+
+def _tls_has_pending(up_sock: socket.socket | None) -> bool:
+    # selectors only sees OS socket readiness and misses bytes buffered in TLS.
+    if up_sock is None:
+        return False
+    pending = getattr(up_sock, "pending", None)
+    if pending is None:
+        return False
+    try:
+        return bool(pending() > 0)
+    except OSError:
+        return False
+
+
+def _drain_fp_nonblocking(resp: http.client.HTTPResponse) -> bytes:
+    """Drain any bytes already buffered in resp.fp without blocking."""
+    fp = resp.fp
+    if fp is None:
+        return b""
+    peek = getattr(fp, "peek", None)
+    if peek is None:
+        return b""
+    try:
+        buffered = peek(1)
+    except (BlockingIOError, ssl.SSLWantReadError, OSError):
+        return b""
+    if not buffered:
+        return b""
+    return bytes(fp.read(len(buffered)))
+
+
+def _read_nonblocking_sock(
+    up_sock: socket.socket,
+) -> tuple[bytes | None, bool, bool]:
+    """Read once from a non-blocking socket.
+
+    Returns (data_or_None_if_would_block, eof, want_write).
+    """
+    try:
+        chunk = up_sock.recv(4096)
+    except (BlockingIOError, ssl.SSLWantReadError):
+        return None, False, False
+    except ssl.SSLWantWriteError:
+        return None, False, True
+    if not chunk:
+        return b"", True, False
+    return chunk, False, False
+
+
+def _restore_socket_timeout(
+    up_sock: socket.socket | None,
+    orig_timeout: float | None,
+    has_settimeout: bool,
+) -> None:
+    if up_sock is None:
+        return
+    try:
+        if has_settimeout:
+            up_sock.settimeout(orig_timeout)
+        else:
+            up_sock.setblocking(True)
+    except OSError:
+        pass
+
+
+class _SseBodyReader:
+    """Decodes raw HTTP response body bytes (chunked or length-delimited)."""
+
+    def __init__(self, resp: http.client.HTTPResponse) -> None:
+        self._chunked = ChunkedDecoder() if resp.chunked else None
+        self._remaining: int | None = (
+            None if resp.chunked else resp.length
+        )
+
+    @property
+    def finished(self) -> bool:
+        if self._chunked is not None:
+            return self._chunked.finished
+        return self._remaining is not None and self._remaining <= 0
+
+    def feed(self, raw: bytes) -> bytes:
+        if not raw or self.finished:
+            return b""
+        if self._chunked is not None:
+            return self._chunked.feed(raw)
+        if self._remaining is not None:
+            raw = raw[: self._remaining]
+            self._remaining -= len(raw)
+        return raw
+
+    def finish(self) -> None:
+        if self._chunked is not None:
+            self._chunked.finish()
+        elif self._remaining is not None and self._remaining > 0:
+            raise http.client.IncompleteRead(b"", expected=self._remaining)
+
+
+class _SseFrameEmitter:
+    """Buffers decoded SSE bytes, redacts secrets, and emits frames.
+
+    Applies SecretScrubber redaction and truncation via _process_sse_frame.
+    """
+
+    def __init__(
+        self,
+        resp_hdrs: dict[str, str],
+        is_execute_code: bool,
+        on_sse_start: Callable[[dict[str, str]], None] | None,
+        on_sse_event: Callable[[bytes], None],
+        scrubber: SecretScrubber | None = None,
+    ) -> None:
+        self._resp_hdrs = resp_hdrs
+        self._is_execute_code = is_execute_code
+        self._on_sse_start = on_sse_start
+        self._on_sse_event = on_sse_event
+        self._scrubber = scrubber
+        self._frame_buf = SseFrameBuffer()
+        self._last_msg: dict[str, Any] | None = None
+        self._any_truncated = False
+        self._started = False
+
+    def _emit(self, frame: bytes) -> bool:
+        out_frame, msg, did_trunc = _process_sse_frame(
+            frame, self._is_execute_code, self._scrubber
+        )
+        if msg is not None:
+            self._last_msg = msg
+        if did_trunc:
+            self._any_truncated = True
+        try:
+            if not self._started and self._on_sse_start is not None:
+                self._on_sse_start(self._resp_hdrs)
+                self._started = True
+            self._on_sse_event(out_frame + b"\n\n")
+        except OSError:
+            return True
+        return False
+
+    def feed(self, decoded: bytes) -> bool:
+        for frame in self._frame_buf.feed(decoded):
+            if self._emit(frame):
+                return True
+        return False
+
+    def flush(self) -> bool:
+        tail = self._frame_buf.flush()
+        return self._emit(tail) if tail is not None else False
+
+    def result(
+        self, status: int, dropped: bool
+    ) -> tuple[int, dict[str, str], dict[str, Any] | None, bool, bool]:
+        return (
+            status,
+            self._resp_hdrs,
+            self._last_msg,
+            self._any_truncated,
+            dropped,
+        )
+
+
+def _check_sse_limits(
+    deadline: float,
+    timeout_s: float,
+    clock: Callable[[], float],
+    shutdown_event: threading.Event | None,
+) -> None:
+    if shutdown_event is not None and shutdown_event.is_set():
+        raise BrokerError("server_shutdown", "broker shutting down")
+    if clock() >= deadline:
+        raise BrokerError(
+            "upstream_timeout",
+            f"SSE relay deadline exceeded ({timeout_s:g}s)",
+        )
+
+
+def _wait_sse_ready(
+    sel: selectors.BaseSelector,
+    client_sock: socket.socket | None,
+    deadline: float,
+    clock: Callable[[], float],
+    shutdown_event: threading.Event | None,
+) -> tuple[bool, bool]:
+    """Wait for upstream readiness or client disconnect.
+
+    Returns (up_ready, client_disconnected).
+    """
+    timeout = min(0.2, max(0.0, deadline - clock()))
+    ready = sel.select(timeout=timeout)
+    if shutdown_event is not None and shutdown_event.is_set():
+        raise BrokerError("server_shutdown", "broker shutting down")
+    up_ready = False
+    for key, _ in ready:
+        if key.data == "client":
+            if client_sock is not None:
+                if _client_disconnected(client_sock):
+                    return False, True
+                # Unregister readable non-EOF client_sock to prevent
+                # busy-spins on unread pipelined bytes.
+                try:
+                    sel.unregister(client_sock)
+                except (KeyError, ValueError):
+                    pass
+        elif key.data == "up":
+            up_ready = True
+    return up_ready, False
+
+
+def _read_sse_step(
+    resp: http.client.HTTPResponse,
+    up_sock: socket.socket | None,
+    sel: selectors.BaseSelector,
+    client_sock: socket.socket | None,
+    deadline: float,
+    clock: Callable[[], float],
+    shutdown_event: threading.Event | None,
+    want_write: bool = False,
+) -> tuple[bytes | None, bool, bool, bool]:
+    """Read next raw SSE bytes.
+
+    Returns (raw_bytes_or_None_to_retry, eof, client_disconnected, want_write).
+    """
+    if up_sock is None:
+        chunk = (
+            resp.read1(4096)
+            if hasattr(resp, "read1")
+            else resp.read(4096)
+        )
+        return chunk, (not chunk), False, False
+    if want_write or not _tls_has_pending(up_sock):
+        up_ready, dropped = _wait_sse_ready(
+            sel, client_sock, deadline, clock, shutdown_event
+        )
+        if dropped:
+            return None, False, True, want_write
+        if not up_ready:
+            return None, False, False, want_write
+        if want_write:
+            sel.modify(up_sock, selectors.EVENT_READ, "up")
+            want_write = False
+    raw_chunk, eof, need_write = _read_nonblocking_sock(up_sock)
+    if need_write:
+        # Temporarily watch EVENT_WRITE during TLS renegotiation.
+        sel.modify(up_sock, selectors.EVENT_WRITE, "up")
+        return None, False, False, True
+    return raw_chunk, eof, False, False
+
+
+def _setup_sse_relay(
+    sel: selectors.BaseSelector,
+    resp: http.client.HTTPResponse,
+    up_sock: socket.socket | None,
+    client_sock: socket.socket | None,
+    body_reader: _SseBodyReader,
+    emitter: _SseFrameEmitter,
+) -> bool:
+    """Register sockets and drain buffered bytes; True if dropped."""
+    if client_sock is not None and _client_disconnected(client_sock):
+        return True
+    if up_sock is not None:
+        up_sock.setblocking(False)
+        sel.register(up_sock, selectors.EVENT_READ, "up")
+        initial = _drain_fp_nonblocking(resp)
+        if initial and emitter.feed(body_reader.feed(initial)):
+            return True
+    if client_sock is not None:
+        sel.register(client_sock, selectors.EVENT_READ, "client")
+    return False
+
+
+def _pump_sse_loop(
+    resp: http.client.HTTPResponse,
+    up_sock: socket.socket | None,
+    sel: selectors.BaseSelector,
+    client_sock: socket.socket | None,
+    body_reader: _SseBodyReader,
+    emitter: _SseFrameEmitter,
+    timeout_s: float,
+    clock: Callable[[], float],
+    shutdown_event: threading.Event | None,
+) -> bool:
+    """Stream SSE chunks until completion or EOF; True if dropped."""
+    deadline = clock() + timeout_s
+    want_write = False
+    while not body_reader.finished:
+        _check_sse_limits(deadline, timeout_s, clock, shutdown_event)
+        if client_sock is not None and _client_disconnected(client_sock):
+            return True
+        raw_chunk, eof, dropped, want_write = _read_sse_step(
+            resp,
+            up_sock,
+            sel,
+            client_sock,
+            deadline,
+            clock,
+            shutdown_event,
+            want_write,
+        )
+        if dropped:
+            return True
+        if raw_chunk is None:
+            continue
+        if eof:
+            break
+        decoded = (
+            body_reader.feed(raw_chunk) if up_sock is not None else raw_chunk
+        )
+        if emitter.feed(decoded):
+            return True
+    return False
+
+
+def relay_sse(
+    conn: http.client.HTTPConnection,
+    resp: http.client.HTTPResponse,
+    resp_hdrs: dict[str, str],
+    client_sock: socket.socket | None,
+    on_sse_event: Callable[[bytes], None],
+    is_execute_code: bool,
+    *,
+    timeout_s: float,
+    clock: Callable[[], float] = time.monotonic,
+    on_sse_start: Callable[[dict[str, str]], None] | None = None,
+    shutdown_event: threading.Event | None = None,
+    scrubber: SecretScrubber | None = None,
+) -> tuple[int, dict[str, str], dict[str, Any] | None, bool, bool, bool]:
+    """Stream SSE frames from upstream to client with disconnect detection."""
+    up_sock = _response_socket(conn, resp)
+    orig_timeout = (
+        up_sock.gettimeout()
+        if (up_sock is not None and hasattr(up_sock, "gettimeout"))
+        else None
+    )
+    has_settimeout = up_sock is not None and hasattr(up_sock, "settimeout")
+    emitter = _SseFrameEmitter(
+        resp_hdrs,
+        is_execute_code,
+        on_sse_start,
+        on_sse_event,
+        scrubber=scrubber,
+    )
+    body_reader = _SseBodyReader(resp)
+    sel = selectors.DefaultSelector()
+    try:
+        if _setup_sse_relay(
+            sel, resp, up_sock, client_sock, body_reader, emitter
+        ):
+            return (*emitter.result(resp.status, dropped=True), False)
+        if _pump_sse_loop(
+            resp,
+            up_sock,
+            sel,
+            client_sock,
+            body_reader,
+            emitter,
+            timeout_s,
+            clock,
+            shutdown_event,
+        ):
+            return (*emitter.result(resp.status, dropped=True), False)
+        if up_sock is not None:
+            body_reader.finish()
+        dropped = emitter.flush()
+        stream_reusable = (
+            up_sock is not None
+            and body_reader.finished
+            and not dropped
+            and is_reusable_response(conn, resp, resp_hdrs)
+        )
+        return (
+            *emitter.result(resp.status, dropped=dropped),
+            stream_reusable,
+        )
+    finally:
+        _restore_socket_timeout(up_sock, orig_timeout, has_settimeout)
+        sel.close()
+        resp.close()

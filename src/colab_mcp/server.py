@@ -28,14 +28,19 @@ from .dispatch import (
     _mcp_tool_error,
     _mcp_tool_ok,
 )
+from .contents_api import abort_contents_connections, close_contents_pool
 from .http_transport import ChunkedDecoder
-from .providers._common import close_provider_pool
+from .providers._common import (
+    abort_provider_connections,
+    close_provider_pool,
+)
 from .tools import (
     CUSTOM_TOOLS,
     CUSTOM_TOOL_MAP,
     FAIL_CLOSED_TOOLS,
     UNBLOCKED_TOOLS,
     ProviderAdapters,
+    close_token_inject_executor,
     validate_tool_schema as _validate_tool_schema,
 )
 
@@ -72,6 +77,11 @@ MAX_PENDING_REQUESTS = MAX_WORKERS * 2
 REQUEST_TIMEOUT_S = 30.0
 SHUTDOWN_GRACE_S = 15.0
 MAX_POST_BODY_BYTES = 1024 * 1024
+_CLIENT_DISCONNECT_ERRORS = (
+    BrokenPipeError,
+    ConnectionResetError,
+    ConnectionAbortedError,
+)
 
 
 def resolve_address_family(host: str, port: int) -> socket.AddressFamily:
@@ -201,10 +211,6 @@ class BoundedThreadingHTTPServer(http.server.HTTPServer):
             sock.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
-        try:
-            self.shutdown_request(request)
-        except OSError:
-            pass
 
     def handle_error(
         self,
@@ -212,6 +218,8 @@ class BoundedThreadingHTTPServer(http.server.HTTPServer):
         client_address: Any,
     ) -> None:
         _, exc, _ = sys.exc_info()
+        if self._closing and isinstance(exc, _CLIENT_DISCONNECT_ERRORS):
+            return
         summary = (
             self.app.scrubber.scrub_text(f"{type(exc).__name__}: {exc}")
             if exc is not None
@@ -280,6 +288,8 @@ class BoundedThreadingHTTPServer(http.server.HTTPServer):
         lingering = self._wait_for_active_requests(self._shutdown_grace_s)
         if lingering:
             self.app.upstream.abort_active()
+            abort_provider_connections()
+            abort_contents_connections()
             for req in lingering:
                 self._abort_request_socket(req)
             self._wait_for_active_requests(0.5)
@@ -322,24 +332,30 @@ class McpRequestHandler(http.server.BaseHTTPRequestHandler):
             body = payload.json_bytes
         else:
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Connection", "close")
-        for k, v in (extra_headers or {}).items():
-            self.send_header(k, v)
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            for k, v in (extra_headers or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+        except _CLIENT_DISCONNECT_ERRORS:
+            return
 
     def _send_empty(
         self, status: int, extra_headers: dict[str, str] | None = None
     ) -> None:
-        self.send_response(status)
-        self.send_header("Content-Length", "0")
-        self.send_header("Connection", "close")
-        for k, v in (extra_headers or {}).items():
-            self.send_header(k, v)
-        self.end_headers()
+        try:
+            self.send_response(status)
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            for k, v in (extra_headers or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+        except _CLIENT_DISCONNECT_ERRORS:
+            return
 
     def _read_chunked_body(self) -> tuple[bytes | None, int, str | None]:
         decoder = ChunkedDecoder(max_bytes=MAX_POST_BODY_BYTES)
@@ -520,6 +536,8 @@ def main() -> int:
         server.server_close()
         app.upstream.close()
         close_provider_pool()
+        close_contents_pool()
+        close_token_inject_executor()
         if server.drained:
             app.audit.close()
     return 0

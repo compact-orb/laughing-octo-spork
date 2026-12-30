@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import http.client
+import socket
 import ssl
 import threading
 import unittest
@@ -111,3 +112,101 @@ class TestHttpTransport(unittest.TestCase):
             http_transport.read_bounded(chunked_resp, 10, "test")
         self.assertEqual(c_ctx.exception.error_class, "upstream_error")
         chunked_resp.read.assert_called_once_with(11)
+
+    def test_is_connection_alive_tcp_tls_and_mock(self) -> None:
+        # Mock or non-socket object passes through as alive.
+        mock_conn = mock.MagicMock()
+        mock_conn.sock = mock.MagicMock()
+        self.assertTrue(http_transport.is_connection_alive(mock_conn))
+
+        # Missing socket is dead.
+        none_conn = mock.MagicMock()
+        none_conn.sock = None
+        self.assertFalse(http_transport.is_connection_alive(none_conn))
+
+        # Plain TCP socketpair: healthy -> peer FIN -> closed fd.
+        s1, s2 = socket.socketpair()
+        try:
+            conn = mock.MagicMock()
+            conn.sock = s1
+            self.assertTrue(http_transport.is_connection_alive(conn))
+            s2.close()
+            self.assertFalse(http_transport.is_connection_alive(conn))
+            s1.close()
+            self.assertFalse(http_transport.is_connection_alive(conn))
+        finally:
+            s1.close()
+            s2.close()
+
+        # SSLSocket with buffered unread data (pending() > 0) is not clean.
+        tls_sock = mock.MagicMock(spec=ssl.SSLSocket)
+        tls_sock.fileno.return_value = 3
+        tls_sock.pending.return_value = 1
+        tls_conn = mock.MagicMock()
+        tls_conn.sock = tls_sock
+        self.assertFalse(http_transport.is_connection_alive(tls_conn))
+
+    def test_http_connection_pool_liveness_abort_and_reject_after_close(
+        self,
+    ) -> None:
+        now = [100.0]
+        pool = http_transport.HttpConnectionPool(
+            max_per_host=2,
+            max_hosts=2,
+            idle_ttl_s=60.0,
+            clock=lambda: now[0],
+        )
+        key = ("http", "127.0.0.1", 8080)
+
+        # Pre-checkout liveness probe discards dead socket and returns live one.
+        s_live1, s_live2 = socket.socketpair()
+        s_dead1, s_dead2 = socket.socketpair()
+        try:
+            live_conn = mock.MagicMock()
+            live_conn.sock = s_live1
+            dead_conn = mock.MagicMock()
+            dead_conn.sock = s_dead1
+            pool.release(key, live_conn, True)
+            pool.release(key, dead_conn, True)
+            self.assertEqual(len(pool), 2)
+            s_dead2.close()  # peer sends FIN
+            got = pool.acquire(key)
+            self.assertIs(got, live_conn)
+            dead_conn.close.assert_called_once()
+            self.assertEqual(len(pool), 0)
+        finally:
+            s_live1.close()
+            s_live2.close()
+            s_dead1.close()
+            s_dead2.close()
+
+        # Active tracking + abort_active bumps generation and aborts sockets.
+        active_conn = mock.MagicMock()
+        active_sock = mock.MagicMock()
+        active_conn.sock = active_sock
+        gen = pool.abort_generation
+        pool.register_active(active_conn)
+        self.assertFalse(pool.was_aborted(gen))
+        pool.abort_active()
+        self.assertTrue(pool.was_aborted(gen))
+        active_sock.shutdown.assert_called_once_with(socket.SHUT_RDWR)
+        active_conn.close.assert_called_once()
+
+        # reject_after_close=True rejects releases and returns None on acquire.
+        closed_pool = http_transport.HttpConnectionPool(
+            reject_after_close=True,
+        )
+        c1 = mock.MagicMock()
+        c1.sock = mock.MagicMock()
+        closed_pool.release(key, c1, True)
+        self.assertEqual(len(closed_pool), 1)
+        closed_pool.close()
+        self.assertTrue(closed_pool.is_closed)
+        c1.close.assert_called_once()
+        c2 = mock.MagicMock()
+        c2.sock = mock.MagicMock()
+        closed_pool.release(key, c2, True)
+        c2.close.assert_called_once()
+        with self.assertRaises(BrokerError) as err_ctx:
+            closed_pool.acquire(key)
+        self.assertEqual(err_ctx.exception.error_class, "server_shutdown")

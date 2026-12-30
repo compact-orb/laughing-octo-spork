@@ -6,6 +6,8 @@ import http.client
 import http.server
 import json
 import socket
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -17,6 +19,10 @@ from tests.helpers import FakeUpstreamServer
 
 
 class TestContentsApi(unittest.TestCase):
+    def setUp(self) -> None:
+        contents_api.close_contents_pool()
+        self.addCleanup(contents_api.close_contents_pool)
+
     def test_ensure_dir_tolerates_409_and_201(self) -> None:
         sc = SecretScrubber()
         with FakeUpstreamServer() as srv:
@@ -283,7 +289,9 @@ class TestContentsApi(unittest.TestCase):
             )
         self.assertFalse(verified2)
         c1.close.assert_called()
-        c2.close.assert_called()
+        c2.close.assert_not_called()
+        contents_api.close_contents_pool()
+        c2.close.assert_called_once()
 
     def test_ensure_dir_and_put_file_dead_runtime_404_scrubs_secrets(
         self,
@@ -380,3 +388,151 @@ class TestContentsApi(unittest.TestCase):
         self.assertNotIn("ghs_tok-leak-2", ctx2.exception.message)
         c3.close.assert_called()
         c4.close.assert_called_once()
+
+    def test_cross_call_keep_alive_pooling_and_close_eviction(self) -> None:
+        sc = SecretScrubber()
+        client_ports: list[int] = []
+        with FakeUpstreamServer(keep_alive=True) as srv:
+            def _put_ok(
+                req: http.server.BaseHTTPRequestHandler, _raw: bytes
+            ) -> None:
+                client_ports.append(int(req.client_address[1]))
+                body = b"{}"
+                req.send_response(201)
+                req.send_header("Content-Type", "application/json")
+                req.send_header("Content-Length", str(len(body)))
+                req.end_headers()
+                req.wfile.write(body)
+
+            srv.add_route(
+                "PUT", "/api/contents/content/.colab-broker/gcp-token", _put_ok
+            )
+            for _ in range(3):
+                contents_api.ensure_dir_and_put_file(
+                    srv.url,
+                    "ptok-pool",
+                    "content/.colab-broker",
+                    "content/.colab-broker/gcp-token",
+                    "ya29.pool-tok",
+                    sc,
+                )
+            self.assertEqual(len(client_ports), 3)
+            self.assertEqual(len(set(client_ports)), 1)
+            self.assertEqual(len(contents_api._CONTENTS_POOL), 1)
+            contents_api.close_contents_pool()
+            self.assertEqual(len(contents_api._CONTENTS_POOL), 0)
+
+        # Connection: close response is not pooled.
+        with FakeUpstreamServer(keep_alive=False) as srv:
+            srv.add_json_route(
+                "PUT", "/api/contents/content/.colab-broker/gcp-token", 201, {}
+            )
+            contents_api.ensure_dir_and_put_file(
+                srv.url,
+                "ptok-close",
+                "content/.colab-broker",
+                "content/.colab-broker/gcp-token",
+                "ya29.close-tok",
+                sc,
+            )
+            self.assertEqual(len(contents_api._CONTENTS_POOL), 0)
+
+    def test_stale_bad_status_line_retries_and_resp_closed_on_error(
+        self,
+    ) -> None:
+        sc = SecretScrubber()
+        key = ("http", "127.0.0.1", 9999)
+        stale_conn = mock.MagicMock()
+        stale_conn.sock = mock.MagicMock()
+        stale_conn.getresponse.side_effect = http.client.BadStatusLine("")
+        fresh_conn = mock.MagicMock()
+        fresh_conn.sock = mock.MagicMock()
+        fresh_resp = mock.MagicMock(status=201, will_close=True)
+        fresh_resp.read.return_value = b"{}"
+        fresh_resp.getheader.return_value = "close"
+        fresh_conn.getresponse.return_value = fresh_resp
+        contents_api._CONTENTS_POOL.release(key, stale_conn, True)
+        with mock.patch(
+            "colab_mcp.contents_api.open_host_connection",
+            return_value=fresh_conn,
+        ) as open_spy:
+            contents_api.put_file(
+                "http://127.0.0.1:9999",
+                "ptok-bsl",
+                "content/.colab-broker/gcp-token",
+                "ya29.bsl",
+                sc,
+            )
+        open_spy.assert_called_once()
+        stale_conn.close.assert_called_once()
+        fresh_resp.close.assert_called_once()
+
+        # Response is closed in finally even when read() raises.
+        err_conn = mock.MagicMock()
+        err_conn.sock = mock.MagicMock()
+        err_resp = mock.MagicMock(status=201, will_close=False)
+        err_resp.read.side_effect = OSError("boom")
+        err_conn.getresponse.return_value = err_resp
+        with mock.patch(
+            "colab_mcp.contents_api.open_host_connection",
+            return_value=err_conn,
+        ):
+            with self.assertRaises(BrokerError) as ctx:
+                contents_api.put_file(
+                    "http://127.0.0.1:9999",
+                    "ptok-err",
+                    "content/.colab-broker/gcp-token",
+                    "ya29.err",
+                    sc,
+                )
+        self.assertEqual(ctx.exception.error_class, "upstream_error")
+        err_resp.close.assert_called_once()
+        err_conn.close.assert_called_once()
+
+    def test_abort_contents_connections_unblocks_and_suppresses_retry(
+        self,
+    ) -> None:
+        sc = SecretScrubber()
+        entered = threading.Event()
+        calls = [0]
+        with FakeUpstreamServer(keep_alive=True) as srv:
+            def _hang(
+                _req: http.server.BaseHTTPRequestHandler, _raw: bytes
+            ) -> None:
+                calls[0] += 1
+                entered.set()
+                srv.shutdown_event.wait(timeout=10.0)
+
+            srv.add_route(
+                "PUT", "/api/contents/content/.colab-broker/gcp-token", _hang
+            )
+            err_holder: list[BrokerError] = []
+
+            def _worker() -> None:
+                try:
+                    contents_api.ensure_dir_and_put_file(
+                        srv.url,
+                        "ptok-hang",
+                        "content/.colab-broker",
+                        "content/.colab-broker/gcp-token",
+                        "ya29.hang",
+                        sc,
+                    )
+                except BrokerError as exc:
+                    err_holder.append(exc)
+
+            th = threading.Thread(target=_worker)
+            th.start()
+            try:
+                self.assertTrue(entered.wait(timeout=3.0))
+                t0 = time.monotonic()
+                contents_api.abort_contents_connections()
+                th.join(timeout=3.0)
+                self.assertFalse(th.is_alive())
+                self.assertLess(time.monotonic() - t0, 2.0)
+            finally:
+                srv.shutdown_event.set()
+                th.join(timeout=3.0)
+        self.assertEqual(calls[0], 1)
+        self.assertEqual(len(err_holder), 1)
+        self.assertEqual(err_holder[0].error_class, "upstream_error")

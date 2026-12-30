@@ -291,12 +291,15 @@ server code because `mail-mcp` is an upstream Rust binary (`axum`/`rmcp`).
     `socket.settimeout(30)` on inbound request reads, preventing idle
     keep-alive sockets from pinning workers. Both `SIGINT` and `SIGTERM`
     trigger graceful `server.shutdown()` on a daemon thread; `server_close()`
-    drains queued connections, waits up to `SHUTDOWN_GRACE_S = 15.0` for
-    active requests before calling `app.upstream.abort_active()` and aborting
-    lingering client sockets, joins worker threads via `_join_workers(0.5)`,
-    and records `server.drained` within `TimeoutStopSec=30s`. `main()` then
-    closes upstream sockets, calls `close_provider_pool()`, and closes
-    `app.audit.close()` only when `server.drained` is `True`.
+    drains queued connections, waits up to `SHUTDOWN_GRACE_S = 15.0` for active
+    requests before calling `app.upstream.abort_active()`,
+    `abort_provider_connections()`, `abort_contents_connections()`, and
+    `shutdown(SHUT_RDWR)` on lingering client sockets, joins worker threads via
+    `_join_workers(0.5)`, and records `server.drained` within
+    `TimeoutStopSec=30s`. `main()` then closes upstream sockets, calls
+    `close_contents_pool()`, `close_provider_pool()`, and
+    `close_token_inject_executor()`, and closes `app.audit.close()` only when
+    `server.drained` is `True`.
 *   **Single external dependency:** `dev-python/cryptography` (in `::gentoo`)
     for RS256 signing of GCP service account and GitHub App JWTs.
 *   **Non-blocking concurrency lanes (hardcoded constants):**
@@ -342,10 +345,13 @@ src/colab_mcp/
                        handlers, and audit summaries
   config.py            Env/credential loader and startup validation for all
                        providers
-  http_transport.py    Shared HTTP/HTTPS connections, cached TLS context,
-                       ChunkedDecoder, bounded reads, and HTTP error mapping
+  http_transport.py    Shared HTTP/HTTPS connections, HttpConnectionPool,
+                       liveness probe, cached TLS context, ChunkedDecoder,
+                       bounded reads, and HTTP error mapping
   sse.py               Pure SSE frame buffer/parser/scrubber and 64 KiB
                        execute_code output truncation
+  sse_relay.py         Non-blocking selectors SSE relay with disconnect check
+  adc_auth.py          Coalesced ADC OAuth2 token refresh cache
   upstream_colab.py    Thin adapter to colaboratory.googleapis.com/mcp
   contents_api.py      Thin adapter to <connectionInfo.url>/api/contents
   providers/
@@ -1035,10 +1041,14 @@ once deployed behind `mcp-auth-proxy@colab-mcp`.
         early exit at `since - 5s`, and `audit_degraded` reporting on prior
         write failure, `corrupt_seen`, or `read_error`.
 9.  `src/colab_mcp/http_transport.py` (Implemented)
-    *   **Type / Scope:** Shared HTTP Transport & Chunked Decoder
+    *   **Type / Scope:** Shared HTTP Transport, Connection Pool & Chunked
+        Decoder
     *   **Implemented:** Cached process-wide TLS `SSLContext`,
         `open_host_connection()`, `open_connection()`,
-        `connect_with_read_timeout()`, `read_bounded()`, `map_http_error()`,
+        `connect_with_read_timeout()`, `is_connection_alive()`,
+        `HttpConnectionPool` (LIFO per-host idle pooling, TTL expiry,
+        pre-checkout liveness probe, active-socket tracking, `abort_active()`,
+        and `close()`), `read_bounded()`, `map_http_error()`,
         `scrub_transport_error()`, and incremental `ChunkedDecoder` with
         bounded chunk lines (`8192` bytes) and trailers (`16384` bytes).
 10. `src/colab_mcp/sse.py` (Implemented)
@@ -1050,23 +1060,32 @@ once deployed behind `mcp-auth-proxy@colab-mcp`.
         `truncate_text()` / `truncate_execute_code_message()` enforcing
         `OUTPUT_CAP_BYTES = 65536` head/tail UTF-8 truncation on both
         `result.structuredContent` and `result.content[].text`.
-11. `src/colab_mcp/upstream_colab.py` (Implemented)
-    *   **Type / Scope:** Colab MCP Streamable HTTP Adapter
-    *   **Implemented:** Use `http_transport.open_connection` with TLS
-        verification (no `tools/list` caching); refresh `colab_adc.json` via
+11. `src/colab_mcp/sse_relay.py` (Implemented)
+    *   **Type / Scope:** Non-Blocking SSE Socket Relay
+    *   **Implemented:** `relay_sse()` driving `selectors.DefaultSelector` over
+        the upstream and downstream client sockets (`MSG_PEEK == b""` closes
+        upstream immediately, `ssl.SSLWantWriteError` switches to
+        `EVENT_WRITE`, `shutdown_event` raises `server_shutdown`), streaming
+        scrubbed/truncated SSE frames and enforcing deadline and `4 MiB` caps.
+12. `src/colab_mcp/adc_auth.py` (Implemented)
+    *   **Type / Scope:** Coalesced ADC OAuth2 Token Cache
+    *   **Implemented:** `AdcTokenCache` refreshing `colab_adc.json` via
         `oauth2.googleapis.com/token` (`grant_type=refresh_token`, `client_id`,
         `client_secret`, `refresh_token`, 300s skew, monotonic clock,
-        lock-free `_RefreshFlight` coalescing, CAS invalidation, single HTTP
-        `401` retry before `token_expired`, `MAX_TOKEN_RESPONSE_BYTES = 64
-        KiB`); pool up to `MAX_IDLE_CONNECTIONS = 4` idle sockets
-        (`IDLE_CONNECTION_TTL_S = 60.0`) with safe stale-socket retries;
-        always send `X-Goog-User-Project: <quota_project_id>` and
-        `X-Request-ID`; relay SSE frames via `selectors.DefaultSelector`
-        (`MSG_PEEK == b""` closes upstream immediately; `shutdown_event`
-        raises `server_shutdown`); cap buffered responses at `4 MiB`; scrub
-        2xx JSON/SSE payloads; `660s` socket timeout; `abort_active()` and
-        `close()` lifecycle cleanup.
-12. `src/colab_mcp/contents_api.py` (Implemented)
+        lock-free `_RefreshFlight` coalescing, CAS invalidation,
+        `MAX_TOKEN_RESPONSE_BYTES = 64 KiB`, and active-socket registration
+        hooks).
+13. `src/colab_mcp/upstream_colab.py` (Implemented)
+    *   **Type / Scope:** Colab MCP Streamable HTTP Adapter
+    *   **Implemented:** Delegate ADC refresh to `AdcTokenCache`, SSE streaming
+        to `relay_sse()`, and keep-alive pooling to `HttpConnectionPool`
+        (`reject_after_close=True`, pre-checkout liveness probe, safe
+        stale-socket retries); enforce split `30s` connect / `660s` read
+        timeouts (`UPSTREAM_CONNECT_TIMEOUT_S = 30`), single HTTP `401` retry
+        before `token_expired`, `X-Goog-User-Project: <quota_project_id>` and
+        `X-Request-ID`, `4 MiB` buffered response cap, 2xx JSON/SSE scrubbing,
+        and `abort_active()` / `close()` lifecycle cleanup.
+14. `src/colab_mcp/contents_api.py` (Implemented)
     *   **Type / Scope:** Jupyter Contents REST Adapter
     *   **Implemented:** Set `SUPPORTS_POSIX_MODE = False` and
         `CONTENT_PREFIX = "content/.colab-broker"` (verified in Phase 0: root
@@ -1076,20 +1095,23 @@ once deployed behind `mcp-auth-proxy@colab-mcp`.
         path, content, scrubber)` (`PUT <url>/api/contents/<path>`, `{"type":
         "file", "format": "text", "content": ...}`,
         `X-Colab-Runtime-Proxy-Token`, `30s` connect / `60s` read timeout),
-        and `ensure_dir_and_put_file(...)` (optimistic PUT with keep-alive
-        reuse and 404 -> mkdir + PUT fallback). Report `mode_verified: false`
-        when `SUPPORTS_POSIX_MODE` is `False`. Never echo content or token on
-        error.
-13. `src/colab_mcp/providers/_common.py` (Implemented)
+        `ensure_dir_and_put_file(...)` (optimistic PUT with `HttpConnectionPool`
+        keep-alive reuse, stale-socket retry, and 404 -> mkdir + PUT fallback),
+        `abort_contents_connections()`, and `close_contents_pool()` (`atexit`).
+        Report `mode_verified: false` when `SUPPORTS_POSIX_MODE` is `False`.
+        Never echo content or token on error.
+15. `src/colab_mcp/providers/_common.py` (Implemented)
     *   **Type / Scope:** Shared Provider Helpers
     *   **Implemented:** `b64url()`, `lru_cache`-backed
         `load_rsa_private_key()`, `sign_rs256_jwt()`, `token_fingerprint()`,
-        `_HostConnectionPool` (`MAX_IDLE_PER_HOST = 4`, `MAX_IDLE_HOSTS = 16`,
-        `IDLE_CONNECTION_TTL_S = 60.0`), `close_provider_pool()` (registered
-        with `atexit`), `http_request()` (pooled keep-alive with safe
-        stale-socket retry, split `15s` connect / `30s` read timeouts, and
-        `1 MiB` response cap), `parse_json_object()`, and `check_http_error()`.
-14. `src/colab_mcp/providers/gcp.py` (Implemented)
+        shared `HttpConnectionPool` (`MAX_IDLE_PER_HOST = 4`,
+        `MAX_IDLE_HOSTS = 16`, `IDLE_CONNECTION_TTL_S = 60.0`),
+        `abort_provider_connections()`, `close_provider_pool()` (registered
+        with `atexit`), `http_request()` (pooled keep-alive with pre-checkout
+        liveness probe, active-socket abort, safe stale-socket retry, split
+        `15s` connect / `30s` read timeouts, and `1 MiB` response cap),
+        `parse_json_object()`, and `check_http_error()`.
+16. `src/colab_mcp/providers/gcp.py` (Implemented)
     *   **Type / Scope:** GCP Sandbox OAuth2 Token Helper
     *   **Implemented:** `build_jwt_assertion()` and `mint_token()` (fresh
         mint per call, no cache) signing RS256 JWT (`iss=client_email`,
@@ -1100,7 +1122,7 @@ once deployed behind `mcp-auth-proxy@colab-mcp`.
         `scope`, `sha256:<12hex>` fingerprint, `expires_at`, and `env` dict
         (`CLOUDSDK_AUTH_ACCESS_TOKEN_FILE=/content/.colab-broker/gcp-token`,
         `CLOUDSDK_CORE_PROJECT`).
-15. `src/colab_mcp/providers/github.py` (Implemented)
+17. `src/colab_mcp/providers/github.py` (Implemented)
     *   **Type / Scope:** GitHub App Installation Token Helper
     *   **Implemented:** `validate_permissions()`, `build_app_jwt()`,
         `build_setup_snippet()`, and
@@ -1116,7 +1138,7 @@ once deployed behind `mcp-auth-proxy@colab-mcp`.
         map HTTP `404` to `runtime_not_found`). Return raw token, effective
         scope, `sha256:<12hex>` fingerprint, `expires_at`, and `setup` snippet
         (`GH_TOKEN` + `git` credential helper).
-16. `src/colab_mcp/providers/bunny_s3.py` (Implemented)
+18. `src/colab_mcp/providers/bunny_s3.py` (Implemented)
     *   **Type / Scope:** Bunny Storage S3 SigV4 Signer & Lister
     *   **Implemented:** Endpoint
         `https://{region}-s3.storage.bunnycdn.com/{bucket}/{key}` with RFC 3986
@@ -1132,7 +1154,7 @@ once deployed behind `mcp-auth-proxy@colab-mcp`.
         `AccessDenied`/`SignatureDoesNotMatch` -> `policy_rejected`,
         `SlowDown` -> `quota_exceeded`, others -> `upstream_error` (with HTTP
         `429`/`504` status fallbacks on non-XML bodies).
-17. `src/colab_mcp/tools.py` (Implemented)
+19. `src/colab_mcp/tools.py` (Implemented)
     *   **Type / Scope:** Custom Tool Registry, Validation & Audit Summaries
     *   **Implemented:** Declarative `ToolSpec` tuples (`CUSTOM_TOOL_SPECS`,
         `CUSTOM_TOOLS`, `CUSTOM_TOOL_MAP`, `FAIL_CLOSED_TOOLS`,
@@ -1140,11 +1162,11 @@ once deployed behind `mcp-auth-proxy@colab-mcp`.
         `rate_bucket_for()`, `validate_tool_schema()` enforcing exact
         `inputSchema` objects with `additionalProperties: false` for all 5
         custom tools, provider prechecks, lazy 4-worker `token-inject`
-        `ThreadPoolExecutor` (`_TOKEN_INJECT_MAX_WORKERS = 4`, `atexit`
-        cleanup) and `_fetch_runtime_and_mint_token()` for concurrent runtime
-        lookup and token minting, custom tool handlers, and audit summary
-        builders.
-18. `src/colab_mcp/dispatch.py` (Implemented)
+        `ThreadPoolExecutor` (`_TOKEN_INJECT_MAX_WORKERS = 4`,
+        `close_token_inject_executor(wait=False)`, `atexit` cleanup) and
+        `_fetch_runtime_and_mint_token()` for concurrent runtime lookup and
+        token minting, custom tool handlers, and audit summary builders.
+20. `src/colab_mcp/dispatch.py` (Implemented)
     *   **Type / Scope:** JSON-RPC 2.0 Dispatcher & Two-Phase Audit Engine
     *   **Implemented:** `BrokerApp`, `RateLimiter` (`RATE_LIMITS`, combined
         `10/min` for `inject_*`), non-blocking `EXECUTE_CONCURRENCY = 2` and
@@ -1157,39 +1179,43 @@ once deployed behind `mcp-auth-proxy@colab-mcp`.
         audit writes (exempting `delete_runtime`, `delete_session`, and
         read-only tools from pre-flight fail-closed abort); `internal_error`
         fallback; and `stderr` fallback logging.
-19. `src/colab_mcp/server.py` (Implemented)
+21. `src/colab_mcp/server.py` (Implemented)
     *   **Type / Scope:** HTTP/1.1 Server Shell & Entrypoint
     *   **Implemented:** `resolve_address_family()` (IPv6 support),
         `BoundedThreadingHTTPServer` (`MAX_WORKERS = 8` daemon worker threads,
         `MAX_PENDING_REQUESTS = 16`, `SHUTDOWN_GRACE_S = 15.0`,
-        `server_close()` drain + `abort_active()` + `_join_workers(0.5)` +
-        `server.drained` tracking), `McpRequestHandler` (`Connection: close`,
-        `socket.settimeout(30)`, `MAX_POST_BODY_BYTES = 1024 * 1024` returning
-        HTTP `413`, chunked POST decoding via `ChunkedDecoder`, `405 Allow:
-        POST, DELETE`, `204`, `404`, SSE chunked streaming), `SIGINT`/`SIGTERM`
-        graceful shutdown in `main()` calling `close_provider_pool()` and
-        drained-guarded `app.audit.close()`, and compatibility re-exports.
-20. `tests/helpers.py` (Implemented)
+        `server_close()` drain + `abort_active()` +
+        `abort_provider_connections()` + `abort_contents_connections()` +
+        `_join_workers(0.5)` + `server.drained` tracking), `McpRequestHandler`
+        (`Connection: close`, `socket.settimeout(30)`,
+        `MAX_POST_BODY_BYTES = 1024 * 1024` returning HTTP `413`, chunked POST
+        decoding via `ChunkedDecoder`, `405 Allow: POST, DELETE`, `204`, `404`,
+        SSE chunked streaming), `SIGINT`/`SIGTERM` graceful shutdown in
+        `main()` calling `close_contents_pool()`, `close_provider_pool()`,
+        `close_token_inject_executor()`, and drained-guarded
+        `app.audit.close()`, and compatibility re-exports.
+22. `tests/helpers.py` (Implemented)
     *   **Type / Scope:** Shared Test Infrastructure
     *   **Implemented:** `FakeUpstreamServer` context manager binding
         `127.0.0.1` port `0` with `add_route()`, `add_raw_route()`,
         `add_json_route()`, default `Connection: close` (opt-in `keep_alive`),
         and clean teardown; `make_rsa_keypair_pem()` /
         `cached_rsa_keypair_pem()`; credential fixture builders.
-21. `tests/test_config.py`, `tests/test_http_transport.py`,
-    `tests/test_scrub_audit.py`, `tests/test_upstream_colab.py`,
+23. `tests/test_config.py`, `tests/test_http_transport.py`,
+    `tests/test_scrub_audit.py`, `tests/test_sse_relay.py`,
+    `tests/test_adc_auth.py`, `tests/test_upstream_colab.py`,
     `tests/test_contents_api.py`, `tests/test_providers.py`,
     `tests/test_tools.py`, `tests/test_server.py`, `tests/test_module_map.py`
     (Implemented)
     *   **Type / Scope:** Offline Unit Test Suite
-    *   **Implemented:** Config validation, HTTP transport & chunked decoder,
-        scrubbing & rotating audit cursor/pagination, upstream Colab ADC
-        refresh/pooling/SSE relay/truncation/ResourceWarning checks, Contents
-        API optimistic PUT/reuse, GCP/GitHub/Bunny S3 providers, concurrent
-        token injection in `tools.py`, HTTP server & JSON-RPC
-        dispatch/lanes/shutdown, and module-map/inventory/lint doc drift
-        checks.
-22. `lint.sh` (Implemented)
+    *   **Implemented:** Config validation, HTTP transport/connection pool &
+        chunked decoder, scrubbing & rotating audit cursor/pagination, SSE
+        relay & truncation, ADC OAuth2 token cache, upstream Colab pooling/
+        timeouts/ResourceWarning checks, Contents API optimistic PUT/pooling,
+        GCP/GitHub/Bunny S3 providers, concurrent token injection in
+        `tools.py`, HTTP server & JSON-RPC dispatch/lanes/shutdown, and
+        module-map/inventory/lint doc drift checks.
+24. `lint.sh` (Implemented)
     *   **Type / Scope:** Lint & Test Runner
     *   **Implemented:** Run `bash -n`, a strict 80-column `awk` check on
         `lint.sh` and Python files under `src` and `tests` with no exemptions,
@@ -1198,7 +1224,7 @@ once deployed behind `mcp-auth-proxy@colab-mcp`.
         and `python3 -W error::ResourceWarning -m unittest discover --pattern
         "test_*.py" --start-directory tests --verbose` (no custom
         `tests/run_tests.py`).
-23. `AGENTS.md`, `EGM.md`, `README.md` (Implemented)
+25. `AGENTS.md`, `EGM.md`, `README.md` (Implemented)
     *   **Type / Scope:** Blueprint & Operator Documentation
     *   **Implemented:** `AGENTS.md` (<=160 lines), `EGM.md` blueprint,
         and `README.md` covering runtime configuration, pre-injection token
