@@ -228,8 +228,8 @@ def _load_bunny_s3(path: str) -> BunnyS3Config | None:
     bucket = _req_str(data, "bucket", fname)
     if bucket in (".", "..") or _S3_BUCKET_BAD_RE.search(bucket) is not None:
         raise ConfigError(
-            f"{fname}: 'bucket' must not contain whitespace, '/', '?', '#', "
-            "or control characters"
+            f"{fname}: 'bucket' must not be '.' or '..' and must not contain "
+            "whitespace, '/', '?', '#', or control characters"
         )
     return BunnyS3Config(
         region=region,
