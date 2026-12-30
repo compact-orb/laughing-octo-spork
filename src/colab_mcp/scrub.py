@@ -39,11 +39,43 @@ _CI_REGEX_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
         r"\1[REDACTED]",
     ),
 )
+_CI_CUE_CHUNK_CHARS = 32768
+_CI_CUE_OVERLAP_CHARS = max(len(cue) for cue, _, _ in _CI_REGEX_RULES) - 1
 _AWS_QUERY_RE = re.compile(
     r"(X-Amz-Signature|X-Amz-Credential|"
     r"X-Amz-Security-Token|AWSAccessKeyId)=[^&\s\"']+"
 )
 _AWS_QUERY_REPL = r"\1=[REDACTED]"
+
+
+def _matching_ci_rules(
+    text: str,
+) -> list[tuple[re.Pattern[str], str]]:
+    """Return _CI_REGEX_RULES whose cues appear in text, in rule order."""
+    if len(text) <= _CI_CUE_CHUNK_CHARS:
+        folded = text.lower() if text.isascii() else text.casefold()
+        return [
+            (pattern, repl)
+            for cue, pattern, repl in _CI_REGEX_RULES
+            if cue in folded
+        ]
+    matched = [False] * len(_CI_REGEX_RULES)
+    remaining = len(_CI_REGEX_RULES)
+    window = _CI_CUE_CHUNK_CHARS + _CI_CUE_OVERLAP_CHARS
+    for pos in range(0, len(text), _CI_CUE_CHUNK_CHARS):
+        chunk = text[pos:pos + window]
+        folded = chunk.lower() if chunk.isascii() else chunk.casefold()
+        for idx, (cue, _, _) in enumerate(_CI_REGEX_RULES):
+            if not matched[idx] and cue in folded:
+                matched[idx] = True
+                remaining -= 1
+        if remaining == 0:
+            break
+    return [
+        (pattern, repl)
+        for idx, (_, pattern, repl) in enumerate(_CI_REGEX_RULES)
+        if matched[idx]
+    ]
 
 
 class SecretScrubber:
@@ -124,10 +156,8 @@ class SecretScrubber:
                     out = out.replace(secret, "[REDACTED]")
         for pattern, repl in _FAST_REGEX_RULES:
             out = pattern.sub(repl, out)
-        lowered = out.lower() if out.isascii() else out.casefold()
-        for cue, pattern, repl in _CI_REGEX_RULES:
-            if cue in lowered:
-                out = pattern.sub(repl, out)
+        for pattern, repl in _matching_ci_rules(out):
+            out = pattern.sub(repl, out)
         if "X-Amz-" in out or "AWSAccessKeyId=" in out:
             out = _AWS_QUERY_RE.sub(_AWS_QUERY_REPL, out)
         # Preserve original identity when unchanged; callers (e.g. sse.py)
