@@ -146,16 +146,18 @@ def _get_token_inject_executor() -> concurrent.futures.ThreadPoolExecutor:
         return _TOKEN_INJECT_EXECUTOR
 
 
-def _close_token_inject_executor() -> None:
+def close_token_inject_executor(wait: bool = False) -> None:
+    """Shut down the shared token-injection executor."""
     global _TOKEN_INJECT_EXECUTOR
     with _TOKEN_INJECT_LOCK:
         executor = _TOKEN_INJECT_EXECUTOR
         _TOKEN_INJECT_EXECUTOR = None
     if executor is not None:
-        executor.shutdown(wait=True)
+        executor.shutdown(wait=wait, cancel_futures=True)
 
 
-atexit.register(_close_token_inject_executor)
+_close_token_inject_executor = close_token_inject_executor
+atexit.register(close_token_inject_executor)
 
 
 def _fetch_runtime_and_mint_token(

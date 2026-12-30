@@ -1,0 +1,313 @@
+"""Unit tests for colab_mcp.adc_auth."""
+
+from __future__ import annotations
+
+import gc
+import http.server
+import json
+import sys
+import threading
+import time
+import unittest
+import warnings
+from typing import Any
+from unittest import mock
+
+from colab_mcp.adc_auth import MAX_TOKEN_RESPONSE_BYTES, AdcTokenCache
+from colab_mcp.config import BrokerError, ColabAdcConfig
+from colab_mcp.scrub import SecretScrubber
+from colab_mcp.upstream_colab import UpstreamColabClient
+from tests.helpers import FakeUpstreamServer
+
+
+def _adc() -> ColabAdcConfig:
+    return ColabAdcConfig(
+        client_id="cid",
+        client_secret="csec",
+        refresh_token="rtok",
+        quota_project_id="quota-p",
+    )
+
+
+class TestAdcAuth(unittest.TestCase):
+    def test_cas_invalidation_preserves_newer_token(self) -> None:
+        cache = AdcTokenCache(_adc(), SecretScrubber())
+        cache._access_token = "ya29.tok-2"
+        cache._expires_at = 5000.0
+        cache.invalidate_access_token("ya29.tok-1")
+        self.assertEqual(cache._access_token, "ya29.tok-2")
+        self.assertEqual(cache._expires_at, 5000.0)
+        cache.invalidate_access_token("ya29.tok-2")
+        self.assertEqual(cache._access_token, "")
+        self.assertEqual(cache._expires_at, 0.0)
+
+    def test_concurrent_refresh_coalescing_and_error_unblock(self) -> None:
+        refresh_calls = [0]
+        refresh_lock = threading.Lock()
+        release_refresh = threading.Event()
+        started_refresh = threading.Event()
+        scrubber = SecretScrubber()
+
+        with FakeUpstreamServer() as srv:
+            def _token(
+                req: http.server.BaseHTTPRequestHandler, _raw: bytes
+            ) -> None:
+                with refresh_lock:
+                    refresh_calls[0] += 1
+                    idx = refresh_calls[0]
+                started_refresh.set()
+                release_refresh.wait(timeout=3.0)
+                body = json.dumps(
+                    {"access_token": f"ya29.coal-{idx}", "expires_in": 3600}
+                ).encode("utf-8")
+                req.send_response(200)
+                req.send_header("Content-Type", "application/json")
+                req.send_header("Content-Length", str(len(body)))
+                req.end_headers()
+                req.wfile.write(body)
+
+            srv.add_route("POST", "/token", _token)
+            cache = AdcTokenCache(
+                _adc(),
+                scrubber,
+                token_url=f"{srv.url}/token",
+            )
+            results: list[str] = []
+            errors: list[Exception] = []
+
+            def _worker() -> None:
+                try:
+                    results.append(cache.get_access_token())
+                except Exception as exc:  # pragma: no cover
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=_worker) for _ in range(4)]
+            for t in threads:
+                t.start()
+            self.assertTrue(started_refresh.wait(timeout=2.0))
+            # _token_lock must not be held during network refresh.
+            acquired = cache._token_lock.acquire(timeout=1.0)
+            self.assertTrue(acquired)
+            cache._token_lock.release()
+            release_refresh.set()
+            for t in threads:
+                t.join(timeout=3.0)
+            self.assertEqual(errors, [])
+            self.assertEqual(refresh_calls[0], 1)
+            self.assertEqual(results, ["ya29.coal-1"] * 4)
+
+            # Leader refresh failure must share error across waiters (1 call),
+            # emit zero ResourceWarnings, and allow subsequent recovery.
+            cache.invalidate_access_token("ya29.coal-1")
+            fail_calls = [0]
+            fail_started = threading.Event()
+            fail_release = threading.Event()
+
+            def _fail_token(
+                req: http.server.BaseHTTPRequestHandler, _raw: bytes
+            ) -> None:
+                with refresh_lock:
+                    fail_calls[0] += 1
+                fail_started.set()
+                fail_release.wait(timeout=3.0)
+                body = b'{"error":"down"}'
+                req.send_response(500)
+                req.send_header("Content-Type", "application/json")
+                req.send_header("Content-Length", str(len(body)))
+                req.end_headers()
+                req.wfile.write(body)
+
+            srv.add_route("POST", "/token", _fail_token)
+            fail_errors: list[BrokerError] = []
+
+            def _fail_worker() -> None:
+                try:
+                    cache.get_access_token()
+                except BrokerError as exc:
+                    fail_errors.append(exc)
+
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", ResourceWarning)
+                fail_threads = [
+                    threading.Thread(target=_fail_worker) for _ in range(3)
+                ]
+                for t in fail_threads:
+                    t.start()
+                self.assertTrue(fail_started.wait(timeout=2.0))
+                # Give sibling threads time to join the in-flight refresh.
+                time.sleep(0.05)
+                fail_release.set()
+                for t in fail_threads:
+                    t.join(timeout=3.0)
+                    self.assertFalse(t.is_alive())
+            res_warnings = [
+                w for w in caught if issubclass(w.category, ResourceWarning)
+            ]
+            self.assertEqual(res_warnings, [])
+            self.assertEqual(fail_calls[0], 1)
+            self.assertEqual(len(fail_errors), 3)
+            self.assertTrue(
+                all(e.error_class == "auth_error" for e in fail_errors)
+            )
+            self.assertEqual(len({id(e) for e in fail_errors}), 3)
+
+            # Subsequent call starts a fresh refresh and recovers.
+            srv.add_json_route(
+                "POST",
+                "/token",
+                200,
+                {"access_token": "ya29.recovered", "expires_in": 3600},
+            )
+            self.assertEqual(cache.get_access_token(), "ya29.recovered")
+
+    def test_concurrent_token_500_emits_no_resource_warning(self) -> None:
+        scrubber = SecretScrubber()
+        unraisable: list[Any] = []
+        orig_hook = sys.unraisablehook
+
+        def _capture_unraisable(args: Any) -> None:
+            unraisable.append(args)
+
+        with FakeUpstreamServer() as srv:
+            srv.add_raw_route(
+                "POST", "/token", 500, b'{"error": "server_error"}'
+            )
+            cache = AdcTokenCache(
+                _adc(),
+                scrubber,
+                token_url=f"{srv.url}/token",
+            )
+            sys.unraisablehook = _capture_unraisable
+            try:
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always", ResourceWarning)
+                    errors: list[str] = []
+
+                    def _worker() -> None:
+                        try:
+                            cache.get_access_token()
+                        except BrokerError as exc:
+                            errors.append(exc.error_class)
+
+                    threads = [
+                        threading.Thread(target=_worker) for _ in range(8)
+                    ]
+                    for th in threads:
+                        th.start()
+                    for th in threads:
+                        th.join(timeout=5.0)
+                    gc.collect()
+
+                self.assertEqual(len(errors), 8)
+                self.assertTrue(all(e == "auth_error" for e in errors))
+                res_warns = [
+                    w for w in caught
+                    if issubclass(w.category, ResourceWarning)
+                ]
+                self.assertEqual(res_warns, [])
+                self.assertEqual(unraisable, [])
+            finally:
+                sys.unraisablehook = orig_hook
+
+    def test_oauth2_abort_post_close_bounded_read_and_expires_in(
+        self,
+    ) -> None:
+        scrubber = SecretScrubber()
+
+        # 1) abort_active() interrupts a hanging OAuth2 token refresh.
+        entered = threading.Event()
+        with FakeUpstreamServer() as srv:
+            def _hang_tok(
+                _req: http.server.BaseHTTPRequestHandler, _raw: bytes
+            ) -> None:
+                entered.set()
+                srv.shutdown_event.wait(timeout=5.0)
+
+            srv.add_route("POST", "/token", _hang_tok)
+            client = UpstreamColabClient(
+                _adc(),
+                scrubber,
+                mcp_url=f"{srv.url}/mcp",
+                token_url=f"{srv.url}/token",
+            )
+            err_box: list[BrokerError] = []
+
+            def _fetch() -> None:
+                try:
+                    client.get_access_token()
+                except BrokerError as exc:
+                    err_box.append(exc)
+
+            th = threading.Thread(target=_fetch)
+            th.start()
+            self.assertTrue(entered.wait(timeout=3.0))
+            client.abort_active()
+            th.join(timeout=3.0)
+            self.assertFalse(th.is_alive())
+            self.assertEqual(len(err_box), 1)
+            self.assertEqual(err_box[0].error_class, "auth_error")
+
+            # 2) Post-close _acquire_conn() and get_access_token() open zero
+            # sockets and raise BrokerError("server_shutdown", ...).
+            client.close()
+            with (
+                mock.patch(
+                    "colab_mcp.upstream_colab.open_connection"
+                ) as open_up,
+                mock.patch("colab_mcp.adc_auth.open_connection") as open_auth,
+            ):
+                with self.assertRaises(BrokerError) as acq_ctx:
+                    client._acquire_conn()
+                self.assertEqual(
+                    acq_ctx.exception.error_class, "server_shutdown"
+                )
+                with self.assertRaises(BrokerError) as tok_ctx:
+                    client.get_access_token()
+                self.assertEqual(
+                    tok_ctx.exception.error_class, "server_shutdown"
+                )
+                open_up.assert_not_called()
+                open_auth.assert_not_called()
+
+        # 3) Oversized ADC token response (> MAX_TOKEN_RESPONSE_BYTES), bad
+        # JSON, and invalid expires_in (0, -60, 86401) raise auth_error.
+        with FakeUpstreamServer() as srv:
+            big = b'{"access_token":"' + (b"a" * MAX_TOKEN_RESPONSE_BYTES)
+            big += b'"}'
+            srv.add_raw_route("POST", "/token", 200, big)
+            cache2 = AdcTokenCache(
+                _adc(),
+                scrubber,
+                token_url=f"{srv.url}/token",
+            )
+            with self.assertRaises(BrokerError) as big_ctx:
+                cache2.get_access_token()
+            self.assertEqual(big_ctx.exception.error_class, "auth_error")
+            self.assertIn(
+                str(MAX_TOKEN_RESPONSE_BYTES), big_ctx.exception.message
+            )
+
+            for bad_tok in (
+                b"\xff\xfe",
+                b"[]",
+                b'{"access_token": "ya29.x", "expires_in": true}',
+                b'{"access_token": "ya29.x", "expires_in": "bad"}',
+            ):
+                srv.add_raw_route("POST", "/token", 200, bad_tok)
+                with self.assertRaises(BrokerError) as bad_ctx:
+                    cache2.get_access_token()
+                self.assertEqual(bad_ctx.exception.error_class, "auth_error")
+
+            for bad_exp in (0, -60, 86401):
+                srv.add_json_route(
+                    "POST",
+                    "/token",
+                    200,
+                    {"access_token": "ya29.badexp", "expires_in": bad_exp},
+                )
+                with self.assertRaises(BrokerError) as exp_ctx:
+                    cache2.get_access_token()
+                self.assertEqual(
+                    exp_ctx.exception.error_class, "auth_error"
+                )
+                self.assertIn("expires_in", exp_ctx.exception.message)

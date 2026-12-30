@@ -4,16 +4,12 @@ from __future__ import annotations
 
 import atexit
 import base64
-import collections
 import functools
 import hashlib
 import http.client
 import json
 import socket
-import threading
-import time
-import urllib.parse
-from typing import Any, Callable, Mapping
+from typing import Any, Mapping
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
@@ -21,10 +17,18 @@ from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
 from ..config import BrokerError
 from ..http_transport import (
+    IDLE_CONNECTION_TTL_S,
+    MAX_IDLE_HOSTS,
+    MAX_IDLE_PER_HOST,
+    STALE_SOCKET_ERRORS,
+    HttpConnectionPool,
     classify_http_status,
+    close_quietly,
     connect_with_read_timeout,
+    is_reusable_response,
     map_http_error,
     open_connection,
+    parse_pool_target,
     read_bounded,
     scrub_error_body,
     scrub_transport_error,
@@ -34,18 +38,9 @@ from ..scrub import SecretScrubber
 CONNECT_TIMEOUT_S = 15
 READ_TIMEOUT_S = 30
 MAX_PROVIDER_RESPONSE_BYTES = 1024 * 1024
-MAX_IDLE_PER_HOST = 4
-MAX_IDLE_HOSTS = 16
-IDLE_CONNECTION_TTL_S = 60.0
 
 _IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
-_STALE_SOCKET_ERRORS = (
-    http.client.RemoteDisconnected,
-    http.client.BadStatusLine,
-    BrokenPipeError,
-    ConnectionResetError,
-)
-_HostKey = tuple[str, str, int]
+_HostConnectionPool = HttpConnectionPool
 
 
 def b64url(raw: bytes) -> str:
@@ -118,134 +113,20 @@ def token_fingerprint(token: str) -> str:
     return f"sha256:{digest}"
 
 
-def _close_quietly(conn: http.client.HTTPConnection) -> None:
-    try:
-        conn.close()
-    except OSError:
-        pass
+_PROVIDER_POOL = HttpConnectionPool()
 
 
-def _parse_pool_target(url: str) -> tuple[_HostKey | None, str]:
-    parsed = urllib.parse.urlparse(url)
-    scheme = parsed.scheme.lower()
-    host = (parsed.hostname or "").lower()
-    path = parsed.path or "/"
-    if parsed.query:
-        path = f"{path}?{parsed.query}"
-    if scheme in ("http", "https") and host:
-        port = parsed.port or (443 if scheme == "https" else 80)
-        return (scheme, host, port), path
-    return None, path
-
-
-class _HostConnectionPool:
-    """Thread-safe per-host idle HTTP/1.1 connection pool."""
-
-    def __init__(
-        self,
-        *,
-        max_per_host: int = MAX_IDLE_PER_HOST,
-        max_hosts: int = MAX_IDLE_HOSTS,
-        idle_ttl_s: float = IDLE_CONNECTION_TTL_S,
-        clock: Callable[[], float] = time.monotonic,
-    ) -> None:
-        self._max_per_host = max_per_host
-        self._max_hosts = max_hosts
-        self._idle_ttl_s = idle_ttl_s
-        self._clock = clock
-        self._lock = threading.Lock()
-        self._hosts: collections.OrderedDict[
-            _HostKey,
-            collections.deque[tuple[http.client.HTTPConnection, float]],
-        ] = collections.OrderedDict()
-
-    def acquire(self, key: _HostKey) -> http.client.HTTPConnection | None:
-        """Pop the newest non-expired idle socket for key (LIFO)."""
-        now = self._clock()
-        expired: list[http.client.HTTPConnection] = []
-        conn: http.client.HTTPConnection | None = None
-        with self._lock:
-            dq = self._hosts.get(key)
-            if dq is not None:
-                while dq:
-                    cand, idle_since = dq.pop()
-                    if now - idle_since >= self._idle_ttl_s:
-                        expired.append(cand)
-                        continue
-                    conn = cand
-                    break
-                if not dq:
-                    del self._hosts[key]
-                else:
-                    self._hosts.move_to_end(key)
-        for old in expired:
-            _close_quietly(old)
-        return conn
-
-    def release(
-        self,
-        key: _HostKey,
-        conn: http.client.HTTPConnection,
-        reusable: bool,
-    ) -> None:
-        """Return a reusable socket to the pool or close it immediately."""
-        if not reusable:
-            _close_quietly(conn)
-            return
-        now = self._clock()
-        to_close: list[http.client.HTTPConnection] = []
-        with self._lock:
-            dq = self._hosts.get(key)
-            if dq is None:
-                dq = collections.deque()
-                self._hosts[key] = dq
-            while dq and now - dq[0][1] >= self._idle_ttl_s:
-                to_close.append(dq.popleft()[0])
-            while len(dq) >= self._max_per_host:
-                to_close.append(dq.popleft()[0])
-            dq.append((conn, now))
-            self._hosts.move_to_end(key)
-            while len(self._hosts) > self._max_hosts:
-                _, evicted = self._hosts.popitem(last=False)
-                to_close.extend(c for c, _ in evicted)
-        for old in to_close:
-            _close_quietly(old)
-
-    def close(self) -> None:
-        """Close and discard all idle pooled connections."""
-        with self._lock:
-            conns = [
-                conn
-                for dq in self._hosts.values()
-                for conn, _ in dq
-            ]
-            self._hosts.clear()
-        for conn in conns:
-            _close_quietly(conn)
-
-
-_PROVIDER_POOL = _HostConnectionPool()
+def abort_provider_connections() -> None:
+    """Abort all active provider HTTP connections to unblock shutdown."""
+    _PROVIDER_POOL.abort_active()
 
 
 def close_provider_pool() -> None:
-    """Close all idle sockets in the shared provider connection pool."""
+    """Close idle and abort active sockets in the provider connection pool."""
     _PROVIDER_POOL.close()
 
 
 atexit.register(close_provider_pool)
-
-
-def _is_reusable_provider_resp(
-    conn: http.client.HTTPConnection,
-    resp: http.client.HTTPResponse,
-) -> bool:
-    raw_conn_hdr = resp.getheader("Connection")
-    conn_hdr = raw_conn_hdr.lower() if isinstance(raw_conn_hdr, str) else ""
-    return (
-        not bool(resp.will_close)
-        and "close" not in conn_hdr
-        and conn.sock is not None
-    )
 
 
 def http_request(
@@ -262,7 +143,8 @@ def http_request(
     max_response_bytes: int = MAX_PROVIDER_RESPONSE_BYTES,
 ) -> tuple[int, bytes]:
     """Send an HTTP/HTTPS request with pooling, timeouts, and scrubbing."""
-    pool_key, path = _parse_pool_target(url)
+    pool_key, path = parse_pool_target(url)
+    abort_gen = _PROVIDER_POOL.abort_generation
     for attempt in range(2):
         conn = (
             _PROVIDER_POOL.acquire(pool_key)
@@ -274,6 +156,7 @@ def http_request(
             conn, path = open_connection(
                 url, connect_timeout_s, scheme_error_class=scheme_error_class
             )
+            _PROVIDER_POOL.register_active(conn)
         reusable = False
         wrote_request = False
         resp: http.client.HTTPResponse | None = None
@@ -288,17 +171,17 @@ def http_request(
             resp = conn.getresponse()
             data = read_bounded(resp, max_response_bytes, error_prefix)
             reusable = (
-                pool_key is not None
-                and _is_reusable_provider_resp(conn, resp)
+                pool_key is not None and is_reusable_response(conn, resp)
             )
             return resp.status, data
-        except (*_STALE_SOCKET_ERRORS, OSError) as exc:
+        except (*STALE_SOCKET_ERRORS, OSError) as exc:
             # Retry a stale pooled socket once only before the request is
             # written or for idempotent methods (avoiding double submits),
-            # and never on timeouts (avoiding timeout amplification).
+            # never on timeouts, and never after shutdown abort.
             can_retry = (
                 reused
                 and attempt == 0
+                and not _PROVIDER_POOL.was_aborted(abort_gen)
                 and not isinstance(exc, (socket.timeout, TimeoutError))
                 and (
                     not wrote_request
@@ -320,10 +203,12 @@ def http_request(
                     resp.close()
                 except OSError:
                     pass
-            if reusable and pool_key is not None:
-                _PROVIDER_POOL.release(pool_key, conn, True)
+            can_pool = reusable and not _PROVIDER_POOL.was_aborted(abort_gen)
+            if pool_key is not None:
+                _PROVIDER_POOL.release(pool_key, conn, can_pool)
             else:
-                _close_quietly(conn)
+                _PROVIDER_POOL.discard_active(conn)
+                close_quietly(conn)
     raise BrokerError("upstream_error", f"{error_prefix} request failed")
 
 
@@ -372,6 +257,7 @@ __all__ = [
     "MAX_IDLE_PER_HOST",
     "MAX_PROVIDER_RESPONSE_BYTES",
     "READ_TIMEOUT_S",
+    "abort_provider_connections",
     "b64url",
     "check_http_error",
     "classify_http_status",

@@ -8,6 +8,8 @@ import http.client
 import http.server
 import json
 import socket
+import threading
+import time
 import unittest
 import urllib.parse
 from typing import Any, cast
@@ -865,3 +867,86 @@ class TestProviders(unittest.TestCase):
             )
             self.assertEqual(s3_err.error_class, "upstream_error")
             self.assertEqual(s3_err.message, f"S3 HTTP {status}")
+
+    def test_provider_pool_liveness_probe_recovers_post_after_peer_fin(
+        self,
+    ) -> None:
+        call_num = [0]
+        with FakeUpstreamServer(keep_alive=True) as srv:
+            def _post_route(
+                req: http.server.BaseHTTPRequestHandler, _raw: bytes
+            ) -> None:
+                call_num[0] += 1
+                body = b'{"ok": true}'
+                req.send_response(200)
+                req.send_header("Content-Type", "application/json")
+                req.send_header("Content-Length", str(len(body)))
+                req.end_headers()
+                req.wfile.write(body)
+                if call_num[0] == 1:
+                    # Drop the TCP connection after replying (peer FIN)
+                    # without sending Connection: close so client pools it.
+                    req.close_connection = True
+
+            srv.add_route("POST", "/mint", _post_route)
+            st1, b1 = _common.http_request(
+                "POST",
+                f"{srv.url}/mint",
+                headers={},
+                body=b"{}",
+                scrubber=self.scrubber,
+            )
+            self.assertEqual((st1, b1), (200, b'{"ok": true}'))
+            # Wait briefly for the server's FIN to arrive on loopback.
+            time.sleep(0.05)
+            # Second POST probes liveness, discards dead socket, and succeeds.
+            st2, b2 = _common.http_request(
+                "POST",
+                f"{srv.url}/mint",
+                headers={},
+                body=b"{}",
+                scrubber=self.scrubber,
+            )
+            self.assertEqual((st2, b2), (200, b'{"ok": true}'))
+            self.assertEqual(call_num[0], 2)
+
+    def test_abort_provider_connections_unblocks_stalled_request(self) -> None:
+        entered = threading.Event()
+        calls = [0]
+        with FakeUpstreamServer(keep_alive=True) as srv:
+            def _hang(
+                _req: http.server.BaseHTTPRequestHandler, _raw: bytes
+            ) -> None:
+                calls[0] += 1
+                entered.set()
+                srv.shutdown_event.wait(timeout=10.0)
+
+            srv.add_route("GET", "/stall", _hang)
+            errs: list[BrokerError] = []
+
+            def _worker() -> None:
+                try:
+                    _common.http_request(
+                        "GET",
+                        f"{srv.url}/stall",
+                        headers={},
+                        scrubber=self.scrubber,
+                    )
+                except BrokerError as exc:
+                    errs.append(exc)
+
+            th = threading.Thread(target=_worker)
+            th.start()
+            try:
+                self.assertTrue(entered.wait(timeout=3.0))
+                t0 = time.monotonic()
+                _common.abort_provider_connections()
+                th.join(timeout=3.0)
+                self.assertFalse(th.is_alive())
+                self.assertLess(time.monotonic() - t0, 2.0)
+            finally:
+                srv.shutdown_event.set()
+                th.join(timeout=3.0)
+        self.assertEqual(calls[0], 1)
+        self.assertEqual(len(errs), 1)
+        self.assertEqual(errs[0].error_class, "upstream_error")

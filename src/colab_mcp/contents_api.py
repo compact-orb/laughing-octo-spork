@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
+import atexit
 import http.client
 import json
 import socket
 import urllib.parse
 
 from .http_transport import (
+    STALE_SOCKET_ERRORS,
+    HostKey,
+    HttpConnectionPool,
+    close_quietly,
     connect_with_read_timeout,
+    is_reusable_response,
     map_http_error,
     open_host_connection,
+    parse_pool_target,
     scrub_transport_error,
 )
 from .scrub import SecretScrubber
@@ -24,6 +31,21 @@ CONNECT_TIMEOUT_S = 30
 READ_TIMEOUT_S = 60
 MAX_RESPONSE_DRAIN_BYTES = 65536
 
+_CONTENTS_POOL = HttpConnectionPool()
+
+
+def abort_contents_connections() -> None:
+    """Abort all active Contents API sockets to unblock shutdown."""
+    _CONTENTS_POOL.abort_active()
+
+
+def close_contents_pool() -> None:
+    """Close idle and abort active sockets in the Contents API pool."""
+    _CONTENTS_POOL.close()
+
+
+atexit.register(close_contents_pool)
+
 
 def _encode_target(prefix: str, rel_path: str) -> str:
     encoded_path = "/".join(
@@ -31,6 +53,18 @@ def _encode_target(prefix: str, rel_path: str) -> str:
         for seg in rel_path.lstrip("/").split("/")
     )
     return f"{prefix}/api/contents/{encoded_path}"
+
+
+def _release_conn(
+    pool_key: HostKey | None,
+    conn: http.client.HTTPConnection,
+    reusable: bool,
+) -> None:
+    if pool_key is not None:
+        _CONTENTS_POOL.release(pool_key, conn, reusable)
+    else:
+        _CONTENTS_POOL.discard_active(conn)
+        close_quietly(conn)
 
 
 def _open_connected(
@@ -43,12 +77,26 @@ def _open_connected(
         CONNECT_TIMEOUT_S,
         scheme_label="runtime scheme",
     )
+    _CONTENTS_POOL.register_active(conn)
     try:
         connect_with_read_timeout(conn, READ_TIMEOUT_S)
     except Exception:
-        conn.close()
+        _CONTENTS_POOL.discard_active(conn)
+        close_quietly(conn)
         raise
     return conn
+
+
+def _acquire_conn(
+    parsed: urllib.parse.ParseResult,
+    pool_key: HostKey | None,
+) -> tuple[http.client.HTTPConnection, bool]:
+    conn = _CONTENTS_POOL.acquire(pool_key) if pool_key is not None else None
+    if conn is not None:
+        if conn.sock is not None:
+            conn.sock.settimeout(READ_TIMEOUT_S)
+        return conn, True
+    return _open_connected(parsed), False
 
 
 def _send_put(
@@ -68,28 +116,36 @@ def _send_put(
         },
     )
     resp = conn.getresponse()
-    drained = resp.read(MAX_RESPONSE_DRAIN_BYTES + 1)
-    reusable = (
-        not resp.will_close and len(drained) <= MAX_RESPONSE_DRAIN_BYTES
-    )
-    return resp.status, reusable
+    try:
+        drained = resp.read(MAX_RESPONSE_DRAIN_BYTES + 1)
+        reusable = (
+            len(drained) <= MAX_RESPONSE_DRAIN_BYTES
+            and is_reusable_response(conn, resp)
+        )
+        return resp.status, reusable
+    finally:
+        try:
+            resp.close()
+        except OSError:
+            pass
 
 
 def _reconnect_and_put(
     conn: http.client.HTTPConnection,
     parsed: urllib.parse.ParseResult,
+    pool_key: HostKey | None,
     target: str,
     proxy_token: str,
     payload: dict[str, str],
 ) -> tuple[http.client.HTTPConnection, int, bool]:
-    conn.close()
+    _release_conn(pool_key, conn, False)
     new_conn = _open_connected(parsed)
     try:
         status, next_reusable = _send_put(
             new_conn, target, proxy_token, payload
         )
     except Exception:
-        new_conn.close()
+        _release_conn(pool_key, new_conn, False)
         raise
     return new_conn, status, next_reusable
 
@@ -98,21 +154,27 @@ def _put_on_conn(
     conn: http.client.HTTPConnection,
     reusable: bool,
     parsed: urllib.parse.ParseResult,
+    pool_key: HostKey | None,
     target: str,
     proxy_token: str,
     payload: dict[str, str],
+    abort_gen: int,
 ) -> tuple[http.client.HTTPConnection, int, bool]:
     if not reusable:
-        return _reconnect_and_put(conn, parsed, target, proxy_token, payload)
+        if _CONTENTS_POOL.was_aborted(abort_gen):
+            raise ConnectionAbortedError("Contents API connection aborted")
+        return _reconnect_and_put(
+            conn, parsed, pool_key, target, proxy_token, payload
+        )
     try:
         status, next_reusable = _send_put(conn, target, proxy_token, payload)
         return conn, status, next_reusable
-    except (
-        http.client.RemoteDisconnected,
-        ConnectionResetError,
-        BrokenPipeError,
-    ):
-        return _reconnect_and_put(conn, parsed, target, proxy_token, payload)
+    except STALE_SOCKET_ERRORS:
+        if _CONTENTS_POOL.was_aborted(abort_gen):
+            raise
+        return _reconnect_and_put(
+            conn, parsed, pool_key, target, proxy_token, payload
+        )
 
 
 def _put_json(
@@ -125,17 +187,21 @@ def _put_json(
     scrubber.register_secret(proxy_token)
     parsed = urllib.parse.urlparse(base_url)
     target = _encode_target(parsed.path.rstrip("/"), rel_path)
+    pool_key, _ = parse_pool_target(base_url)
+    abort_gen = _CONTENTS_POOL.abort_generation
 
-    conn = open_host_connection(
-        parsed.scheme,
-        parsed.hostname or "",
-        parsed.port,
-        CONNECT_TIMEOUT_S,
-        scheme_label="runtime scheme",
-    )
+    conn: http.client.HTTPConnection | None = None
+    reusable = False
     try:
-        connect_with_read_timeout(conn, READ_TIMEOUT_S)
-        status, _ = _send_put(conn, target, proxy_token, payload)
+        conn, reused = _acquire_conn(parsed, pool_key)
+        try:
+            status, reusable = _send_put(conn, target, proxy_token, payload)
+        except STALE_SOCKET_ERRORS:
+            if not reused or _CONTENTS_POOL.was_aborted(abort_gen):
+                raise
+            conn, status, reusable = _reconnect_and_put(
+                conn, parsed, pool_key, target, proxy_token, payload
+            )
         return status
     except (
         socket.timeout,
@@ -147,7 +213,9 @@ def _put_json(
             exc, scrubber, "Contents API "
         ) from exc
     finally:
-        conn.close()
+        if conn is not None:
+            can_pool = reusable and not _CONTENTS_POOL.was_aborted(abort_gen)
+            _release_conn(pool_key, conn, can_pool)
 
 
 def _check_status(status: int, ok_statuses: tuple[int, ...], op: str) -> None:
@@ -222,7 +290,7 @@ def ensure_dir_and_put_file(
 ) -> bool:
     """Optimistically PUT file, falling back to mkdir+PUT on HTTP 404.
 
-    Reuses a single keep-alive connection when possible and returns
+    Reuses pooled keep-alive connections when possible and returns
     mode_verified (False while SUPPORTS_POSIX_MODE is False).
     """
     scrubber.register_secret(proxy_token)
@@ -233,31 +301,49 @@ def ensure_dir_and_put_file(
     dir_target = _encode_target(prefix, dir_path)
     file_payload = {"type": "file", "format": "text", "content": content}
     dir_payload = {"type": "directory"}
+    pool_key, _ = parse_pool_target(base_url)
+    abort_gen = _CONTENTS_POOL.abort_generation
 
-    conn = open_host_connection(
-        parsed.scheme,
-        parsed.hostname or "",
-        parsed.port,
-        CONNECT_TIMEOUT_S,
-        scheme_label="runtime scheme",
-    )
+    conn: http.client.HTTPConnection | None = None
+    reusable = False
     try:
-        connect_with_read_timeout(conn, READ_TIMEOUT_S)
-        status, reusable = _send_put(
-            conn, file_target, proxy_token, file_payload
-        )
+        conn, reused = _acquire_conn(parsed, pool_key)
+        try:
+            status, reusable = _send_put(
+                conn, file_target, proxy_token, file_payload
+            )
+        except STALE_SOCKET_ERRORS:
+            if not reused or _CONTENTS_POOL.was_aborted(abort_gen):
+                raise
+            conn, status, reusable = _reconnect_and_put(
+                conn, parsed, pool_key, file_target, proxy_token, file_payload
+            )
         if status in (200, 201):
             return SUPPORTS_POSIX_MODE
         if status != 404:
             _check_status(status, (200, 201), "put")
 
         conn, dir_status, reusable = _put_on_conn(
-            conn, reusable, parsed, dir_target, proxy_token, dir_payload
+            conn,
+            reusable,
+            parsed,
+            pool_key,
+            dir_target,
+            proxy_token,
+            dir_payload,
+            abort_gen,
         )
         _check_status(dir_status, (200, 201, 409), "mkdir")
 
-        conn, retry_status, _ = _put_on_conn(
-            conn, reusable, parsed, file_target, proxy_token, file_payload
+        conn, retry_status, reusable = _put_on_conn(
+            conn,
+            reusable,
+            parsed,
+            pool_key,
+            file_target,
+            proxy_token,
+            file_payload,
+            abort_gen,
         )
         _check_status(retry_status, (200, 201), "put")
         return SUPPORTS_POSIX_MODE
@@ -271,4 +357,6 @@ def ensure_dir_and_put_file(
             exc, scrubber, "Contents API "
         ) from exc
     finally:
-        conn.close()
+        if conn is not None:
+            can_pool = reusable and not _CONTENTS_POOL.was_aborted(abort_gen)
+            _release_conn(pool_key, conn, can_pool)

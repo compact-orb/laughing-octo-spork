@@ -269,3 +269,28 @@ class TestConcurrentTokenInjection(unittest.TestCase):
             th.join(timeout=5.0)
         self.assertEqual(errors, [])
         self.assertLess(peak_threads[0], 32)
+
+    def test_close_token_inject_executor_non_blocking_with_stalled_worker(
+        self,
+    ) -> None:
+        from colab_mcp import tools as tools_mod
+
+        started = threading.Event()
+        release = threading.Event()
+        executor = tools_mod._get_token_inject_executor()
+
+        def _blocked() -> None:
+            started.set()
+            release.wait(timeout=5.0)
+
+        fut = executor.submit(_blocked)
+        try:
+            self.assertTrue(started.wait(timeout=2.0))
+            t0 = time.monotonic()
+            tools_mod.close_token_inject_executor(wait=False)
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 0.5)
+            self.assertIsNone(tools_mod._TOKEN_INJECT_EXECUTOR)
+        finally:
+            release.set()
+            fut.result(timeout=5.0)

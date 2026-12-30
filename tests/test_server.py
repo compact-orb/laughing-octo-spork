@@ -29,7 +29,7 @@ from colab_mcp.config import (
     GcpSaConfig,
     GitHubAppConfig,
 )
-from colab_mcp.providers import github
+from colab_mcp.providers import bunny_s3, github
 from colab_mcp.scrub import SecretScrubber
 from colab_mcp.server import (
     CUSTOM_TOOLS,
@@ -1442,13 +1442,21 @@ class TestServer(unittest.TestCase):
                 return_value=fake_srv,
             ),
             mock.patch("colab_mcp.server.close_provider_pool") as pool_close,
+            mock.patch(
+                "colab_mcp.server.close_contents_pool"
+            ) as contents_close,
+            mock.patch(
+                "colab_mcp.server.close_token_inject_executor"
+            ) as exec_close,
             mock.patch("signal.signal"),
         ):
             rc = main()
         self.assertEqual(rc, 0)
         fake_srv.server_close.assert_called_once()
         fake_app.upstream.close.assert_called_once()
+        contents_close.assert_called_once()
         pool_close.assert_called_once()
+        exec_close.assert_called_once()
         fake_app.audit.close.assert_not_called()
 
     def test_subprocess_sigterm_exits_promptly_with_hanging_non_sse_call(
@@ -1824,23 +1832,27 @@ class TestServer(unittest.TestCase):
                 finally:
                     req_done.set()
 
+            stderr_buf = io.StringIO()
             client_th = threading.Thread(target=_call)
-            client_th.start()
-            try:
-                self.assertTrue(entered.wait(timeout=3.0))
-                t0 = time.monotonic()
-                srv.shutdown()
-                srv.server_close()
-                elapsed = time.monotonic() - t0
-                self.assertLess(elapsed, 2.0)
-                self.assertTrue(srv.drained)
-                self.assertTrue(req_done.wait(timeout=2.0))
-            finally:
-                srv.server_close()
-                upstream.close()
-                th.join(timeout=5)
-                client_th.join(timeout=5)
-                app.audit.close()
+            with contextlib.redirect_stderr(stderr_buf):
+                client_th.start()
+                try:
+                    self.assertTrue(entered.wait(timeout=3.0))
+                    t0 = time.monotonic()
+                    srv.shutdown()
+                    srv.server_close()
+                    elapsed = time.monotonic() - t0
+                    self.assertLess(elapsed, 2.0)
+                    self.assertTrue(srv.drained)
+                    self.assertTrue(req_done.wait(timeout=2.0))
+                finally:
+                    srv.server_close()
+                    upstream.close()
+                    th.join(timeout=5)
+                    client_th.join(timeout=5)
+                    app.audit.close()
+            self.assertNotIn("BrokenPipeError", stderr_buf.getvalue())
+            self.assertNotIn("Traceback", stderr_buf.getvalue())
 
     def test_post_content_length_ascii_validation(self) -> None:
         cfg = _cfg(self._tmp.name)
@@ -2118,3 +2130,184 @@ class TestServer(unittest.TestCase):
                 sock.close()
             time.sleep(0.05)
         self.assertEqual(stderr_buf.getvalue(), "")
+
+    def test_abort_request_socket_and_handle_error_semantics(self) -> None:
+        cfg = _cfg(self._tmp.name)
+        app = BrokerApp(cfg)
+        srv = BoundedThreadingHTTPServer(
+            ("127.0.0.1", 0), McpRequestHandler, app
+        )
+        try:
+            fake_sock = mock.MagicMock(spec=socket.socket)
+            srv._abort_request_socket(fake_sock)
+            fake_sock.shutdown.assert_called_once_with(socket.SHUT_RDWR)
+            fake_sock.close.assert_not_called()
+
+            # Suppress client-disconnect errors during shutdown.
+            srv._closing = True
+            stderr_buf = io.StringIO()
+            with contextlib.redirect_stderr(stderr_buf):
+                try:
+                    raise BrokenPipeError("client gone")
+                except BrokenPipeError:
+                    srv.handle_error(fake_sock, ("127.0.0.1", 12345))
+            self.assertEqual(stderr_buf.getvalue(), "")
+
+            # Unexpected errors are still logged during shutdown.
+            stderr_buf2 = io.StringIO()
+            with contextlib.redirect_stderr(stderr_buf2):
+                try:
+                    raise RuntimeError("unexpected failure")
+                except RuntimeError:
+                    srv.handle_error(fake_sock, ("127.0.0.1", 12345))
+            self.assertIn("unexpected failure", stderr_buf2.getvalue())
+        finally:
+            srv.server_close()
+            app.upstream.close()
+            app.audit.close()
+
+    def test_shutdown_aborts_stalled_provider_and_contents_and_drains(
+        self,
+    ) -> None:
+        # Case A: stalled provider call (s3_list) aborts and drains cleanly.
+        entered_s3 = threading.Event()
+        with FakeUpstreamServer(keep_alive=True) as s3_srv:
+            def _hang_s3(
+                _req: http.server.BaseHTTPRequestHandler, _raw: bytes
+            ) -> None:
+                entered_s3.set()
+                s3_srv.shutdown_event.wait(timeout=10.0)
+
+            s3_srv.add_route("GET", "/bkt", _hang_s3)
+            sc = SecretScrubber()
+            cfg = _cfg(self._tmp.name, with_bunny=True)
+            app = BrokerApp(
+                cfg,
+                scrubber=sc,
+                providers=ProviderAdapters(
+                    s3_list_objects=lambda c, s, **kw: bunny_s3.list_objects(
+                        c, s, **{**kw, "endpoint_override": s3_srv.url}
+                    ),
+                ),
+            )
+            srv, th, port = self._start_server(app, shutdown_grace_s=0.15)
+            req_done = threading.Event()
+
+            def _call_s3() -> None:
+                try:
+                    _http_req(
+                        port,
+                        "POST",
+                        "/mcp",
+                        json.dumps(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": 201,
+                                "method": "tools/call",
+                                "params": {
+                                    "name": "s3_list",
+                                    "arguments": {},
+                                },
+                            }
+                        ).encode("utf-8"),
+                    )
+                except (OSError, http.client.HTTPException):
+                    pass
+                finally:
+                    req_done.set()
+
+            c_th = threading.Thread(target=_call_s3)
+            c_th.start()
+            try:
+                self.assertTrue(entered_s3.wait(timeout=3.0))
+                t0 = time.monotonic()
+                srv.shutdown()
+                srv.server_close()
+                self.assertLess(time.monotonic() - t0, 2.0)
+                self.assertTrue(srv.drained)
+                self.assertTrue(req_done.wait(timeout=2.0))
+            finally:
+                s3_srv.shutdown_event.set()
+                srv.server_close()
+                app.upstream.close()
+                th.join(timeout=5)
+                c_th.join(timeout=5)
+                app.audit.close()
+
+        # Case B: stalled Contents API PUT aborts and drains cleanly.
+        entered_put = threading.Event()
+        with FakeUpstreamServer(keep_alive=True) as rt_srv:
+            def _hang_put(
+                _req: http.server.BaseHTTPRequestHandler, _raw: bytes
+            ) -> None:
+                entered_put.set()
+                rt_srv.shutdown_event.wait(timeout=10.0)
+
+            rt_srv.add_route(
+                "PUT", "/api/contents/content/.colab-broker/gcp-token",
+                _hang_put,
+            )
+            sc2 = SecretScrubber()
+            cfg2 = _cfg(self._tmp.name, with_gcp=True)
+            fake_up = mock.MagicMock()
+            fake_up.get_runtime_connection_info.return_value = (
+                rt_srv.url,
+                "ptok-shutdown",
+            )
+            app2 = BrokerApp(
+                cfg2,
+                scrubber=sc2,
+                upstream=fake_up,
+                providers=ProviderAdapters(
+                    mint_gcp_token=lambda *_a, **_kw: {
+                        "token": "ya29.shutdown-test",
+                        "project_id": "sandbox-1",
+                        "scope": "compute",
+                        "token_fingerprint": "sha256:000000000000",
+                        "expires_at": "2026-12-29T12:00:00Z",
+                        "env": {},
+                    },
+                ),
+            )
+            srv2, th2, port2 = self._start_server(app2, shutdown_grace_s=0.15)
+            req_done2 = threading.Event()
+
+            def _call_inject() -> None:
+                try:
+                    _http_req(
+                        port2,
+                        "POST",
+                        "/mcp",
+                        json.dumps(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": 202,
+                                "method": "tools/call",
+                                "params": {
+                                    "name": "inject_gcp_token",
+                                    "arguments": {"runtime_id": "runtimes/r1"},
+                                },
+                            }
+                        ).encode("utf-8"),
+                    )
+                except (OSError, http.client.HTTPException):
+                    pass
+                finally:
+                    req_done2.set()
+
+            c_th2 = threading.Thread(target=_call_inject)
+            c_th2.start()
+            try:
+                self.assertTrue(entered_put.wait(timeout=3.0))
+                t0 = time.monotonic()
+                srv2.shutdown()
+                srv2.server_close()
+                self.assertLess(time.monotonic() - t0, 2.0)
+                self.assertTrue(srv2.drained)
+                self.assertTrue(req_done2.wait(timeout=2.0))
+            finally:
+                rt_srv.shutdown_event.set()
+                srv2.server_close()
+                th2.join(timeout=5)
+                c_th2.join(timeout=5)
+                app2.audit.close()
