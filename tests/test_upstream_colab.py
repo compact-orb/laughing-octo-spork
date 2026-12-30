@@ -1563,3 +1563,95 @@ class TestUpstreamColab(unittest.TestCase):
             self.assertNotIn(tok, out)
             self.assertIn("[REDACTED]", out)
             self.assertEqual(scrubber.scrub_text(tok), "[REDACTED]")
+
+    def test_redact_embedded_json_deep_nesting_bounds_and_inner_tokens(
+        self,
+    ) -> None:
+        scrubber = SecretScrubber()
+        tok_obj = "rt-deep-obj-inner-secret-1111"
+        deep_objs = (
+            '{"connectionInfo": {"a": ' * 4000
+            + f'{{"connectionInfo": {{"token": "{tok_obj}"}}}}'
+            + "}}" * 4000
+        )
+        t0 = time.monotonic()
+        out_obj = _redact_json_text(deep_objs, scrubber)
+        self.assertLess(time.monotonic() - t0, 1.0)
+        assert out_obj is not None
+        self.assertNotIn(tok_obj, out_obj)
+        self.assertIn("[REDACTED]", out_obj)
+        self.assertEqual(scrubber.scrub_text(tok_obj), "[REDACTED]")
+
+        tok_arr = "rt-deep-arr-inner-secret-2222"
+        deep_arrs = (
+            '{"connectionInfo": {"a": [' * 2500
+            + f'{{"connectionInfo": {{"token": "{tok_arr}"}}}}'
+            + "]}}" * 2500
+        )
+        t0 = time.monotonic()
+        out_arr = _redact_json_text(deep_arrs, scrubber)
+        self.assertLess(time.monotonic() - t0, 1.0)
+        assert out_arr is not None
+        self.assertNotIn(tok_arr, out_arr)
+        self.assertIn("[REDACTED]", out_arr)
+        self.assertEqual(scrubber.scrub_text(tok_arr), "[REDACTED]")
+
+        # Unmatched '[' and stray ']' inside one object must not inflate
+        # sibling depth or block redaction after recursion_fail_depth is set.
+        tok_sib = "rt-deep-sibling-secret-3333"
+        sibling_payload = (
+            '{"connectionInfo": {"a": ' * 1500
+            + "{}"
+            + "}}" * 1500
+            + ' {"connectionInfo": {"bad": '
+            + "[" * 1500
+            + '}, "connectionInfo": {"token": "'
+            + tok_sib
+            + '", "stray": "x"}} ]]]'
+        )
+        t0 = time.monotonic()
+        out_sib = _redact_json_text(sibling_payload, scrubber)
+        self.assertLess(time.monotonic() - t0, 1.0)
+        assert out_sib is not None
+        self.assertNotIn(tok_sib, out_sib)
+        self.assertIn("[REDACTED]", out_sib)
+        self.assertEqual(scrubber.scrub_text(tok_sib), "[REDACTED]")
+
+        # End-to-end SSE frame redaction for deeply nested object/array text.
+        for tok_sse, inner_text in (
+            (
+                "rt-deep-sse-obj-4444",
+                '{"connectionInfo": {"a": ' * 2000
+                + '{"connectionInfo": {"token": "rt-deep-sse-obj-4444"}}'
+                + "}}" * 2000,
+            ),
+            (
+                "rt-deep-sse-arr-5555",
+                '{"connectionInfo": {"a": [' * 2000
+                + '{"connectionInfo": {"token": "rt-deep-sse-arr-5555"}}'
+                + "]}}" * 2000,
+            ),
+        ):
+            sse_scrubber = SecretScrubber()
+            frame_obj = {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {"content": [{"type": "text", "text": inner_text}]},
+            }
+            raw_frame = (
+                f"data: {json.dumps(frame_obj)}".encode("utf-8")
+            )
+            t0 = time.monotonic()
+            out_frame, _, _ = process_sse_frame(
+                raw_frame,
+                False,
+                sse_scrubber,
+                redact_payload=lambda o: _redact_connection_tokens(
+                    o, sse_scrubber
+                ),
+            )
+            self.assertLess(time.monotonic() - t0, 1.0)
+            decoded = out_frame.decode("utf-8")
+            self.assertNotIn(tok_sse, decoded)
+            self.assertIn("[REDACTED]", decoded)
+            self.assertEqual(sse_scrubber.scrub_text(tok_sse), "[REDACTED]")

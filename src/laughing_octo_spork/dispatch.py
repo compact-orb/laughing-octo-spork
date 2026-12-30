@@ -624,6 +624,8 @@ class BrokerApp:
 
         def _emit_sse(data: bytes) -> None:
             nonlocal sse_relayed
+            # Exclude keepalives from sse_relayed so a delayed non-SSE JSON
+            # response body still returns below if upstream never streams SSE.
             if data != SSE_KEEPALIVE_FRAME:
                 sse_relayed = True
             assert on_sse_event is not None

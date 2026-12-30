@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import http.client
+import io
 import selectors
 import socket
 import ssl
@@ -18,6 +19,7 @@ from .sse import SseFrameBuffer, process_sse_frame as _process_sse_frame
 __all__ = [
     "SSE_KEEPALIVE_FRAME",
     "SSE_KEEPALIVE_INTERVAL_S",
+    "getresponse_with_prefix",
     "relay_sse",
     "wait_for_upstream_response",
 ]
@@ -198,8 +200,9 @@ class _SseFrameEmitter:
         if did_trunc:
             self._any_truncated = True
         try:
-            # Defer SSE response headers until the first frame is ready so
-            # pre-stream errors can still return a regular JSON error body.
+            # Defer SSE headers until the first frame unless emit_keepalive or
+            # _send_pre_header_keepalive already opened them via
+            # on_sse_start({}).
             if not self._started and self._on_sse_start is not None:
                 self._on_sse_start(self._resp_hdrs)
                 self._started = True
@@ -367,6 +370,165 @@ def _send_pre_header_keepalive(
     return False, started
 
 
+class _PrefixedRawIO(io.RawIOBase):
+    """RawIOBase that yields prefetched TLS bytes before raw socket I/O."""
+
+    def __init__(
+        self,
+        sock: socket.socket,
+        raw: io.RawIOBase,
+        prefix: bytes,
+    ) -> None:
+        # Expose real socket as _sock so _response_socket resolves it when
+        # HTTPConnection detaches conn.sock (e.g. Connection: close).
+        self._sock = sock
+        self._raw = raw
+        self._prefix = prefix
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, b: Any) -> int | None:
+        if self._prefix:
+            view = memoryview(b).cast("B")
+            n = min(len(view), len(self._prefix))
+            view[:n] = self._prefix[:n]
+            self._prefix = self._prefix[n:]
+            return n
+        return self._raw.readinto(b)
+
+    def close(self) -> None:
+        if not self.closed:
+            try:
+                self._raw.close()
+            finally:
+                super().close()
+
+
+class _PrefixedSocket:
+    """Temporary conn.sock wrapper injecting prefetched bytes into makefile."""
+
+    def __init__(self, sock: socket.socket, prefix: bytes) -> None:
+        self._sock = sock
+        self._prefix = prefix
+
+    def makefile(
+        self,
+        mode: str = "rb",
+        buffering: int | None = None,
+    ) -> io.BufferedReader | io.RawIOBase:
+        if mode != "rb":
+            raise ValueError(f"unsupported mode: {mode!r}")
+        raw = self._sock.makefile("rb", buffering=0)
+        prefixed = _PrefixedRawIO(self._sock, raw, self._prefix)
+        self._prefix = b""
+        if buffering == 0:
+            return prefixed
+        bufsize = (
+            io.DEFAULT_BUFFER_SIZE
+            if buffering is None or buffering < 0
+            else buffering
+        )
+        return io.BufferedReader(prefixed, buffer_size=bufsize)
+
+    def shutdown(self, how: int) -> None:
+        self._sock.shutdown(how)
+
+    def close(self) -> None:
+        self._sock.close()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._sock, name)
+
+
+def getresponse_with_prefix(
+    conn: http.client.HTTPConnection,
+    prefix: bytes,
+) -> http.client.HTTPResponse:
+    """Call conn.getresponse(), prepending any prefetched TLS bytes."""
+    if not prefix or conn.sock is None:
+        return conn.getresponse()
+    real_sock = conn.sock
+    wrapper = _PrefixedSocket(real_sock, prefix)
+    conn.sock = wrapper
+    try:
+        return conn.getresponse()
+    finally:
+        if conn.sock is wrapper:
+            conn.sock = real_sock
+
+
+def _probe_tls_prefetched_byte(
+    up_sock: socket.socket,
+    sel: selectors.BaseSelector,
+    want_write: bool,
+) -> tuple[bytes | None, bool]:
+    """Decrypt one TLS byte on readiness; returns (data_or_None, want_write)."""
+    if want_write:
+        sel.modify(up_sock, selectors.EVENT_READ, "up")
+    try:
+        return up_sock.recv(1), False
+    except (BlockingIOError, ssl.SSLWantReadError):
+        return None, False
+    except ssl.SSLWantWriteError:
+        sel.modify(up_sock, selectors.EVENT_WRITE, "up")
+        return None, True
+
+
+def _wait_for_upstream_loop(
+    up_sock: socket.socket,
+    is_tls: bool,
+    sel: selectors.BaseSelector,
+    watch_client: socket.socket | None,
+    on_sse_start: Callable[[dict[str, str]], None] | None,
+    on_sse_event: Callable[[bytes], None],
+    started: bool,
+    eff_deadline: float,
+    timeout_s: float,
+    keepalive_interval_s: float,
+    clock: Callable[[], float],
+    shutdown_event: threading.Event | None,
+) -> tuple[bool, bool, bytes]:
+    next_keepalive = (
+        (clock() + keepalive_interval_s)
+        if keepalive_interval_s > 0
+        else None
+    )
+    want_write = False
+    while True:
+        _check_sse_limits(eff_deadline, timeout_s, clock, shutdown_event)
+        if watch_client is not None and _client_disconnected(watch_client):
+            return True, started, b""
+        if not want_write and _tls_has_pending(up_sock):
+            return False, started, b""
+        if next_keepalive is not None and clock() >= next_keepalive:
+            dropped, started = _send_pre_header_keepalive(
+                on_sse_start, on_sse_event, started
+            )
+            if dropped:
+                return True, started, b""
+            next_keepalive = clock() + keepalive_interval_s
+        up_ready, dropped = _wait_sse_ready(
+            sel,
+            watch_client,
+            eff_deadline,
+            clock,
+            shutdown_event,
+            next_keepalive=next_keepalive,
+        )
+        if dropped:
+            return True, started, b""
+        if not up_ready:
+            continue
+        if not is_tls:
+            return False, started, b""
+        prefetched, want_write = _probe_tls_prefetched_byte(
+            up_sock, sel, want_write
+        )
+        if prefetched is not None:
+            return False, started, prefetched
+
+
 def wait_for_upstream_response(
     up_sock: socket.socket | None,
     client_sock: socket.socket | None,
@@ -379,57 +541,47 @@ def wait_for_upstream_response(
     shutdown_event: threading.Event | None = None,
     already_started: bool = False,
     deadline: float | None = None,
-) -> tuple[bool, bool]:
+) -> tuple[bool, bool, bytes]:
     """Wait for upstream response bytes while emitting SSE keepalives.
 
-    Returns (client_disconnected, sse_started). Never modifies up_sock
-    blocking mode or consumes bytes from up_sock.
+    Returns (client_disconnected, sse_started, prefetched). For plain sockets,
+    never modifies blocking mode or consumes bytes (prefetched is b""). For
+    ssl.SSLSocket, decrypts TLS records on readiness so TLS 1.3 post-handshake
+    control records (e.g. NewSessionTicket) do not bypass keepalives.
     """
     started = already_started
     if not isinstance(up_sock, socket.socket) or _tls_has_pending(up_sock):
-        return False, started
+        return False, started, b""
+    is_tls = isinstance(up_sock, ssl.SSLSocket)
+    orig_timeout = up_sock.gettimeout() if is_tls else None
     watch_client = (
         client_sock if isinstance(client_sock, socket.socket) else None
     )
     eff_deadline = (clock() + timeout_s) if deadline is None else deadline
-    next_keepalive = (
-        (clock() + keepalive_interval_s)
-        if keepalive_interval_s > 0
-        else None
-    )
     sel = selectors.DefaultSelector()
     try:
+        if is_tls:
+            up_sock.setblocking(False)
         sel.register(up_sock, selectors.EVENT_READ, "up")
         if watch_client is not None:
             sel.register(watch_client, selectors.EVENT_READ, "client")
-        while True:
-            _check_sse_limits(eff_deadline, timeout_s, clock, shutdown_event)
-            if watch_client is not None and _client_disconnected(
-                watch_client
-            ):
-                return True, started
-            if _tls_has_pending(up_sock):
-                return False, started
-            if next_keepalive is not None and clock() >= next_keepalive:
-                dropped, started = _send_pre_header_keepalive(
-                    on_sse_start, on_sse_event, started
-                )
-                if dropped:
-                    return True, started
-                next_keepalive = clock() + keepalive_interval_s
-            up_ready, dropped = _wait_sse_ready(
-                sel,
-                watch_client,
-                eff_deadline,
-                clock,
-                shutdown_event,
-                next_keepalive=next_keepalive,
-            )
-            if dropped:
-                return True, started
-            if up_ready:
-                return False, started
+        return _wait_for_upstream_loop(
+            up_sock,
+            is_tls,
+            sel,
+            watch_client,
+            on_sse_start,
+            on_sse_event,
+            started,
+            eff_deadline,
+            timeout_s,
+            keepalive_interval_s,
+            clock,
+            shutdown_event,
+        )
     finally:
+        if is_tls:
+            _restore_socket_timeout(up_sock, orig_timeout, True)
         sel.close()
 
 
