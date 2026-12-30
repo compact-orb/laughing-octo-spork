@@ -2898,6 +2898,7 @@ class TestServer(unittest.TestCase):
                     resp_full, _ = app.handle_tool_call(
                         2, "create_runtime", {}, "req-full", None, 10
                     )
+                    assert resp_full is not None
                     self.assertTrue(resp_full["result"]["isError"])
                     self.assertEqual(
                         len(app.rate_limiter._hits["runtime_create"]), 0
@@ -2915,6 +2916,7 @@ class TestServer(unittest.TestCase):
                     None,
                     10,
                 )
+                assert resp_gh is not None
                 self.assertTrue(resp_gh["result"]["isError"])
                 self.assertEqual(
                     len(app.rate_limiter._hits["token_inject"]), 0
@@ -2929,6 +2931,7 @@ class TestServer(unittest.TestCase):
                     resp_err, _ = app.handle_tool_call(
                         7, "list_runtimes", {}, "req-deg-err", None, 10
                     )
+                assert resp_err is not None
                 self.assertTrue(
                     resp_err["error"]["data"]["audit_degraded"]
                 )
