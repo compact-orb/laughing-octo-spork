@@ -130,9 +130,23 @@ def _parse_connection_info(
     return url, token
 
 
+def _json_key_pattern(key: str) -> str:
+    """Return regex matching ASCII JSON key with optional \\uXXXX escapes."""
+    parts: list[str] = []
+    for ch in key:
+        hex_code = f"{ord(ch):04x}"
+        hex_pat = "".join(
+            f"[{h}{h.upper()}]" if h.isalpha() else h for h in hex_code
+        )
+        parts.append(f"(?:{re.escape(ch)}|\\\\u{hex_pat})")
+    return "".join(parts)
+
+
+_CONN_INFO_KEY_PAT = _json_key_pattern("connectionInfo")
+_TEXT_KEY_PAT = _json_key_pattern("text")
 _EMBEDDED_TARGET_RE = re.compile(
-    r'(?:"(?P<conn>connectionInfo)"[ \t\r\n]*:[ \t\r\n]*\{)'
-    r'|(?:"(?P<text>text)"[ \t\r\n]*:[ \t\r\n]*")'
+    rf'"(?:(?P<conn>{_CONN_INFO_KEY_PAT})"[ \t\r\n]*:[ \t\r\n]*\{{'
+    rf'|(?P<text>{_TEXT_KEY_PAT})"[ \t\r\n]*:[ \t\r\n]*")'
 )
 _JSON_STRING_RE = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"')
 _JSON_SPAN_TOKEN_RE = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"|[{}]')

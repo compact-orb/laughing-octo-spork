@@ -1433,6 +1433,57 @@ class TestUpstreamColab(unittest.TestCase):
         self.assertIn("[REDACTED]", out)
         self.assertEqual(scrubber.scrub_text(tok), "[REDACTED]")
 
+        unicode_nonmatch_payloads = [
+            '{"\\u0061\\u0062\\u0063": {"x": 1}}\n' * 15000,
+            '{"\\u0063onnectionX": {"x": 1}}\n' * 15000,
+            '{"\\u0074est": "value"}\n' * 15000,
+        ]
+        for payload in unicode_nonmatch_payloads:
+            t0 = time.monotonic()
+            self.assertIsNone(_redact_json_text(payload, scrubber))
+            self.assertLess(time.monotonic() - t0, 1.0)
+
+        tok_u = "rt-unicode-unclosed-secret-5678"
+        unicode_nested_unclosed = (
+            '{"\\u0063onnectionInfo": {"a": ' * 4000
+            + f'{{"\\u0063onnection\\u0049nfo": {{"token": "{tok_u}"}}}}'
+        )
+        t0 = time.monotonic()
+        out_u = _redact_json_text(unicode_nested_unclosed, scrubber)
+        self.assertLess(time.monotonic() - t0, 1.0)
+        assert out_u is not None
+        self.assertNotIn(tok_u, out_u)
+        self.assertIn("[REDACTED]", out_u)
+        self.assertEqual(scrubber.scrub_text(tok_u), "[REDACTED]")
+
+    def test_prose_wrapped_unicode_escaped_keys_redacted(self) -> None:
+        scrubber = SecretScrubber()
+        tok1 = "rt-prose-uni-conn-1111"
+        tok2 = "rt-prose-uni-mixed-2222"
+        tok3 = "rt-prose-uni-text-3333"
+        tok4 = "rt-prose-uni-both-4444"
+        inner_plain = json.dumps({"connectionInfo": {"token": tok3}})
+        inner_uni = (
+            'inner {"\\u0063onnection\\u0049nf\\u006F": '
+            f'{{"\\u0074oken": "{tok4}"}}}} tail'
+        )
+        prose = (
+            'prefix {"\\u0063onnectionInfo": '
+            f'{{"token": "{tok1}"}}}} '
+            'mid {"c\\u006fnnecti\\u006Fn\\u0049nf\\u006f": '
+            f'{{"\\u0074oken": "{tok2}"}}}} '
+            f'doc1 {{"t\\u0065xt": {json.dumps(inner_plain)}}} '
+            f'doc2 {{"\\u0074e\\u0078t": {json.dumps(inner_uni)}}} end'
+        )
+        out = _redact_json_text(prose, scrubber)
+        assert out is not None
+        for tok in (tok1, tok2, tok3, tok4):
+            self.assertNotIn(tok, out)
+            self.assertEqual(scrubber.scrub_text(tok), "[REDACTED]")
+        self.assertEqual(out.count("[REDACTED]"), 4)
+        self.assertIn("prefix ", out)
+        self.assertIn(" end", out)
+
     def test_redact_embedded_json_edge_cases(self) -> None:
         scrubber = SecretScrubber()
         tok1 = "rt-multi-first-secret-1111"
