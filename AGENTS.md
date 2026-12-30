@@ -95,9 +95,8 @@ logs.
 
 ## Related Repositories
 
-Sibling checkouts sit at `../<repo>`:
-
-- `../automatic-journey`: Gentoo overlay (`net-misc/colab-mcp` and
+- `compact-orb/automatic-journey`: Gentoo overlay (`net-misc/colab-mcp` and
   `net-proxy/mcp-auth-proxy@.service`).
-- `../potential-memory`: Ansible playbook (`roles/colab_mcp`).
-- `../fluffy-couscous` and `../glowing-computing-machine`: style references.
+- `compact-orb/potential-memory`: Ansible playbook (`roles/colab_mcp`).
+- `compact-orb/fluffy-couscous` and `compact-orb/glowing-computing-machine`:
+  style references.
