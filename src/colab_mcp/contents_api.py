@@ -331,6 +331,8 @@ def ensure_dir_and_put_file(
         if status != 404:
             _check_status(status, (200, 201), "put")
 
+        # Clear reusable before _put_on_conn so finally closes a broken or
+        # mid-request socket instead of returning it to _CONTENTS_POOL.
         prev_reusable = reusable
         reusable = False
         conn, dir_status, reusable = _put_on_conn(
@@ -345,6 +347,8 @@ def ensure_dir_and_put_file(
         )
         _check_status(dir_status, (200, 201, 409), "mkdir")
 
+        # Clear reusable before _put_on_conn so finally closes a broken or
+        # mid-request socket instead of returning it to _CONTENTS_POOL.
         prev_reusable = reusable
         reusable = False
         conn, retry_status, reusable = _put_on_conn(

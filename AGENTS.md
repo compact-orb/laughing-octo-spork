@@ -11,9 +11,10 @@ logs.
 
 - `src/colab_mcp/config.py`: Env and `/etc/colab-mcp` credential loader with
   startup validation across all providers (`ConfigError`, `BrokerError`).
-- `src/colab_mcp/scrub.py`: Mutex-guarded exact-value TTL scrubber (64 total
-  entries across raw + URL-encoded forms, up to 32 distinct secrets when both
-  differ, 90m TTL) plus regex backstops.
+- `src/colab_mcp/scrub.py`: Mutex-guarded exact-value TTL scrubber with dual
+  64-entry 90m rings (`register_secret()` and `register_ephemeral_secret()`,
+  each capping raw + URL-encoded forms), linear-pass `_scrub_pem()`, regex
+  backstops, and string dict-key scrubbing (`_scrub_dict_with_snapshot()`).
 - `src/colab_mcp/audit.py`: `RotatingFileHandler` (`5x10 MiB`, bare
   `%(message)s`), `schema_version: 1`, 8 KiB cap, monotonic UTC timestamps,
   write-health tracking, and descriptor snapshot delegation.

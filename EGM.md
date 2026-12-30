@@ -66,8 +66,9 @@ return `auth_error` when called.
   `inject_github_token`, `s3_list`, `s3_presign`, `read_audit_log`.
 - Non-blocking lanes: `EXECUTE_CONCURRENCY = 2`, `CONTROL_CONCURRENCY = 4`;
   `/healthz`, `read_audit_log`, and `delete_runtime` bypass lanes.
-- Sliding 60s rate limits: `create_runtime` `4/min`, combined `inject_*`
-  `10/min`, `s3_presign` `30/min`.
+- Sliding 60s rate limits: `runtime_create` (`create_runtime`) `4/min`,
+  `token_inject` (combined `inject_*`) `10/min`, `s3_presign` `30/min`,
+  `s3_list` `60/min`.
 - `execute_code` streams SSE via `selectors.DefaultSelector`, closes upstream on
   client disconnect, and truncates final text output to 64 KiB head/tail.
 
@@ -81,10 +82,14 @@ return `auth_error` when called.
 - Post-call audit write failure sets `"audit_degraded": true` on non-streamed
   responses only; an already-started `execute_code` SSE stream cannot be
   modified.
-- `SecretScrubber` caps total entries at 64 across both raw and URL-encoded
-  forms (limiting capacity to 32 distinct secrets when both forms differ) for
-  90 minutes, plus regex backstops for Google/GitHub/Bearer/SigV4/Colab tokens
-  and PEM blocks.
+- `SecretScrubber` maintains dual 64-entry 90-minute TTL rings — primary
+  (`register_secret()`) for runtime/OAuth tokens and ephemeral
+  (`register_ephemeral_secret()`) for S3 presigned signatures — with each ring
+  capping raw and URL-encoded forms independently (up to 32 distinct secrets
+  per ring when both forms differ), alongside linear-pass PEM scrubbing
+  (`_scrub_pem()`), string dict-key scrubbing (`_scrub_dict_with_snapshot()`),
+  and regex backstops for Google/GitHub/Bearer/SigV4/Colab tokens and AWS query
+  params.
 - Records cap at 8 KiB with `"truncated": true` via a 5-stage fallback
   (truncate `summary` strings to 256 chars, omit `summary`, truncate non-fixed
   envelope strings to 256 chars, drop non-envelope keys, shrink remaining

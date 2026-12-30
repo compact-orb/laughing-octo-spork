@@ -12,10 +12,12 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SRC_PKG_DIR = REPO_ROOT / "src" / "colab_mcp"
 TESTS_DIR = REPO_ROOT / "tests"
 AGENTS_MD = REPO_ROOT / "AGENTS.md"
+EGM_MD = REPO_ROOT / "EGM.md"
 DESIGN_MD = REPO_ROOT / "docs" / "designs" / "colab-broker-mcp.md"
 FLAKE8_INI = REPO_ROOT / ".flake8"
 LINT_SH = REPO_ROOT / "lint.sh"
 HELPERS_PY = TESTS_DIR / "helpers.py"
+DISPATCH_PY = SRC_PKG_DIR / "dispatch.py"
 SCRUB_PY = SRC_PKG_DIR / "scrub.py"
 SERVER_PY = SRC_PKG_DIR / "server.py"
 
@@ -23,7 +25,24 @@ _SRC_MOD_RE = re.compile(r"src/colab_mcp/[A-Za-z0-9_./-]+\.py")
 _TEST_FILE_RE = re.compile(r"tests/test_[A-Za-z0-9_]+\.py")
 _TOP_NUM_RE = re.compile(r"^(\d+)\.\s+")
 _TREE_ENTRY_RE = re.compile(r"^(\s*)([A-Za-z0-9_]+(?:\.py|/))(?:\s|$)")
+_RATE_TABLE_ROW_RE = re.compile(
+    r"^\|\s*`([a-z0-9_]+)`\s*\|[^|]+\|\s*`(\d+)`\s*\|$", re.MULTILINE
+)
+_EGM_RATE_ENTRY_RE = re.compile(
+    r"`([a-z0-9_]+)`(?:\s+\([^)]+\))?\s+`(\d+)/min`"
+)
 _STALE_FLAKE8_FLAG = "flake8 --max-line-length=80"
+_STALE_SINGLE_RING_PHRASES = (
+    "64 total entries",
+    "max 64 entries total",
+    "caps total entries at 64",
+    "in-process TTL set",
+    "Mutex-guarded TTL set",
+)
+_STALE_REGEX_PEM_PHRASES = (
+    "PEM blocks, and AWS query params",
+    "tokens and PEM blocks",
+)
 
 
 def _discover_pkg_modules() -> set[str]:
@@ -95,6 +114,62 @@ def _load_flake8_limits() -> tuple[str, str]:
     parser.read(FLAKE8_INI, encoding="utf-8")
     section = parser["flake8"]
     return section["max-line-length"].strip(), section["max-complexity"].strip()
+
+
+def _load_rate_limits() -> dict[str, int]:
+    tree = ast.parse(DISPATCH_PY.read_text(encoding="utf-8"))
+    for node in tree.body:
+        value: ast.expr | None = None
+        if (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == "RATE_LIMITS"
+        ):
+            value = node.value
+        elif isinstance(node, ast.Assign):
+            if any(
+                isinstance(t, ast.Name) and t.id == "RATE_LIMITS"
+                for t in node.targets
+            ):
+                value = node.value
+        if value is not None:
+            raw = ast.literal_eval(value)
+            if not isinstance(raw, dict) or not all(
+                isinstance(k, str) and isinstance(v, int)
+                for k, v in raw.items()
+            ):
+                raise AssertionError("RATE_LIMITS must be dict[str, int]")
+            return dict(raw)
+    raise AssertionError("RATE_LIMITS assignment not found in dispatch.py")
+
+
+def _discover_scrubber_register_methods() -> set[str]:
+    tree = ast.parse(SCRUB_PY.read_text(encoding="utf-8"))
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == "SecretScrubber":
+            return {
+                sub.name
+                for sub in node.body
+                if isinstance(sub, ast.FunctionDef)
+                and sub.name.startswith("register_")
+            }
+    raise AssertionError("SecretScrubber class not found in scrub.py")
+
+
+def _extract_egm_rate_limits(egm_text: str) -> dict[str, int]:
+    section = _extract_section(egm_text, "## MCP Wire Contract", level=2)
+    match = re.search(
+        r"^- Sliding 60s rate limits:.*?(?=^- |\Z)",
+        section,
+        re.MULTILINE | re.DOTALL,
+    )
+    if match is None:
+        raise AssertionError("Sliding 60s rate limits bullet not found in EGM")
+    normalized = re.sub(r"\s+", " ", match.group(0))
+    return {
+        m.group(1): int(m.group(2))
+        for m in _EGM_RATE_ENTRY_RE.finditer(normalized)
+    }
 
 
 def _extract_core_modules_tree(design_text: str) -> set[str]:
@@ -351,3 +426,82 @@ class TestModuleMapDrift(unittest.TestCase):
                 c_pos,
                 f"{label} closes contents pool before provider pool",
             )
+
+    def test_docs_rate_limits_match_dispatch_py(self) -> None:
+        expected = _load_rate_limits()
+        self.assertTrue(expected)
+
+        arch_sec = _extract_section(
+            DESIGN_MD.read_text(encoding="utf-8"),
+            "### Runtime Architecture & Concurrency Lanes",
+            level=3,
+        )
+        design_limits = {
+            m.group(1): int(m.group(2))
+            for m in _RATE_TABLE_ROW_RE.finditer(arch_sec)
+        }
+        self.assertEqual(
+            design_limits,
+            expected,
+            "docs/designs/colab-broker-mcp.md RATE_LIMITS table drift",
+        )
+
+        egm_limits = _extract_egm_rate_limits(
+            EGM_MD.read_text(encoding="utf-8")
+        )
+        self.assertEqual(
+            egm_limits,
+            expected,
+            "EGM.md sliding 60s rate limits drift",
+        )
+
+    def test_docs_scrubber_contract_matches_scrub_py(self) -> None:
+        register_methods = _discover_scrubber_register_methods()
+        self.assertTrue(register_methods)
+
+        design_text = DESIGN_MD.read_text(encoding="utf-8")
+        audit_sec = _extract_section(
+            design_text, "### Audit Log Schema, Rotation & Secret Scrubbing", 3
+        )
+        phase_1b = _extract_section(design_text, "### Phase 1b:", level=3)
+        m_scrub = re.search(
+            r"^\d+\.\s+`src/colab_mcp/scrub\.py`.*?(?=^\d+\.\s+|\Z)",
+            phase_1b,
+            re.MULTILINE | re.DOTALL,
+        )
+        self.assertIsNotNone(m_scrub, "scrub.py entry missing in Phase 1b")
+        assert m_scrub is not None
+
+        for label, sec in (
+            ("Audit Log scrubbing", audit_sec),
+            ("Phase 1b scrub.py", m_scrub.group(0)),
+        ):
+            for method in sorted(register_methods):
+                self.assertIn(
+                    method,
+                    sec,
+                    f"docs/designs/colab-broker-mcp.md ({label}) "
+                    f"missing {method!r}",
+                )
+
+        for path in (EGM_MD, AGENTS_MD, DESIGN_MD):
+            normalized = re.sub(r"\s+", " ", path.read_text(encoding="utf-8"))
+            label = path.relative_to(REPO_ROOT).as_posix()
+            self.assertIn(
+                "_scrub_pem",
+                normalized,
+                f"{label} missing linear-pass _scrub_pem reference",
+            )
+            for phrase in _STALE_SINGLE_RING_PHRASES:
+                self.assertNotIn(
+                    phrase,
+                    normalized,
+                    f"{label} regressed to stale single-ring phrase "
+                    f"{phrase!r}",
+                )
+            for phrase in _STALE_REGEX_PEM_PHRASES:
+                self.assertNotIn(
+                    phrase,
+                    normalized,
+                    f"{label} regressed to stale regex-PEM phrase {phrase!r}",
+                )
