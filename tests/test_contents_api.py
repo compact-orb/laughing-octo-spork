@@ -679,7 +679,7 @@ class TestContentsApi(unittest.TestCase):
         released: list[http.client.HTTPConnection] = []
 
         def _track_release(
-            _key: Any, conn: http.client.HTTPConnection, _reusable: bool
+            _key: object, conn: http.client.HTTPConnection, _reusable: bool
         ) -> None:
             released.append(conn)
 
