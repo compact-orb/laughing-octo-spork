@@ -461,7 +461,7 @@ CUSTOM_TOOL_SPECS: tuple[ToolSpec, ...] = (
         },
         fail_closed=False,
         unblocked=False,
-        rate_bucket=None,
+        rate_bucket="s3_list",
         precheck=_precheck_s3_list,
         initial_summary=_summary_s3_list,
         handler=_run_s3_list,

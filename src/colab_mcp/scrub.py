@@ -9,13 +9,9 @@ import time
 import urllib.parse
 from typing import Any, Callable
 
-_PEM_RE = re.compile(
-    r"-----BEGIN [A-Z ]*PRIVATE KEY-----"
-    r"[\s\S]*?"
-    r"-----END [A-Z ]*PRIVATE KEY-----"
-)
+_PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
+_PEM_END_RE = re.compile(r"-----END [A-Z ]*PRIVATE KEY-----")
 _FAST_REGEX_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
-    (_PEM_RE, "[REDACTED]"),
     (re.compile(r"ya29\.[A-Za-z0-9._-]+"), "[REDACTED]"),
     (
         re.compile(r"gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+"),
@@ -78,6 +74,28 @@ def _matching_ci_rules(
     ]
 
 
+def _scrub_pem(text: str) -> str:
+    """Redact PEM private key blocks in a single linear pass."""
+    if "-----BEGIN " not in text or "-----END " not in text:
+        return text
+    parts: list[str] = []
+    pos = 0
+    while True:
+        begin = _PEM_BEGIN_RE.search(text, pos)
+        if begin is None:
+            break
+        end = _PEM_END_RE.search(text, begin.end())
+        if end is None:
+            break
+        parts.append(text[pos:begin.start()])
+        parts.append("[REDACTED]")
+        pos = end.end()
+    if not parts:
+        return text
+    parts.append(text[pos:])
+    return "".join(parts)
+
+
 class SecretScrubber:
     """Thread-safe exact-value TTL scrubber with regex backstops."""
 
@@ -96,29 +114,49 @@ class SecretScrubber:
         self._entries: collections.OrderedDict[str, float] = (
             collections.OrderedDict()
         )
+        # Separate bounded ring for ephemeral signatures (e.g., S3 presign)
+        # so high-volume signing cannot evict long-lived runtime/OAuth tokens.
+        self._ephemeral_entries: collections.OrderedDict[str, float] = (
+            collections.OrderedDict()
+        )
         self._cached_secrets: tuple[str, ...] = ()
         self._min_secret_len: int = 0
         self._next_expiry: float = float("inf")
 
-    def _evict_locked(self, now: float) -> None:
-        expired = [k for k, exp in self._entries.items() if exp <= now]
+    @staticmethod
+    def _evict_ring(
+        ring: collections.OrderedDict[str, float],
+        now: float,
+        max_entries: int,
+    ) -> None:
+        expired = [k for k, exp in ring.items() if exp <= now]
         for key in expired:
-            del self._entries[key]
-        while len(self._entries) > self._max_entries:
-            self._entries.popitem(last=False)
+            del ring[key]
+        while len(ring) > max_entries:
+            ring.popitem(last=False)
+
+    def _evict_locked(self, now: float) -> None:
+        self._evict_ring(self._entries, now, self._max_entries)
+        self._evict_ring(self._ephemeral_entries, now, self._max_entries)
 
     def _rebuild_cache_locked(self) -> None:
-        if not self._entries:
+        if not self._entries and not self._ephemeral_entries:
             self._cached_secrets = ()
             self._min_secret_len = 0
             self._next_expiry = float("inf")
             return
         # Replace longest secrets first so shorter substrings cannot leave
         # partial fragments of a longer secret unredacted.
-        ordered = tuple(sorted(self._entries.keys(), key=len, reverse=True))
+        all_keys = set(self._entries) | set(self._ephemeral_entries)
+        ordered = tuple(sorted(all_keys, key=len, reverse=True))
         self._cached_secrets = ordered
         self._min_secret_len = len(ordered[-1])
-        self._next_expiry = min(self._entries.values())
+        next_exp = float("inf")
+        if self._entries:
+            next_exp = min(next_exp, min(self._entries.values()))
+        if self._ephemeral_entries:
+            next_exp = min(next_exp, min(self._ephemeral_entries.values()))
+        self._next_expiry = next_exp
 
     def _snapshot_secrets(self) -> tuple[tuple[str, ...], int]:
         now = self._clock()
@@ -128,7 +166,9 @@ class SecretScrubber:
                 self._rebuild_cache_locked()
             return self._cached_secrets, self._min_secret_len
 
-    def register_secret(self, value: str) -> None:
+    def _register_in_ring(
+        self, ring: collections.OrderedDict[str, float], value: str
+    ) -> None:
         # 6-char floor prevents redacting short common substrings in logs.
         if not value or len(value) < 6:
             return
@@ -140,10 +180,16 @@ class SecretScrubber:
         exp = now + self._ttl_s
         with self._lock:
             for form in forms:
-                self._entries.pop(form, None)
-                self._entries[form] = exp
+                ring.pop(form, None)
+                ring[form] = exp
             self._evict_locked(now)
             self._rebuild_cache_locked()
+
+    def register_secret(self, value: str) -> None:
+        self._register_in_ring(self._entries, value)
+
+    def register_ephemeral_secret(self, value: str) -> None:
+        self._register_in_ring(self._ephemeral_entries, value)
 
     @staticmethod
     def _scrub_text_with_snapshot(
@@ -154,6 +200,7 @@ class SecretScrubber:
             for secret in secrets:
                 if secret in out:
                     out = out.replace(secret, "[REDACTED]")
+        out = _scrub_pem(out)
         for pattern, repl in _FAST_REGEX_RULES:
             out = pattern.sub(repl, out)
         for pattern, repl in _matching_ci_rules(out):
@@ -168,6 +215,28 @@ class SecretScrubber:
         secrets, min_len = self._snapshot_secrets()
         return self._scrub_text_with_snapshot(text, secrets, min_len)
 
+    def _scrub_dict_with_snapshot(
+        self, obj: dict[Any, Any], secrets: tuple[str, ...], min_len: int
+    ) -> dict[Any, Any]:
+        out_dict: dict[Any, Any] | None = None
+        for idx, (k, v) in enumerate(obj.items()):
+            sk = (
+                self._scrub_text_with_snapshot(k, secrets, min_len)
+                if isinstance(k, str)
+                else k
+            )
+            sv = self._scrub_obj_with_snapshot(v, secrets, min_len)
+            if out_dict is not None:
+                out_dict[sk] = sv
+            elif sk is not k or sv is not v:
+                out_dict = {}
+                for p_idx, (pk, pv) in enumerate(obj.items()):
+                    if p_idx == idx:
+                        break
+                    out_dict[pk] = pv
+                out_dict[sk] = sv
+        return out_dict if out_dict is not None else obj
+
     # Preserve container identity when unchanged so copy-on-write callers
     # (e.g. sse.py) can skip re-encoding clean payloads.
     def _scrub_obj_with_snapshot(
@@ -176,19 +245,7 @@ class SecretScrubber:
         if isinstance(obj, str):
             return self._scrub_text_with_snapshot(obj, secrets, min_len)
         if isinstance(obj, dict):
-            out_dict: dict[Any, Any] | None = None
-            for k, v in obj.items():
-                sv = self._scrub_obj_with_snapshot(v, secrets, min_len)
-                if out_dict is not None:
-                    out_dict[k] = sv
-                elif sv is not v:
-                    out_dict = {}
-                    for pk, pv in obj.items():
-                        if pk is k:
-                            break
-                        out_dict[pk] = pv
-                    out_dict[k] = sv
-            return out_dict if out_dict is not None else obj
+            return self._scrub_dict_with_snapshot(obj, secrets, min_len)
         if isinstance(obj, list):
             out_list: list[Any] | None = None
             for idx, v in enumerate(obj):
