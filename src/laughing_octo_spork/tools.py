@@ -130,8 +130,7 @@ def _precheck_s3_presign(cfg: AppConfig, args: dict[str, Any]) -> None:
     bunny_s3.validate_key(str(args.get("key", "")))
 
 
-# Bounded to match CONTROL_CONCURRENCY = 4 so peak threads stay well below
-# systemd TasksMax=32.
+# Match CONTROL_CONCURRENCY = 4 to keep worker threads bounded.
 _TOKEN_INJECT_MAX_WORKERS = 4
 _TOKEN_INJECT_LOCK = threading.Lock()
 _TOKEN_INJECT_EXECUTOR: concurrent.futures.ThreadPoolExecutor | None = None

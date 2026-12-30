@@ -130,6 +130,8 @@ def _build_request_body(
     return perms, req_body
 
 
+# Override http_transport default for 401 (token_expired -> auth_error);
+# 403 (policy_rejected) and 404 (runtime_not_found) keep their defaults.
 _GITHUB_STATUS_OVERRIDES: dict[int, str] = {
     401: "auth_error",
 }
