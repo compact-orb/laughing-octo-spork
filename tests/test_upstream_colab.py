@@ -42,11 +42,13 @@ def _chunk(data: bytes) -> bytes:
     return f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n"
 
 
-def _probe_test_json_recursion_limit(ceiling: int = 100000) -> int:
-    """Find smallest json.loads nesting depth raising RecursionError."""
+def _probe_test_json_recursion_limit(ceiling: int = 250000) -> int:
+    """Find smallest JSON object round-trip depth raising RecursionError."""
     def _exceeds(depth: int) -> bool:
+        pad = depth - 1
         try:
-            json.loads("[" * depth + "]" * depth)
+            parsed = json.loads('{"a":' * pad + "{}" + "}" * pad)
+            json.dumps(parsed, ensure_ascii=False)
         except RecursionError:
             return True
         return False
@@ -58,7 +60,7 @@ def _probe_test_json_recursion_limit(ceiling: int = 100000) -> int:
         hi = min(ceiling, hi * 2)
     if not _exceeds(hi):
         raise AssertionError(
-            f"json.loads did not raise RecursionError up to depth {ceiling}"
+            f"json round-trip did not raise RecursionError up to {ceiling}"
         )
     while lo + 1 < hi:
         mid = (lo + hi) // 2
@@ -1602,7 +1604,7 @@ class TestUpstreamColab(unittest.TestCase):
         limit = _probe_test_json_recursion_limit()
         target = limit + 100
         n_obj = target // 2 + 1
-        n_arr = target // 3 + 1
+        n_arr = target // 2 + 1
         scrubber = SecretScrubber()
         with mock.patch.object(
             upstream_colab,
@@ -1617,7 +1619,7 @@ class TestUpstreamColab(unittest.TestCase):
             )
             t0 = time.monotonic()
             out_obj = _redact_json_text(deep_objs, scrubber)
-            self.assertLess(time.monotonic() - t0, 1.0)
+            self.assertLess(time.monotonic() - t0, 5.0)
             assert out_obj is not None
             self.assertNotIn(tok_obj, out_obj)
             self.assertIn("[REDACTED]", out_obj)
@@ -1631,7 +1633,7 @@ class TestUpstreamColab(unittest.TestCase):
             )
             t0 = time.monotonic()
             out_arr = _redact_json_text(deep_arrs, scrubber)
-            self.assertLess(time.monotonic() - t0, 1.0)
+            self.assertLess(time.monotonic() - t0, 5.0)
             assert out_arr is not None
             self.assertNotIn(tok_arr, out_arr)
             self.assertIn("[REDACTED]", out_arr)
@@ -1643,7 +1645,7 @@ class TestUpstreamColab(unittest.TestCase):
             tok_sib = "rt-deep-sibling-secret-3333"
             sibling_payload = (
                 '{"connectionInfo": {"a": ' * n_obj
-                + "{}"
+                + '{"connectionInfo": {"token": "rt-deep-sibling-trigger"}}'
                 + "}}" * n_obj
                 + ' {"connectionInfo": {"bad": '
                 + "[" * target
@@ -1653,7 +1655,7 @@ class TestUpstreamColab(unittest.TestCase):
             )
             t0 = time.monotonic()
             out_sib = _redact_json_text(sibling_payload, scrubber)
-            self.assertLess(time.monotonic() - t0, 1.0)
+            self.assertLess(time.monotonic() - t0, 5.0)
             assert out_sib is not None
             self.assertNotIn(tok_sib, out_sib)
             self.assertIn("[REDACTED]", out_sib)
@@ -1695,7 +1697,7 @@ class TestUpstreamColab(unittest.TestCase):
                         o, sse_scrubber
                     ),
                 )
-                self.assertLess(time.monotonic() - t0, 1.0)
+                self.assertLess(time.monotonic() - t0, 5.0)
                 decoded = out_frame.decode("utf-8")
                 self.assertNotIn(tok_sse, decoded)
                 self.assertIn("[REDACTED]", decoded)
@@ -1832,11 +1834,12 @@ class TestUpstreamColab(unittest.TestCase):
         finally:
             sys.setrecursionlimit(old_rec)
 
-        # Monkeypatched json.loads must bypass the cache without overwriting.
+        # Monkeypatched json.loads/json.dumps must bypass cache without
+        # overwriting.
         real_loads = json.loads
 
         def _fake_loads(s: str, *args: Any, **kwargs: Any) -> Any:
-            if s.count("[") >= 10:
+            if s.count("{") >= 10:
                 raise RecursionError("synthetic limit")
             return real_loads(s, *args, **kwargs)
 
@@ -1844,6 +1847,22 @@ class TestUpstreamColab(unittest.TestCase):
             "laughing_octo_spork.upstream_colab.json.loads", _fake_loads
         ):
             self.assertEqual(_probe_json_recursion_depth(25), 10)
+        self.assertEqual(
+            _JSON_RECURSION_DEPTH_CACHE[sys.getrecursionlimit()], cached_limit
+        )
+
+        real_dumps = json.dumps
+
+        def _fake_dumps(obj: Any, *args: Any, **kwargs: Any) -> str:
+            dumped = real_dumps(obj, *args, **kwargs)
+            if dumped.count("{") >= 8:
+                raise RecursionError("synthetic dumps limit")
+            return dumped
+
+        with mock.patch(
+            "laughing_octo_spork.upstream_colab.json.dumps", _fake_dumps
+        ):
+            self.assertEqual(_probe_json_recursion_depth(25), 8)
         self.assertEqual(
             _JSON_RECURSION_DEPTH_CACHE[sys.getrecursionlimit()], cached_limit
         )

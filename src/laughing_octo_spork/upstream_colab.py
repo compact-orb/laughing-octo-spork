@@ -203,6 +203,7 @@ _JSON_DECODER = json.JSONDecoder()
 _JSON_PROBE_START_CHARS = 256
 _JSON_PROBE_MARGIN_CHARS = 16
 _STDLIB_JSON_LOADS = json.loads
+_STDLIB_JSON_DUMPS = json.dumps
 _JSON_RECURSION_CACHE_MAX = 16
 _JSON_RECURSION_DEPTH_CACHE: dict[int, int] = {}
 _JSON_RECURSION_DEPTH_LOCK = threading.Lock()
@@ -229,8 +230,12 @@ def _loads_json_object_span(val: str, vstart: int, vend: int) -> Any:
 
 
 def _json_loads_exceeds_recursion(depth: int) -> bool:
+    if depth <= 0:
+        return False
+    pad = depth - 1
     try:
-        json.loads("[" * depth + "]" * depth)
+        parsed = json.loads('{"a":' * pad + "{}" + "}" * pad)
+        json.dumps(parsed, ensure_ascii=False)
     except RecursionError:
         return True
     return False
@@ -238,7 +243,10 @@ def _json_loads_exceeds_recursion(depth: int) -> bool:
 
 def _probe_json_recursion_depth(max_depth: int) -> int:
     """Find smallest depth <= max_depth that triggers RecursionError."""
-    use_cache = json.loads is _STDLIB_JSON_LOADS
+    use_cache = (
+        json.loads is _STDLIB_JSON_LOADS
+        and json.dumps is _STDLIB_JSON_DUMPS
+    )
     rec_limit = sys.getrecursionlimit() if use_cache else 0
     if use_cache:
         with _JSON_RECURSION_DEPTH_LOCK:
