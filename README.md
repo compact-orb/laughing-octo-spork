@@ -1,7 +1,7 @@
 # laughing-octo-spork
 
 Single-user Python 3.11+ MCP broker connecting remote MCP clients to Google
-Colab runtimes, with short-lived credential injection, Bunny Storage S3
+Colab runtimes, with short-lived credential injection, S3-compatible
 presigned URLs, and secret-scrubbed append-only audit logging.
 
 Runs on Linux or anywhere Python 3.11+ and `cryptography` are available. The
@@ -18,8 +18,8 @@ any TLS-terminating authenticating reverse proxy in front.
 - `inject_github_token`: mints a 1-hour GitHub App installation token with
   strict allowlist `{contents, pull_requests, workflows, metadata}` and writes
   `/content/.laughing-octo-spork/github-token`.
-- `s3_list` and `s3_presign`: path-style `AWS4-HMAC-SHA256` against Bunny
-  Storage S3 (no S3 keys ever enter Colab).
+- `s3_list` and `s3_presign`: path-style `AWS4-HMAC-SHA256` against any
+  S3-compatible endpoint (no S3 keys ever enter Colab).
 - `read_audit_log`: read-only paginated cursor scan over
   `<state_dir>/audit.jsonl*`.
 
@@ -96,19 +96,21 @@ Store credentials in a private directory (mode `0700`) with regular files
      Actions with repository Actions secrets. Restrict **Workflows** in the
      GitHub App settings if you do not want that exposure.
 
-4. **Optional: `bunny_s3.json`**
-   Create a dedicated Bunny Storage zone with **S3 Compatibility** enabled and
-   write `<credentials_dir>/bunny_s3.json` (`0600`):
+4. **Optional: `s3.json`**
+   Configure a dedicated bucket on any S3-compatible object store supporting
+   path-style `AWS4-HMAC-SHA256` requests and write `<credentials_dir>/s3.json`
+   (`0600`):
    ```json
    {
-     "region": "<region-code>",
-     "bucket": "<storage-zone-name>",
-     "access_key_id": "<storage-zone-name>",
-     "secret_access_key": "<storage-zone-password>"
+     "endpoint_url": "https://<s3-endpoint-host>",
+     "region": "<region>",
+     "bucket": "<bucket-name>",
+     "access_key_id": "<access-key-id>",
+     "secret_access_key": "<secret-access-key>"
    }
    ```
-   The region code matches your endpoint prefix (for example `sg` for
-   `https://sg-s3.storage.bunnycdn.com`).
+   `endpoint_url` must use `https://` without embedded credentials, query
+   parameters, or fragments (optional port and base path are supported).
 
 Missing optional provider files report `unconfigured` in `GET /healthz` and
 return `auth_error` when called.

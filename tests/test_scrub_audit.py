@@ -27,7 +27,7 @@ from laughing_octo_spork.audit import (
 )
 from laughing_octo_spork.config import (
     AppConfig,
-    BunnyS3Config,
+    S3Config,
     ColabAdcConfig,
     GcpSaConfig,
     GitHubAppConfig,
@@ -842,7 +842,7 @@ class TestScrubAndAudit(unittest.TestCase):
             ),
             gcp_sa=None,
             github_app=None,
-            bunny_s3=None,
+            s3=None,
         )
         app = BrokerApp(cfg, scrubber=self.scrubber)
         try:
@@ -1770,11 +1770,12 @@ class TestScrubAndAudit(unittest.TestCase):
             refresh_token="1//0gStaticRefreshTokenValue",
             quota_project_id="qp-1",
         )
-        s3 = BunnyS3Config(
-            region="sg",
+        s3_cfg = S3Config(
+            endpoint_url="https://s3.example.com",
+            region="us-east-1",
             bucket="my-zone",
             access_key_id="my-zone",
-            secret_access_key="bunny-static-secret-key-999",
+            secret_access_key="s3-static-secret-key-999",
         )
         gcp_pem = "-----BEGIN RSA PRIVATE KEY-----\nGCPKEY\n-----END RSA"
         gh_pem = "-----BEGIN RSA PRIVATE KEY-----\nGHKEY\n-----END RSA"
@@ -1795,7 +1796,7 @@ class TestScrubAndAudit(unittest.TestCase):
                 installation_id="2",
                 private_key_pem=gh_pem,
             ),
-            bunny_s3=s3,
+            s3=s3_cfg,
         )
         app = BrokerApp(cfg, scrubber=sc)
         try:
@@ -1808,7 +1809,7 @@ class TestScrubAndAudit(unittest.TestCase):
                 adc.client_secret,
                 adc.refresh_token,
                 urllib.parse.quote(adc.refresh_token, safe=""),
-                s3.secret_access_key,
+                s3_cfg.secret_access_key,
                 gcp_pem,
                 gh_pem,
             ):

@@ -11,7 +11,7 @@ from typing import Any, Callable
 from . import contents_api
 from .audit import AuditLogger, InvalidCursorError
 from .config import AppConfig, BrokerError
-from .providers import bunny_s3, gcp, github
+from .providers import gcp, github, s3
 from .scrub import SecretScrubber
 from .upstream_colab import UpstreamColabClient
 
@@ -22,8 +22,8 @@ class ProviderAdapters:
 
     mint_gcp_token: Callable[..., dict[str, Any]] = gcp.mint_token
     mint_github_token: Callable[..., dict[str, Any]] = github.mint_token
-    s3_list_objects: Callable[..., dict[str, Any]] = bunny_s3.list_objects
-    s3_presign: Callable[..., dict[str, Any]] = bunny_s3.presign
+    s3_list_objects: Callable[..., dict[str, Any]] = s3.list_objects
+    s3_presign: Callable[..., dict[str, Any]] = s3.presign
     contents_ensure_dir_and_put_file: Callable[..., bool] = (
         contents_api.ensure_dir_and_put_file
     )
@@ -117,10 +117,10 @@ def _precheck_github(cfg: AppConfig, args: dict[str, Any]) -> None:
 
 
 def _precheck_s3_list(cfg: AppConfig, _args: dict[str, Any]) -> None:
-    if cfg.bunny_s3 is None:
+    if cfg.s3 is None:
         raise BrokerError(
             "auth_error",
-            "provider bunny_s3 is unconfigured on host: add bunny_s3.json to "
+            "provider s3 is unconfigured on host: add s3.json to "
             "LAUGHING_OCTO_SPORK_CREDENTIALS_DIR and restart "
             "laughing-octo-spork",
         )
@@ -128,7 +128,7 @@ def _precheck_s3_list(cfg: AppConfig, _args: dict[str, Any]) -> None:
 
 def _precheck_s3_presign(cfg: AppConfig, args: dict[str, Any]) -> None:
     _precheck_s3_list(cfg, args)
-    bunny_s3.validate_key(str(args.get("key", "")))
+    s3.validate_key(str(args.get("key", "")))
 
 
 # Match CONTROL_CONCURRENCY = 4 to keep worker threads bounded.
@@ -302,10 +302,10 @@ def _run_inject_github_token(
 def _run_s3_list(
     ctx: ToolContext, args: dict[str, Any], _request_id: str
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    assert ctx.config.bunny_s3 is not None
+    assert ctx.config.s3 is not None
     prefix = str(args.get("prefix", ""))
     res = ctx.providers.s3_list_objects(
-        ctx.config.bunny_s3,
+        ctx.config.s3,
         ctx.scrubber,
         prefix=prefix,
         limit=int(args.get("limit", 50)),
@@ -318,9 +318,9 @@ def _run_s3_list(
 def _run_s3_presign(
     ctx: ToolContext, args: dict[str, Any], _request_id: str
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    assert ctx.config.bunny_s3 is not None
+    assert ctx.config.s3 is not None
     res = ctx.providers.s3_presign(
-        ctx.config.bunny_s3,
+        ctx.config.s3,
         ctx.scrubber,
         key=str(args["key"]),
         method=str(args["method"]),
@@ -452,7 +452,7 @@ CUSTOM_TOOL_SPECS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="s3_list",
-        description="List objects in the Bunny Storage S3 sandbox zone.",
+        description="List objects in the S3-compatible bucket.",
         input_schema={
             "type": "object",
             "properties": {
@@ -493,7 +493,7 @@ CUSTOM_TOOL_SPECS: tuple[ToolSpec, ...] = (
         name="s3_presign",
         description=(
             "Mint a short-lived AWS SigV4 presigned GET or PUT URL for the "
-            "Bunny Storage S3 sandbox zone."
+            "S3-compatible bucket."
         ),
         input_schema={
             "type": "object",

@@ -1,4 +1,4 @@
-"""Path-style AWS4-HMAC-SHA256 signer and ListObjectsV2 for Bunny S3."""
+"""Path-style AWS4-HMAC-SHA256 signer and ListObjectsV2 for S3 storage."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import urllib.parse
 import xml.etree.ElementTree as ET
 from typing import Any
 
-from ..config import BrokerError, BunnyS3Config
+from ..config import BrokerError, S3Config
 from ..scrub import SecretScrubber
 from ._common import classify_http_status, http_request, scrub_error_body
 
@@ -67,18 +67,26 @@ def _canonical_query(params: dict[str, str]) -> str:
     return "&".join(f"{k}={v}" for k, v in pairs)
 
 
+def _parse_endpoint(
+    cfg: S3Config, endpoint_override: str | None = None
+) -> tuple[str, str, str]:
+    base_url = (endpoint_override or cfg.endpoint_url).rstrip("/")
+    parsed = urllib.parse.urlparse(base_url)
+    return parsed.scheme, parsed.netloc, parsed.path.rstrip("/")
+
+
 _XML_ERROR_HINTS = {
-    "NoSuchBucket": "check bunny_s3.json bucket and region",
-    "AccessDenied": "check bunny_s3.json access_key_id and permissions",
+    "NoSuchBucket": "check s3.json endpoint_url, bucket, and region",
+    "AccessDenied": "check s3.json access_key_id and permissions",
     "SignatureDoesNotMatch": (
-        "check bunny_s3.json secret_access_key and host clock"
+        "check s3.json secret_access_key and host clock"
     ),
     "SlowDown": "retry with backoff",
 }
 
 
 def _sign_v4(
-    cfg: BunnyS3Config,
+    cfg: S3Config,
     *,
     method: str,
     canon_uri: str,
@@ -153,11 +161,12 @@ def _parse_xml_error(
 
 
 def presign(
-    cfg: BunnyS3Config,
+    cfg: S3Config,
     scrubber: SecretScrubber,
     key: str,
     method: str,
     expires_seconds: int = 900,
+    endpoint_override: str | None = None,
     now: dt.datetime | None = None,
 ) -> dict[str, Any]:
     """Sign a path-style AWS4-HMAC-SHA256 presigned GET or PUT URL."""
@@ -180,9 +189,9 @@ def presign(
     now_dt = now or dt.datetime.now(dt.timezone.utc)
     amz_date = now_dt.strftime("%Y%m%dT%H%M%SZ")
     date_stamp = now_dt.strftime("%Y%m%d")
-    host = f"{cfg.region}-s3.storage.bunnycdn.com"
-    # Bunny Storage S3 requires path-style URIs (/<bucket>/<key>).
-    canon_uri = _encode_path(f"/{cfg.bucket}/{key}")
+    scheme, host_hdr, base_path = _parse_endpoint(cfg, endpoint_override)
+    # Path-style URIs (<base_path>/<bucket>/<key>) work across S3 stores.
+    canon_uri = _encode_path(f"{base_path}/{cfg.bucket}/{key}")
     scope = f"{date_stamp}/{cfg.region}/s3/aws4_request"
     params = {
         "X-Amz-Algorithm": "AWS4-HMAC-SHA256",
@@ -198,7 +207,7 @@ def presign(
         method=method,
         canon_uri=canon_uri,
         canon_qs=canon_qs,
-        canon_hdrs=f"host:{host}\n",
+        canon_hdrs=f"host:{host_hdr}\n",
         signed_hdrs="host",
         payload_hash="UNSIGNED-PAYLOAD",
         amz_date=amz_date,
@@ -208,7 +217,7 @@ def presign(
     # Isolate presigned query signatures in the ephemeral ring so high-volume
     # S3 calls cannot evict long-lived runtime or OAuth tokens.
     scrubber.register_ephemeral_secret(sig)
-    url = f"https://{host}{canon_uri}?{canon_qs}&X-Amz-Signature={sig}"
+    url = f"{scheme}://{host_hdr}{canon_uri}?{canon_qs}&X-Amz-Signature={sig}"
     expires_at = (
         now_dt + dt.timedelta(seconds=expires_seconds)
     ).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -267,7 +276,7 @@ def _parse_list_xml(raw: bytes) -> dict[str, Any]:
 
 
 def list_objects(
-    cfg: BunnyS3Config,
+    cfg: S3Config,
     scrubber: SecretScrubber,
     prefix: str = "",
     limit: int = 50,
@@ -275,7 +284,7 @@ def list_objects(
     endpoint_override: str | None = None,
     now: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Run ListObjectsV2 host-side against Bunny Storage S3."""
+    """Run ListObjectsV2 host-side against an S3-compatible endpoint."""
     scrubber.register_static_secret(cfg.secret_access_key)
     if isinstance(limit, bool) or not isinstance(limit, int):
         raise BrokerError("policy_rejected", "limit must be an integer")
@@ -287,12 +296,7 @@ def list_objects(
     now_dt = now or dt.datetime.now(dt.timezone.utc)
     amz_date = now_dt.strftime("%Y%m%dT%H%M%SZ")
     date_stamp = now_dt.strftime("%Y%m%d")
-    base_url = (
-        endpoint_override
-        or f"https://{cfg.region}-s3.storage.bunnycdn.com"
-    )
-    parsed = urllib.parse.urlparse(base_url)
-    host_hdr = parsed.netloc
+    scheme, host_hdr, base_path = _parse_endpoint(cfg, endpoint_override)
 
     query: dict[str, str] = {"list-type": "2", "max-keys": str(limit)}
     if prefix:
@@ -300,7 +304,7 @@ def list_objects(
     if continuation_token:
         query["continuation-token"] = continuation_token
 
-    canon_uri = _encode_path(f"/{cfg.bucket}")
+    canon_uri = _encode_path(f"{base_path}/{cfg.bucket}")
     canon_qs = _canonical_query(query)
     scope = f"{date_stamp}/{cfg.region}/s3/aws4_request"
     canon_hdrs = (
@@ -326,7 +330,7 @@ def list_objects(
         f"AWS4-HMAC-SHA256 Credential={cfg.access_key_id}/{scope}, "
         f"SignedHeaders={signed_hdrs}, Signature={sig}"
     )
-    target_url = f"{parsed.scheme}://{parsed.netloc}{canon_uri}?{canon_qs}"
+    target_url = f"{scheme}://{host_hdr}{canon_uri}?{canon_qs}"
     status, raw = http_request(
         "GET",
         target_url,

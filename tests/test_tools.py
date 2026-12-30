@@ -44,7 +44,7 @@ def _make_cfg(state_dir: str) -> AppConfig:
             "https://oauth2.googleapis.com/token",
         ),
         github_app=GitHubAppConfig("1", "2", priv),
-        bunny_s3=None,
+        s3=None,
     )
 
 

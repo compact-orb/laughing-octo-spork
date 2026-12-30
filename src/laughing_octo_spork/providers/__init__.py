@@ -1,1 +1,1 @@
-"""Credential provider helpers (GCP, GitHub, Bunny Storage S3)."""
+"""Credential provider helpers (GCP, GitHub, S3)."""

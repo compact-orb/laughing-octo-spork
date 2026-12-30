@@ -185,9 +185,9 @@ class BrokerApp:
     def _register_static_secrets(self, config: AppConfig) -> None:
         self.scrubber.register_static_secret(config.colab_adc.client_secret)
         self.scrubber.register_static_secret(config.colab_adc.refresh_token)
-        if config.bunny_s3 is not None:
+        if config.s3 is not None:
             self.scrubber.register_static_secret(
-                config.bunny_s3.secret_access_key
+                config.s3.secret_access_key
             )
         if config.gcp_sa is not None:
             self.scrubber.register_static_secret(config.gcp_sa.private_key_pem)
@@ -206,9 +206,7 @@ class BrokerApp:
             "github": (
                 "configured" if self.config.github_app else "unconfigured"
             ),
-            "bunny_s3": (
-                "configured" if self.config.bunny_s3 else "unconfigured"
-            ),
+            "s3": "configured" if self.config.s3 else "unconfigured",
         }
         ok = (
             (colab_status == "configured")

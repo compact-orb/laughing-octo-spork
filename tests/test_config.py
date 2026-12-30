@@ -74,7 +74,7 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(cfg.port, 8003)
         self.assertIsNone(cfg.gcp_sa)
         self.assertIsNone(cfg.github_app)
-        self.assertIsNone(cfg.bunny_s3)
+        self.assertIsNone(cfg.s3)
 
     def test_systemd_env_fallbacks(self) -> None:
         sub = os.path.join(self.creds, "laughing-octo-spork")
@@ -143,9 +143,10 @@ class TestConfig(unittest.TestCase):
         ) as fh:
             fh.write(priv_pem)
         write_json(
-            os.path.join(self.creds, "bunny_s3.json"),
+            os.path.join(self.creds, "s3.json"),
             {
-                "region": "sg",
+                "endpoint_url": "https://s3.example.com/",
+                "region": "us-east-1",
                 "bucket": "zone-1",
                 "access_key_id": "ak",
                 "secret_access_key": "sk",
@@ -154,7 +155,9 @@ class TestConfig(unittest.TestCase):
         cfg = load_config(self._env())
         self.assertIsNotNone(cfg.gcp_sa)
         self.assertIsNotNone(cfg.github_app)
-        self.assertIsNotNone(cfg.bunny_s3)
+        self.assertIsNotNone(cfg.s3)
+        assert cfg.s3 is not None
+        self.assertEqual(cfg.s3.endpoint_url, "https://s3.example.com")
         assert cfg.gcp_sa is not None
         assert cfg.github_app is not None
         self.assertIsInstance(cfg.gcp_sa.private_key, rsa.RSAPrivateKey)
@@ -201,17 +204,55 @@ class TestConfig(unittest.TestCase):
                     {"app_id": bad_val}, "app_id", "github_app.json"
                 )
 
-    def test_port_and_bunny_s3_strict_validation(self) -> None:
+    def test_port_and_s3_strict_validation(self) -> None:
         write_json(os.path.join(self.creds, "colab_adc.json"), _valid_adc())
         for bad_port in ("8_0_0_3", "８００３", "+8003"):
             with self.assertRaises(ConfigError):
                 load_config(self._env(LAUGHING_OCTO_SPORK_PORT=bad_port))
 
-        s3_path = os.path.join(self.creds, "bunny_s3.json")
+        s3_path = os.path.join(self.creds, "s3.json")
+        for bad_endpoint in (
+            "",
+            "http://s3.example.com",
+            "https://user:pass@s3.example.com",
+            "https://s3.example.com?foo=bar",
+            "https://s3.example.com#frag",
+            "https://s3.example.com:notaport",
+        ):
+            write_json(
+                s3_path,
+                {
+                    "endpoint_url": bad_endpoint,
+                    "region": "us-east-1",
+                    "bucket": "zone-1",
+                    "access_key_id": "ak",
+                    "secret_access_key": "sk",
+                },
+            )
+            with self.assertRaises(ConfigError):
+                load_config(self._env())
+
+        write_json(
+            s3_path,
+            {
+                "endpoint_url": "https://s3.example.com:9000/prefix/",
+                "region": "us-east-1",
+                "bucket": "zone-1",
+                "access_key_id": "ak",
+                "secret_access_key": "sk",
+            },
+        )
+        ok_cfg = load_config(self._env())
+        assert ok_cfg.s3 is not None
+        self.assertEqual(
+            ok_cfg.s3.endpoint_url, "https://s3.example.com:9000/prefix"
+        )
+
         for bad_region in ("sg/evil", "SG", "-sg", "sg-", "sg?x=1"):
             write_json(
                 s3_path,
                 {
+                    "endpoint_url": "https://s3.example.com",
                     "region": bad_region,
                     "bucket": "zone-1",
                     "access_key_id": "ak",
@@ -225,7 +266,8 @@ class TestConfig(unittest.TestCase):
             write_json(
                 s3_path,
                 {
-                    "region": "sg",
+                    "endpoint_url": "https://s3.example.com",
+                    "region": "us-east-1",
                     "bucket": bad_bucket,
                     "access_key_id": "ak",
                     "secret_access_key": "sk",

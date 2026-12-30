@@ -4,8 +4,8 @@
 Colab runtimes. It runs on Linux (or anywhere Python 3.11+ and `cryptography`
 run) behind any authenticating reverse proxy of the user's choice. It passes
 through Google's 10 `https://colaboratory.googleapis.com/mcp` tools, mints
-1-hour GCP Compute Engine and GitHub App installation tokens, signs Bunny
-Storage S3 presigned URLs, lists S3 objects, and exposes read-only scrubbed
+1-hour GCP Compute Engine and GitHub App installation tokens, signs
+S3-compatible presigned URLs, lists S3 objects, and exposes read-only scrubbed
 JSONL audit logs.
 
 ## Source Map
@@ -53,8 +53,8 @@ JSONL audit logs.
   Compute Engine.
 - `src/laughing_octo_spork/providers/github.py`: RS256 JWT mint for GitHub App
   with strict allowlist `{contents, pull_requests, workflows, metadata}`.
-- `src/laughing_octo_spork/providers/bunny_s3.py`: Path-style
-  `AWS4-HMAC-SHA256` signer and `ListObjectsV2` parser.
+- `src/laughing_octo_spork/providers/s3.py`: Path-style `AWS4-HMAC-SHA256`
+  signer and `ListObjectsV2` parser.
 - `src/laughing_octo_spork/tools.py`: Declarative custom tool registry
   (`ToolSpec`), JSON Schema validation, prechecks, lazy 4-worker
   `token-inject` executor (`_TOKEN_INJECT_MAX_WORKERS=4`,

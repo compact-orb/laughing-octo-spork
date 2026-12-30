@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import urllib.parse
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 
@@ -62,7 +63,8 @@ class GitHubAppConfig:
 
 
 @dataclass(frozen=True)
-class BunnyS3Config:
+class S3Config:
+    endpoint_url: str
     region: str
     bucket: str
     access_key_id: str
@@ -78,7 +80,7 @@ class AppConfig:
     colab_adc: ColabAdcConfig
     gcp_sa: GcpSaConfig | None
     github_app: GitHubAppConfig | None
-    bunny_s3: BunnyS3Config | None
+    s3: S3Config | None
 
 
 def _read_json(path: str) -> dict[str, Any]:
@@ -215,11 +217,39 @@ _S3_REGION_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$")
 _S3_BUCKET_BAD_RE = re.compile(r"[\s/?#\x00-\x1f\x7f]")
 
 
-def _load_bunny_s3(path: str) -> BunnyS3Config | None:
+def _validate_s3_endpoint(raw: str, fname: str) -> str:
+    url = raw.rstrip("/")
+    parsed = urllib.parse.urlparse(url)
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise ConfigError(
+            f"{fname}: 'endpoint_url' has an invalid port"
+        ) from exc
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise ConfigError(
+            f"{fname}: 'endpoint_url' must be an https:// URL"
+        )
+    if parsed.username is not None or parsed.password is not None:
+        raise ConfigError(
+            f"{fname}: 'endpoint_url' must not include credentials"
+        )
+    if parsed.params or parsed.query or parsed.fragment:
+        raise ConfigError(
+            f"{fname}: 'endpoint_url' must not include params, query, "
+            "or fragment"
+        )
+    return url
+
+
+def _load_s3(path: str) -> S3Config | None:
     if not os.path.exists(path):
         return None
     fname = os.path.basename(path)
     data = _read_json(path)
+    endpoint_url = _validate_s3_endpoint(
+        _req_str(data, "endpoint_url", fname), fname
+    )
     region = _req_str(data, "region", fname)
     if _S3_REGION_RE.fullmatch(region) is None:
         raise ConfigError(
@@ -231,7 +261,8 @@ def _load_bunny_s3(path: str) -> BunnyS3Config | None:
             f"{fname}: 'bucket' must not be '.' or '..' and must not contain "
             "whitespace, '/', '?', '#', or control characters"
         )
-    return BunnyS3Config(
+    return S3Config(
+        endpoint_url=endpoint_url,
         region=region,
         bucket=bucket,
         access_key_id=_req_str(data, "access_key_id", fname),
@@ -290,5 +321,5 @@ def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
             os.path.join(creds_dir, "github_app.json"),
             os.path.join(creds_dir, "github_app.pem"),
         ),
-        bunny_s3=_load_bunny_s3(os.path.join(creds_dir, "bunny_s3.json")),
+        s3=_load_s3(os.path.join(creds_dir, "s3.json")),
     )

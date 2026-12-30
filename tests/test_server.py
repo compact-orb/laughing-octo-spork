@@ -24,13 +24,13 @@ from laughing_octo_spork.audit import AuditLogger, AuditWriteError
 from laughing_octo_spork.config import (
     AppConfig,
     BrokerError,
-    BunnyS3Config,
+    S3Config,
     ColabAdcConfig,
     ConfigError,
     GcpSaConfig,
     GitHubAppConfig,
 )
-from laughing_octo_spork.providers import bunny_s3, github
+from laughing_octo_spork.providers import github, s3
 from laughing_octo_spork.scrub import SecretScrubber
 from laughing_octo_spork.server import (
     CUSTOM_TOOLS,
@@ -51,7 +51,7 @@ from tests.helpers import FakeUpstreamServer, cached_rsa_keypair_pem
 
 def _cfg(
     state_dir: str,
-    with_bunny: bool = False,
+    with_s3: bool = False,
     with_github: bool = False,
     with_gcp: bool = False,
 ) -> AppConfig:
@@ -75,8 +75,10 @@ def _cfg(
         github_app=(
             GitHubAppConfig("1", "2", priv) if with_github else None
         ),
-        bunny_s3=(
-            BunnyS3Config("sg", "bkt", "ak", "sk") if with_bunny else None
+        s3=(
+            S3Config("https://s3.example.com", "us-east-1", "bkt", "ak", "sk")
+            if with_s3
+            else None
         ),
     )
 
@@ -294,7 +296,7 @@ class TestServer(unittest.TestCase):
             )
             err = json.loads(raw)["result"]["structuredContent"]
             self.assertEqual(err["error_class"], "auth_error")
-            self.assertIn("bunny_s3.json", err["message"])
+            self.assertIn("s3.json", err["message"])
             self.assertNotIn(self._tmp.name, err["message"])
         finally:
             srv.shutdown()
@@ -466,7 +468,7 @@ class TestServer(unittest.TestCase):
             up.add_raw_route("GET", "/bkt", 200, xml_ok, "application/xml")
             sc = SecretScrubber()
             cfg = _cfg(
-                self._tmp.name, with_bunny=True, with_github=True, with_gcp=True
+                self._tmp.name, with_s3=True, with_github=True, with_gcp=True
             )
             upstream = UpstreamColabClient(
                 cfg.colab_adc,
@@ -531,7 +533,7 @@ class TestServer(unittest.TestCase):
     def test_unexpected_exception_and_scrubbed_handle_error(self) -> None:
         sc = SecretScrubber()
         sc.register_secret("top-secret-val")
-        cfg = _cfg(self._tmp.name, with_bunny=True)
+        cfg = _cfg(self._tmp.name, with_s3=True)
 
         def _boom(*_a: Any, **_kw: Any) -> dict[str, Any]:
             raise RuntimeError("crash with top-secret-val")
@@ -1041,7 +1043,7 @@ class TestServer(unittest.TestCase):
                 {"jsonrpc": "2.0", "id": 1, "result": {"ok": True}},
             )
             sc = SecretScrubber()
-            cfg = _cfg(self._tmp.name, with_bunny=True)
+            cfg = _cfg(self._tmp.name, with_s3=True)
             upstream = UpstreamColabClient(
                 cfg.colab_adc,
                 sc,
@@ -1104,7 +1106,7 @@ class TestServer(unittest.TestCase):
         self.assertFalse(rl.allow("token_inject"))
 
         sc = SecretScrubber()
-        cfg = _cfg(self._tmp.name, with_bunny=True)
+        cfg = _cfg(self._tmp.name, with_s3=True)
         audit = AuditLogger(self._tmp.name, sc)
         calls = [0]
         real_write = audit.write_event
@@ -1136,7 +1138,7 @@ class TestServer(unittest.TestCase):
             assert resp is not None
             payload = resp["result"]["structuredContent"]
             self.assertTrue(payload["audit_degraded"])
-            self.assertIn("https://sg-s3.storage.bunnycdn.com/", payload["url"])
+            self.assertIn("https://s3.example.com/bkt/", payload["url"])
         finally:
             audit.close()
 
@@ -2014,7 +2016,7 @@ class TestServer(unittest.TestCase):
             }
             up.add_json_route("POST", "/mcp", 200, up_resp)
             sc = SecretScrubber()
-            cfg = _cfg(self._tmp.name, with_bunny=True)
+            cfg = _cfg(self._tmp.name, with_s3=True)
             upstream = UpstreamColabClient(
                 cfg.colab_adc,
                 sc,
@@ -2202,12 +2204,12 @@ class TestServer(unittest.TestCase):
 
             s3_srv.add_route("GET", "/bkt", _hang_s3)
             sc = SecretScrubber()
-            cfg = _cfg(self._tmp.name, with_bunny=True)
+            cfg = _cfg(self._tmp.name, with_s3=True)
             app = BrokerApp(
                 cfg,
                 scrubber=sc,
                 providers=ProviderAdapters(
-                    s3_list_objects=lambda c, s, **kw: bunny_s3.list_objects(
+                    s3_list_objects=lambda c, s, **kw: s3.list_objects(
                         c, s, **{**kw, "endpoint_override": s3_srv.url}
                     ),
                 ),
@@ -2470,7 +2472,7 @@ class TestServer(unittest.TestCase):
                 req.wfile.flush()
 
             up.add_route("POST", "/mcp", _mcp)
-            cfg = _cfg(self._tmp.name, with_bunny=True, with_gcp=True)
+            cfg = _cfg(self._tmp.name, with_s3=True, with_gcp=True)
 
             # 1. Default RateLimiter enforces RATE_LIMITS["s3_list"].
             sc_rl = SecretScrubber()

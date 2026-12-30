@@ -1,4 +1,4 @@
-"""Unit tests for laughing_octo_spork.providers (gcp, github, bunny_s3)."""
+"""Unit tests for laughing_octo_spork.providers (gcp, github, s3)."""
 
 from __future__ import annotations
 
@@ -20,13 +20,13 @@ from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
 from laughing_octo_spork.config import (
     BrokerError,
-    BunnyS3Config,
+    S3Config,
     GcpSaConfig,
     GitHubAppConfig,
     _validate_rsa_pem,
 )
 from laughing_octo_spork.http_transport import HttpConnectionPool
-from laughing_octo_spork.providers import _common, bunny_s3, gcp, github
+from laughing_octo_spork.providers import _common, gcp, github, s3
 from laughing_octo_spork.scrub import SecretScrubber
 from tests.helpers import FakeUpstreamServer, cached_rsa_keypair_pem
 
@@ -69,9 +69,10 @@ class TestProviders(unittest.TestCase):
             private_key_pem=self.priv_pem,
         )
 
-    def _s3_cfg(self) -> BunnyS3Config:
-        return BunnyS3Config(
-            region="sg",
+    def _s3_cfg(self) -> S3Config:
+        return S3Config(
+            endpoint_url="https://s3.example.com",
+            region="us-east-1",
             bucket="my-zone",
             access_key_id="ak",
             secret_access_key="sk",
@@ -310,43 +311,68 @@ class TestProviders(unittest.TestCase):
                     github.mint_token(cfg, self.scrubber, api_base=srv.url)
                 self.assertEqual(b_ctx.exception.error_class, "upstream_error")
 
-    def test_bunny_sigv4_deterministic_and_bounds(self) -> None:
-        cfg = BunnyS3Config(
-            region="sg",
+    def test_s3_sigv4_deterministic_and_bounds(self) -> None:
+        cfg = S3Config(
+            endpoint_url="https://s3.example.com",
+            region="us-east-1",
             bucket="my-zone",
             access_key_id="AKIDTEST",
             secret_access_key="SECRETKEYTEST",
         )
         fixed = dt.datetime(2026, 12, 29, 0, 0, 0, tzinfo=dt.timezone.utc)
-        r1 = bunny_s3.presign(
+        r1 = s3.presign(
             cfg, self.scrubber, "dir/file 1.bin", "PUT", 900, now=fixed
         )
-        r2 = bunny_s3.presign(
+        r2 = s3.presign(
             cfg, self.scrubber, "dir/file 1.bin", "PUT", 900, now=fixed
         )
         self.assertEqual(r1["url"], r2["url"])
         self.assertIn(
-            "https://sg-s3.storage.bunnycdn.com/my-zone/dir/file%201.bin?",
+            "https://s3.example.com/my-zone/dir/file%201.bin?",
             r1["url"],
         )
         self.assertIn(
             "X-Amz-Signature="
-            "d16f0bc8dcf0f80984b52f85848d5cbca0feff89f09b08b8ef271560b202ca15",
+            "75b83e1c21a763272006b58a20650806ced7145d5c9f8d429559ffd7c401c3e3",
             r1["url"],
+        )
+        prefixed_cfg = S3Config(
+            endpoint_url="https://s3.example.com:9000/prefix/",
+            region="us-east-1",
+            bucket="my-zone",
+            access_key_id="AKIDTEST",
+            secret_access_key="SECRETKEYTEST",
+        )
+        rp = s3.presign(
+            prefixed_cfg,
+            self.scrubber,
+            "dir/file 1.bin",
+            "PUT",
+            900,
+            now=fixed,
+        )
+        self.assertIn(
+            "https://s3.example.com:9000/prefix/my-zone/dir/file%201.bin?",
+            rp["url"],
+        )
+        self.assertIn(
+            "X-Amz-Signature="
+            "4e940ba895a64d14799dc80461244224718e855af16a7342c2f237b0f78ba51f",
+            rp["url"],
         )
         for bad_key in ("", "/abs", "a/../b", "a\x00b", "a\nb"):
             with self.assertRaises(BrokerError) as ctx:
-                bunny_s3.validate_key(bad_key)
+                s3.validate_key(bad_key)
             self.assertEqual(ctx.exception.error_class, "policy_rejected")
         with self.assertRaises(BrokerError):
-            bunny_s3.presign(cfg, self.scrubber, "ok", "DELETE", 900)
+            s3.presign(cfg, self.scrubber, "ok", "DELETE", 900)
         with self.assertRaises(BrokerError):
-            bunny_s3.presign(cfg, self.scrubber, "ok", "GET", 3601)
+            s3.presign(cfg, self.scrubber, "ok", "GET", 3601)
         with self.assertRaises(BrokerError) as int_ctx:
-            bunny_s3.presign(cfg, self.scrubber, "ok", "GET", True)
+            s3.presign(cfg, self.scrubber, "ok", "GET", True)
         self.assertIn("must be an integer", int_ctx.exception.message)
 
-    def test_bunny_list_and_xml_errors(self) -> None:
+    def test_s3_list_and_xml_errors(self) -> None:
         cfg = self._s3_cfg()
         with FakeUpstreamServer() as srv:
             xml_ok = (
@@ -362,7 +388,7 @@ class TestProviders(unittest.TestCase):
             srv.add_raw_route(
                 "GET", "/my-zone", 200, xml_ok, "application/xml"
             )
-            res = bunny_s3.list_objects(
+            res = s3.list_objects(
                 cfg,
                 self.scrubber,
                 prefix="dir/",
@@ -391,7 +417,7 @@ class TestProviders(unittest.TestCase):
                     "GET", "/my-zone", code, err_xml, "application/xml"
                 )
                 with self.assertRaises(BrokerError) as ctx:
-                    bunny_s3.list_objects(
+                    s3.list_objects(
                         cfg, self.scrubber, endpoint_override=srv.url
                     )
                 self.assertEqual(ctx.exception.error_class, expected)
@@ -404,14 +430,14 @@ class TestProviders(unittest.TestCase):
             ):
                 srv.add_raw_route("GET", "/my-zone", 200, bad_xml)
                 with self.assertRaises(BrokerError) as x_ctx:
-                    bunny_s3.list_objects(
+                    s3.list_objects(
                         cfg, self.scrubber, endpoint_override=srv.url
                     )
                 self.assertEqual(x_ctx.exception.error_class, "upstream_error")
 
             for bad_limit in (101, True, cast(Any, "5")):
                 with self.assertRaises(BrokerError) as lim_ctx:
-                    bunny_s3.list_objects(
+                    s3.list_objects(
                         cfg,
                         self.scrubber,
                         limit=bad_limit,
@@ -422,7 +448,7 @@ class TestProviders(unittest.TestCase):
                 )
 
             with self.assertRaises(BrokerError) as ftp_ctx:
-                bunny_s3.list_objects(
+                s3.list_objects(
                     cfg, self.scrubber, endpoint_override="ftp://s3.local"
                 )
             self.assertEqual(ftp_ctx.exception.error_class, "upstream_error")
@@ -439,7 +465,7 @@ class TestProviders(unittest.TestCase):
             return_value=(fake_conn, "/my-zone?list-type=2&max-keys=50"),
         ):
             with self.assertRaises(BrokerError) as t_ctx:
-                bunny_s3.list_objects(
+                s3.list_objects(
                     cfg, self.scrubber, endpoint_override="http://127.0.0.1:9"
                 )
         self.assertEqual(t_ctx.exception.error_class, "upstream_timeout")
@@ -451,7 +477,7 @@ class TestProviders(unittest.TestCase):
             return_value=(fake_conn, "/my-zone?list-type=2&max-keys=50"),
         ):
             with self.assertRaises(BrokerError) as n_ctx:
-                bunny_s3.list_objects(
+                s3.list_objects(
                     cfg, self.scrubber, endpoint_override="http://127.0.0.1:9"
                 )
         self.assertEqual(n_ctx.exception.error_class, "upstream_error")
@@ -483,7 +509,7 @@ class TestProviders(unittest.TestCase):
             self.assertNotIn(sent, ctx.exception.message)
             self.assertIn("[REDACTED]", ctx.exception.message)
 
-    def test_bunny_xml_error_scrubs_registered_secret(self) -> None:
+    def test_s3_xml_error_scrubs_registered_secret(self) -> None:
         cfg = self._s3_cfg()
         secret_val = "s3-super-secret-value-123"
         self.scrubber.register_secret(secret_val)
@@ -494,7 +520,7 @@ class TestProviders(unittest.TestCase):
             ).encode("utf-8")
             srv.add_raw_route("GET", "/my-zone", 403, xml, "application/xml")
             with self.assertRaises(BrokerError) as ctx:
-                bunny_s3.list_objects(
+                s3.list_objects(
                     cfg, self.scrubber, endpoint_override=srv.url
                 )
             self.assertEqual(ctx.exception.error_class, "policy_rejected")
@@ -559,12 +585,17 @@ class TestProviders(unittest.TestCase):
                 _common.sign_rs256_jwt({"sub": "x"}, bad_pem, key_label="test")
             self.assertEqual(ctx.exception.error_class, "auth_error")
 
-    def test_bunny_namespaced_xml_oversized_and_status_fallbacks(self) -> None:
+    def test_s3_namespaced_xml_oversized_and_status_fallbacks(self) -> None:
         sc = self.scrubber
         ns = "http://s3.amazonaws.com/doc/2006-03-01/"
         for status, xml_code, expected_cls, hint_part in (
             (403, "AccessDenied", "policy_rejected", "access_key_id"),
-            (404, "NoSuchBucket", "runtime_not_found", "bucket and region"),
+            (
+                404,
+                "NoSuchBucket",
+                "runtime_not_found",
+                "endpoint_url, bucket, and region",
+            ),
             (503, "SlowDown", "quota_exceeded", "retry with backoff"),
         ):
             default_ns = (
@@ -579,9 +610,9 @@ class TestProviders(unittest.TestCase):
                 f"<Error><Code>{xml_code}</Code>"
                 "<Message>denied</Message></Error>"
             ).encode("utf-8")
-            e_def = bunny_s3._parse_xml_error(default_ns, status, sc)
-            e_pre = bunny_s3._parse_xml_error(prefixed_ns, status, sc)
-            e_pln = bunny_s3._parse_xml_error(plain, status, sc)
+            e_def = s3._parse_xml_error(default_ns, status, sc)
+            e_pre = s3._parse_xml_error(prefixed_ns, status, sc)
+            e_pln = s3._parse_xml_error(plain, status, sc)
             self.assertEqual(e_def.error_class, expected_cls)
             self.assertEqual(e_def.message, e_pln.message)
             self.assertEqual(e_pre.message, e_pln.message)
@@ -594,14 +625,14 @@ class TestProviders(unittest.TestCase):
             f'<Error xmlns="{ns}"><Code>AccessDenied</Code>'
             f"<Message>{long_msg}</Message></Error>"
         ).encode("utf-8")
-        err_long = bunny_s3._parse_xml_error(long_xml, 403, sc)
+        err_long = s3._parse_xml_error(long_xml, 403, sc)
         self.assertEqual(err_long.error_class, "policy_rejected")
         self.assertNotIn("top-s3-secret", err_long.message)
         self.assertIn("[REDACTED]", err_long.message)
         self.assertIn("access_key_id", err_long.message)
         # Prefix "S3 HTTP 403 AccessDenied: " + 300 chars + " (<hint>)"
         prefix = "S3 HTTP 403 AccessDenied: "
-        suffix = f" ({bunny_s3._XML_ERROR_HINTS['AccessDenied']})"
+        suffix = f" ({s3._XML_ERROR_HINTS['AccessDenied']})"
         self.assertTrue(err_long.message.startswith(prefix))
         self.assertTrue(err_long.message.endswith(suffix))
         mid = err_long.message[len(prefix):-len(suffix)]
@@ -613,12 +644,12 @@ class TestProviders(unittest.TestCase):
             (504, "upstream_timeout"),
             (500, "upstream_error"),
         ):
-            e_raw = bunny_s3._parse_xml_error(b"<html>proxy</html>", status, sc)
+            e_raw = s3._parse_xml_error(b"<html>proxy</html>", status, sc)
             self.assertEqual(e_raw.error_class, expected_cls)
             self.assertEqual(e_raw.message, f"S3 HTTP {status}")
 
         # Empty <Message> omits ": " both with and without a hint.
-        e_empty_hint = bunny_s3._parse_xml_error(
+        e_empty_hint = s3._parse_xml_error(
             b"<Error><Code>AccessDenied</Code><Message></Message></Error>",
             403,
             sc,
@@ -627,11 +658,11 @@ class TestProviders(unittest.TestCase):
         self.assertEqual(
             e_empty_hint.message,
             f"S3 HTTP 403 AccessDenied "
-            f"({bunny_s3._XML_ERROR_HINTS['AccessDenied']})",
+            f"({s3._XML_ERROR_HINTS['AccessDenied']})",
         )
         self.assertNotIn(": ", e_empty_hint.message)
 
-        e_empty_plain = bunny_s3._parse_xml_error(
+        e_empty_plain = s3._parse_xml_error(
             b"<Error><Code>InternalError</Code><Message></Message></Error>",
             500,
             sc,
@@ -640,7 +671,7 @@ class TestProviders(unittest.TestCase):
         self.assertEqual(e_empty_plain.message, "S3 HTTP 500 InternalError")
 
         # Explicit XML <Code> keeps priority over HTTP 429 status fallback.
-        e_prio = bunny_s3._parse_xml_error(
+        e_prio = s3._parse_xml_error(
             b"<Error><Code>AccessDenied</Code><Message>m</Message></Error>",
             429,
             sc,
@@ -831,7 +862,7 @@ class TestProviders(unittest.TestCase):
         open_spy3.assert_not_called()
         stale_post.close.assert_called_once()
 
-    def test_bunny_s3_list_objects_reuses_keep_alive_connection(self) -> None:
+    def test_s3_list_objects_reuses_keep_alive_connection(self) -> None:
         cfg = self._s3_cfg()
         client_ports: list[int] = []
         xml_body = (
@@ -856,7 +887,7 @@ class TestProviders(unittest.TestCase):
 
             srv.add_route("GET", "/my-zone", _s3_route)
             for _ in range(5):
-                res = bunny_s3.list_objects(
+                res = s3.list_objects(
                     cfg,
                     self.scrubber,
                     endpoint_override=srv.url,
@@ -898,9 +929,9 @@ class TestProviders(unittest.TestCase):
         self.assertNotIn("super-secret-value", scrubbed)
         self.assertTrue(scrubbed.startswith("[REDACTED] "))
 
-        # Non-XML 401/403/404 in Bunny S3 still fall back to upstream_error.
+        # Non-XML 401/403/404 in S3 still fall back to upstream_error.
         for status in (401, 403, 404):
-            s3_err = bunny_s3._parse_xml_error(
+            s3_err = s3._parse_xml_error(
                 b"<html>error</html>", status, self.scrubber
             )
             self.assertEqual(s3_err.error_class, "upstream_error")
@@ -989,9 +1020,10 @@ class TestProviders(unittest.TestCase):
         self.assertEqual(len(errs), 1)
         self.assertEqual(errs[0].error_class, "upstream_error")
 
-    def test_bunny_s3_list_objects_registers_ephemeral_signature(self) -> None:
-        cfg = BunnyS3Config(
-            region="sg",
+    def test_s3_list_objects_registers_ephemeral_signature(self) -> None:
+        cfg = S3Config(
+            endpoint_url="https://s3.example.com",
+            region="us-east-1",
             bucket="my-zone",
             access_key_id="ak-list-sig",
             secret_access_key="sk-list-sig-secret",
@@ -1017,7 +1049,7 @@ class TestProviders(unittest.TestCase):
 
             srv.add_route("GET", "/my-zone", _echo_sig)
             with self.assertRaises(BrokerError) as ctx:
-                bunny_s3.list_objects(
+                s3.list_objects(
                     cfg,
                     self.scrubber,
                     endpoint_override=srv.url,

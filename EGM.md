@@ -11,7 +11,7 @@ MCP Client
        |-- Colab Contents API (content/.laughing-octo-spork/{gcp,github}-token)
        |-- oauth2.googleapis.com (1h Compute Engine token mint)
        |-- api.github.com (1h GitHub App installation token mint)
-       |-- https://{region}-s3.storage.bunnycdn.com (SigV4 presign + list)
+       |-- <s3 endpoint_url> (path-style SigV4 presign + list)
        `-- <state_dir>/audit.jsonl (append-only, 5x10 MiB)
 ```
 
@@ -34,7 +34,7 @@ MCP Client
 | `colab_adc.json` | Yes | `authorized_user`, `client_id`, `client_secret`, `refresh_token`, `quota_project_id` |
 | `gcp_sa.json` | No | `service_account`, HTTPS `token_uri`, RSA `private_key`, `project_id`, `client_email` |
 | `github_app.json` + `.pem` | No (pair) | Digits `app_id`/`installation_id`, parseable RSA PEM |
-| `bunny_s3.json` | No | Lowercase DNS-label `region`, `bucket` (rejects `.`, `..`, whitespace, `/`, `?`, `#`, control chars), `access_key_id`, `secret_access_key` |
+| `s3.json` | No | HTTPS `endpoint_url` (no creds/query/fragment), lowercase DNS-label `region`, `bucket` (rejects `.`, `..`, whitespace, `/`, `?`, `#`, control chars), `access_key_id`, `secret_access_key` |
 
 Missing optional files mark that provider `unconfigured` in `/healthz` and
 return `auth_error` when called.
