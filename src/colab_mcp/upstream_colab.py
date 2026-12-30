@@ -127,6 +127,49 @@ def _parse_connection_info(
     return url, token
 
 
+def _redact_json_text(val: str, scrubber: SecretScrubber) -> str | None:
+    if "connectionInfo" not in val:
+        return None
+    if not val.lstrip().startswith(("{", "[")):
+        return None
+    try:
+        nested = json.loads(val)
+    except json.JSONDecodeError:
+        return None
+    if _redact_connection_tokens(nested, scrubber):
+        return json.dumps(nested, ensure_ascii=False)
+    return None
+
+
+def _redact_connection_tokens(obj: Any, scrubber: SecretScrubber) -> bool:
+    """Register and structurally redact connectionInfo.token values."""
+    if isinstance(obj, list):
+        changed = False
+        for item in obj:
+            if _redact_connection_tokens(item, scrubber):
+                changed = True
+        return changed
+    if not isinstance(obj, dict):
+        return False
+    changed = False
+    conn_info = obj.get("connectionInfo")
+    if isinstance(conn_info, dict):
+        tok = conn_info.get("token")
+        if isinstance(tok, str) and tok and tok != "[REDACTED]":
+            scrubber.register_secret(tok)
+            conn_info["token"] = "[REDACTED]"
+            changed = True
+    for key, val in obj.items():
+        if key == "text" and isinstance(val, str):
+            redacted = _redact_json_text(val, scrubber)
+            if redacted is not None:
+                obj["text"] = redacted
+                changed = True
+        elif _redact_connection_tokens(val, scrubber):
+            changed = True
+    return changed
+
+
 class UpstreamColabClient:
     """Thread-safe Streamable HTTP client for Google Colab MCP."""
 
@@ -259,6 +302,7 @@ class UpstreamColabClient:
                     f"invalid Colab MCP JSON response: {exc}",
                 ) from exc
         if scrub_response:
+            _redact_connection_tokens(parsed_obj, self._scrubber)
             parsed_obj = self._scrubber.scrub_obj(parsed_obj)
         truncated = False
         if is_execute_code and isinstance(parsed_obj, dict):

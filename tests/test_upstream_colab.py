@@ -1034,3 +1034,199 @@ class TestUpstreamColab(unittest.TestCase):
                 self.assertEqual(len(set(client_ports)), 2)
             finally:
                 client.close()
+
+    def test_scrubbed_upstream_redacts_connection_info_token(self) -> None:
+        scrubber = SecretScrubber()
+        tok1 = "INERT-COLAB-PROXY-TOKEN-987654321"
+        tok2 = "INERT-LIST-RUNTIME-TOKEN-11223344"
+        tok_sse = "INERT-BUFFERED-SSE-TOKEN-55667788"
+        short_tok = "ab12"
+
+        with FakeUpstreamServer() as srv:
+            srv.add_json_route(
+                "POST", "/token", 200, {"access_token": "ya29.adc-tok"}
+            )
+            client = UpstreamColabClient(
+                _adc(),
+                scrubber,
+                mcp_url=f"{srv.url}/mcp",
+                token_url=f"{srv.url}/token",
+            )
+            try:
+                # 1. Direct get_runtime redacts structuredContent, JSON text,
+                #    and duplicate mentions via register_secret before scrub.
+                rt_inner = {
+                    "name": "runtimes/test-1",
+                    "state": "RUNNING",
+                    "connectionInfo": {
+                        "url": "https://rt.example",
+                        "token": tok1,
+                    },
+                }
+                srv.add_json_route(
+                    "POST",
+                    "/mcp",
+                    200,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": {
+                            "structuredContent": rt_inner,
+                            "content": [
+                                {"type": "text", "text": json.dumps(rt_inner)},
+                                {"type": "text", "text": f"plain echo {tok1}"},
+                            ],
+                        },
+                    },
+                )
+                _, _, body, _, _ = client.forward_jsonrpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "get_runtime",
+                            "arguments": {"name": "runtimes/test-1"},
+                        },
+                    },
+                    request_id="req-get-rt",
+                )
+                assert body is not None
+                dumped = json.dumps(body)
+                self.assertNotIn(tok1, dumped)
+                self.assertEqual(
+                    body["result"]["structuredContent"]["connectionInfo"][
+                        "token"
+                    ],
+                    "[REDACTED]",
+                )
+                self.assertEqual(
+                    body["result"]["structuredContent"]["connectionInfo"][
+                        "url"
+                    ],
+                    "https://rt.example",
+                )
+                self.assertEqual(
+                    scrubber.scrub_text(f"later {tok1}"), "later [REDACTED]"
+                )
+
+                # 2. Internal get_runtime_connection_info still returns raw tok.
+                url, raw_tok = client.get_runtime_connection_info(
+                    "runtimes/test-1", "req-internal-rt"
+                )
+                self.assertEqual(url, "https://rt.example")
+                self.assertEqual(raw_tok, tok1)
+
+                # 3. list_runtimes (runtimes[]), short (<6 char) token, null
+                #    and non-dict connectionInfo, and plain text content.
+                list_inner = {
+                    "runtimes": [
+                        {
+                            "name": "runtimes/r1",
+                            "connectionInfo": {
+                                "url": "https://r1",
+                                "token": tok2,
+                            },
+                        },
+                        {
+                            "name": "runtimes/r2",
+                            "connectionInfo": {
+                                "url": "https://r2",
+                                "token": short_tok,
+                            },
+                        },
+                        {"name": "runtimes/r3", "connectionInfo": None},
+                        {"name": "runtimes/r4", "connectionInfo": "pending"},
+                    ]
+                }
+                srv.add_json_route(
+                    "POST",
+                    "/mcp",
+                    200,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "result": {
+                            "structuredContent": list_inner,
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": json.dumps(list_inner),
+                                },
+                                {
+                                    "type": "text",
+                                    "text": "{not valid json connectionInfo",
+                                },
+                            ],
+                        },
+                    },
+                )
+                _, _, list_body, _, _ = client.forward_jsonrpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {"name": "list_runtimes", "arguments": {}},
+                    },
+                    request_id="req-list-rt",
+                )
+                assert list_body is not None
+                list_dumped = json.dumps(list_body)
+                self.assertNotIn(tok2, list_dumped)
+                self.assertNotIn(short_tok, list_dumped)
+                rts = list_body["result"]["structuredContent"]["runtimes"]
+                self.assertEqual(
+                    rts[0]["connectionInfo"]["token"], "[REDACTED]"
+                )
+                self.assertEqual(
+                    rts[1]["connectionInfo"]["token"], "[REDACTED]"
+                )
+                self.assertIsNone(rts[2]["connectionInfo"])
+                self.assertEqual(rts[3]["connectionInfo"], "pending")
+
+                # 4. Buffered SSE response redacts connectionInfo.token too.
+                def _buffered_sse(
+                    req: http.server.BaseHTTPRequestHandler, _raw: bytes
+                ) -> None:
+                    ev = {
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "result": {
+                            "structuredContent": {
+                                "connectionInfo": {
+                                    "url": "https://sse-rt",
+                                    "token": tok_sse,
+                                }
+                            }
+                        },
+                    }
+                    payload = (
+                        f"data: {json.dumps(ev)}\n\n".encode("utf-8")
+                    )
+                    req.send_response(200)
+                    req.send_header("Content-Type", "text/event-stream")
+                    req.send_header("Content-Length", str(len(payload)))
+                    req.end_headers()
+                    req.wfile.write(payload)
+                    req.wfile.flush()
+
+                srv.add_route("POST", "/mcp", _buffered_sse)
+                _, _, sse_body, _, _ = client.forward_jsonrpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "tools/call",
+                        "params": {"name": "get_runtime", "arguments": {}},
+                    },
+                    request_id="req-sse-rt",
+                )
+                assert sse_body is not None
+                self.assertNotIn(tok_sse, json.dumps(sse_body))
+                self.assertEqual(
+                    sse_body["result"]["structuredContent"]["connectionInfo"][
+                        "token"
+                    ],
+                    "[REDACTED]",
+                )
+            finally:
+                client.close()

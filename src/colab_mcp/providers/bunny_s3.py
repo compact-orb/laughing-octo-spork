@@ -79,7 +79,6 @@ _XML_ERROR_HINTS = {
 
 def _sign_v4(
     cfg: BunnyS3Config,
-    scrubber: SecretScrubber,
     *,
     method: str,
     canon_uri: str,
@@ -102,13 +101,11 @@ def _sign_v4(
             hashlib.sha256(canon_req.encode("utf-8")).hexdigest(),
         ]
     )
-    sig = hmac.new(
+    return hmac.new(
         _signing_key(cfg.secret_access_key, date_stamp, cfg.region),
         str_to_sign.encode("utf-8"),
         hashlib.sha256,
     ).hexdigest()
-    scrubber.register_secret(sig)
-    return sig
 
 
 # Override http_transport defaults so non-XML S3 401/403/404 responses map
@@ -197,7 +194,6 @@ def presign(
     # UNSIGNED-PAYLOAD lets callers upload arbitrary bodies without re-signing.
     sig = _sign_v4(
         cfg,
-        scrubber,
         method=method,
         canon_uri=canon_uri,
         canon_qs=canon_qs,
@@ -208,6 +204,9 @@ def presign(
         date_stamp=date_stamp,
         scope=scope,
     )
+    # Isolate presigned query signatures in the ephemeral ring so high-volume
+    # S3 calls cannot evict long-lived runtime or OAuth tokens.
+    scrubber.register_ephemeral_secret(sig)
     url = f"https://{host}{canon_uri}?{canon_qs}&X-Amz-Signature={sig}"
     expires_at = (
         now_dt + dt.timedelta(seconds=expires_seconds)
@@ -310,7 +309,6 @@ def list_objects(
     signed_hdrs = "host;x-amz-content-sha256;x-amz-date"
     sig = _sign_v4(
         cfg,
-        scrubber,
         method="GET",
         canon_uri=canon_uri,
         canon_qs=canon_qs,

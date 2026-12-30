@@ -34,6 +34,7 @@ from colab_mcp.scrub import SecretScrubber
 from colab_mcp.server import (
     CUSTOM_TOOLS,
     MAX_POST_BODY_BYTES,
+    RATE_LIMITS,
     BoundedThreadingHTTPServer,
     BrokerApp,
     McpRequestHandler,
@@ -2311,3 +2312,397 @@ class TestServer(unittest.TestCase):
                 th2.join(timeout=5)
                 c_th2.join(timeout=5)
                 app2.audit.close()
+
+    def test_direct_get_runtime_redacts_connection_info_token_over_http(
+        self,
+    ) -> None:
+        raw_tok = "INERT-COLAB-PROXY-TOKEN-987654321"
+        rt_payload = {
+            "name": "runtimes/test-1",
+            "state": "RUNNING",
+            "connectionInfo": {
+                "url": "https://rt.example",
+                "token": raw_tok,
+            },
+        }
+        with FakeUpstreamServer() as up:
+            up.add_json_route("POST", "/token", 200, {"access_token": "ya29.a"})
+            up.add_json_route(
+                "POST",
+                "/mcp",
+                200,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {
+                        "structuredContent": rt_payload,
+                        "content": [
+                            {"type": "text", "text": json.dumps(rt_payload)}
+                        ],
+                    },
+                },
+            )
+            sc = SecretScrubber()
+            cfg = _cfg(self._tmp.name)
+            upstream = UpstreamColabClient(
+                cfg.colab_adc,
+                sc,
+                mcp_url=f"{up.url}/mcp",
+                token_url=f"{up.url}/token",
+            )
+            app = BrokerApp(cfg, scrubber=sc, upstream=upstream)
+            srv, th, port = self._start_server(app)
+            try:
+                rpc_req = json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "get_runtime",
+                            "arguments": {"name": "runtimes/test-1"},
+                        },
+                    }
+                ).encode("utf-8")
+                status, _, resp_body = _http_req(port, "POST", "/mcp", rpc_req)
+                self.assertEqual(status, 200)
+                parsed = json.loads(resp_body)
+                struct_tok = parsed["result"]["structuredContent"][
+                    "connectionInfo"
+                ]["token"]
+                text_items = [
+                    c.get("text", "") for c in parsed["result"]["content"]
+                ]
+                self.assertEqual(struct_tok, "[REDACTED]")
+                self.assertTrue(
+                    all(raw_tok not in t for t in text_items)
+                )
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                th.join(timeout=5)
+                upstream.close()
+                app.audit.close()
+
+    def test_s3_list_rate_limit_and_non_eviction_of_primary_tokens(
+        self,
+    ) -> None:
+        rt_tok = "TEST-EVICT-TOKEN-987654"
+        jwt_tok = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.sig1234567890"
+        xml_ok = (
+            b"<ListBucketResult><Contents><Key>k1</Key>"
+            b"<Size>5</Size></Contents></ListBucketResult>"
+        )
+        with FakeUpstreamServer() as up:
+            up.add_json_route("POST", "/token", 200, {"access_token": "ya29.a"})
+            up.add_json_route(
+                "POST",
+                "/gcp-token",
+                200,
+                {"access_token": "ya29.RAW-GCP-EVICT", "expires_in": 3600},
+            )
+            up.add_json_route(
+                "PUT", "/api/contents/content/.colab-broker", 201, {}
+            )
+            up.add_json_route(
+                "PUT", "/api/contents/content/.colab-broker/gcp-token", 201, {}
+            )
+            up.add_raw_route("GET", "/bkt", 200, xml_ok, "application/xml")
+
+            def _mcp(
+                req: http.server.BaseHTTPRequestHandler, raw: bytes
+            ) -> None:
+                msg = json.loads(raw.decode("utf-8"))
+                tname = msg.get("params", {}).get("name")
+                if tname == "get_runtime":
+                    body = {
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "result": {
+                            "structuredContent": {
+                                "connectionInfo": {
+                                    "url": up.url,
+                                    "token": rt_tok,
+                                }
+                            }
+                        },
+                    }
+                else:
+                    body = {
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "result": {
+                            "structuredContent": {
+                                "stdout": f"{rt_tok} {jwt_tok}"
+                            }
+                        },
+                    }
+                enc = json.dumps(body).encode("utf-8")
+                req.send_response(200)
+                req.send_header("Content-Type", "application/json")
+                req.send_header("Content-Length", str(len(enc)))
+                req.end_headers()
+                req.wfile.write(enc)
+                req.wfile.flush()
+
+            up.add_route("POST", "/mcp", _mcp)
+            cfg = _cfg(self._tmp.name, with_bunny=True, with_gcp=True)
+
+            # 1. Default RateLimiter enforces RATE_LIMITS["s3_list"].
+            sc_rl = SecretScrubber()
+            up_rl = UpstreamColabClient(
+                cfg.colab_adc,
+                sc_rl,
+                mcp_url=f"{up.url}/mcp",
+                token_url=f"{up.url}/token",
+            )
+            app_rl = BrokerApp(
+                cfg,
+                scrubber=sc_rl,
+                upstream=up_rl,
+                s3_endpoint_override=up.url,
+            )
+            try:
+                cap = RATE_LIMITS["s3_list"]
+                self.assertGreaterEqual(cap, 30)
+                for idx in range(cap):
+                    res, _ = app_rl.handle_tool_call(
+                        idx + 1,
+                        "s3_list",
+                        {"prefix": f"p{idx}"},
+                        f"req-rl-{idx}",
+                        None,
+                        10,
+                    )
+                    assert res is not None
+                    self.assertNotIn("isError", res["result"])
+                over, _ = app_rl.handle_tool_call(
+                    cap + 1,
+                    "s3_list",
+                    {"prefix": "over"},
+                    "req-rl-over",
+                    None,
+                    10,
+                )
+                assert over is not None
+                self.assertEqual(
+                    over["result"]["structuredContent"]["error_class"],
+                    "quota_exceeded",
+                )
+            finally:
+                up_rl.close()
+                app_rl.audit.close()
+
+            # 2. 64+ s3_list and 64+ s3_presign calls never evict active
+            #    connectionInfo.token or bare RS256 JWT.
+            sc = SecretScrubber()
+            sc.register_secret(jwt_tok)
+            upstream = UpstreamColabClient(
+                cfg.colab_adc,
+                sc,
+                mcp_url=f"{up.url}/mcp",
+                token_url=f"{up.url}/token",
+            )
+            app = BrokerApp(
+                cfg,
+                scrubber=sc,
+                upstream=upstream,
+                rate_limiter=RateLimiter(
+                    limits={"s3_list": 200, "s3_presign": 200}
+                ),
+                gcp_token_uri_override=f"{up.url}/gcp-token",
+                s3_endpoint_override=up.url,
+            )
+            try:
+                inj, _ = app.handle_tool_call(
+                    1,
+                    "inject_gcp_token",
+                    {"runtime_id": "runtimes/rt-1"},
+                    "req-inj",
+                    None,
+                    10,
+                )
+                assert inj is not None
+                self.assertNotIn("isError", inj["result"])
+
+                before, _ = app.handle_tool_call(
+                    2,
+                    "execute_code",
+                    {"code": "print('check')"},
+                    "req-ex-1",
+                    None,
+                    10,
+                )
+                self.assertNotIn(rt_tok, json.dumps(before))
+                self.assertNotIn(jwt_tok, json.dumps(before))
+
+                for idx in range(64):
+                    app.handle_tool_call(
+                        10 + idx,
+                        "s3_list",
+                        {"prefix": f"p{idx}"},
+                        f"req-list-{idx}",
+                        None,
+                        10,
+                    )
+                    app.handle_tool_call(
+                        100 + idx,
+                        "s3_presign",
+                        {"key": f"k{idx}.bin", "method": "GET"},
+                        f"req-pre-{idx}",
+                        None,
+                        10,
+                    )
+
+                after, _ = app.handle_tool_call(
+                    200,
+                    "execute_code",
+                    {"code": "print('check')"},
+                    "req-ex-2",
+                    None,
+                    10,
+                )
+                dumped_after = json.dumps(after)
+                self.assertNotIn(rt_tok, dumped_after)
+                self.assertNotIn(jwt_tok, dumped_after)
+                self.assertIn("[REDACTED]", dumped_after)
+            finally:
+                upstream.close()
+                app.audit.close()
+
+    def test_dict_key_scrubbing_across_buffered_sse_errors_and_audit(
+        self,
+    ) -> None:
+        m_regex = "ya29.INERT-TEST-MARKER-12345"
+        m_reg = "inert-registered-secret-token-67890"
+        with FakeUpstreamServer() as up:
+            up.add_json_route("POST", "/token", 200, {"access_token": "ya29.a"})
+
+            def _mcp(
+                req: http.server.BaseHTTPRequestHandler, raw: bytes
+            ) -> None:
+                msg = json.loads(raw.decode("utf-8"))
+                method = msg.get("method")
+                if method == "tools/list":
+                    err_body = json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": msg["id"],
+                            "error": {
+                                "code": -32000,
+                                "message": "upstream err",
+                                "data": {m_regex: "ok", m_reg: "ok-2"},
+                            },
+                        }
+                    ).encode("utf-8")
+                    req.send_response(200)
+                    req.send_header("Content-Type", "application/json")
+                    req.send_header("Content-Length", str(len(err_body)))
+                    req.end_headers()
+                    req.wfile.write(err_body)
+                    req.wfile.flush()
+                    return
+                tname = msg.get("params", {}).get("name")
+                if tname == "execute_code":
+                    ev = {
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "result": {m_regex: "ok", m_reg: "ok-2"},
+                    }
+                    frame = f"data: {json.dumps(ev)}\n\n".encode("utf-8")
+                    req.send_response(200)
+                    req.send_header("Content-Type", "text/event-stream")
+                    req.send_header("Content-Length", str(len(frame)))
+                    req.end_headers()
+                    req.wfile.write(frame)
+                    req.wfile.flush()
+                    return
+                buf_body = json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "result": {m_regex: "ok", m_reg: "ok-2"},
+                    }
+                ).encode("utf-8")
+                req.send_response(200)
+                req.send_header("Content-Type", "application/json")
+                req.send_header("Content-Length", str(len(buf_body)))
+                req.end_headers()
+                req.wfile.write(buf_body)
+                req.wfile.flush()
+
+            up.add_route("POST", "/mcp", _mcp)
+            sc = SecretScrubber()
+            sc.register_secret(m_reg)
+            cfg = _cfg(self._tmp.name)
+            upstream = UpstreamColabClient(
+                cfg.colab_adc,
+                sc,
+                mcp_url=f"{up.url}/mcp",
+                token_url=f"{up.url}/token",
+            )
+            app = BrokerApp(cfg, scrubber=sc, upstream=upstream)
+            srv, th, port = self._start_server(app)
+            try:
+                # 1. Buffered JSON response (get_runtime).
+                _, _, txt_buf = _http_req(
+                    port,
+                    "POST",
+                    "/mcp",
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "get_runtime",
+                                "arguments": {"name": "runtimes/1"},
+                            },
+                        }
+                    ).encode("utf-8"),
+                )
+                self.assertNotIn(m_regex, txt_buf)
+                self.assertNotIn(m_reg, txt_buf)
+
+                # 2. Streamed SSE response (execute_code).
+                _, _, txt_sse = _http_req(
+                    port,
+                    "POST",
+                    "/mcp",
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "execute_code",
+                                "arguments": {"code": "1+1"},
+                            },
+                        }
+                    ).encode("utf-8"),
+                )
+                self.assertNotIn(m_regex, txt_sse)
+                self.assertNotIn(m_reg, txt_sse)
+
+                # 3. tools/list JSON-RPC error.data payload.
+                _, _, txt_err = _http_req(
+                    port,
+                    "POST",
+                    "/mcp",
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 3,
+                            "method": "tools/list",
+                            "params": {},
+                        }
+                    ).encode("utf-8"),
+                )
+                self.assertNotIn(m_regex, txt_err)
+                self.assertNotIn(m_reg, txt_err)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                th.join(timeout=5)
+                upstream.close()
+                app.audit.close()

@@ -8,6 +8,7 @@ import json
 import os
 import tempfile
 import threading
+import time
 import tracemalloc
 import unittest
 import urllib.parse
@@ -1573,3 +1574,164 @@ class TestScrubAndAudit(unittest.TestCase):
         out_dirty = sc.scrub_text(dirty_big)
         self.assertNotIn("secret-at-end", out_dirty)
         self.assertTrue(out_dirty.endswith(" Bearer [REDACTED]"))
+
+    def test_pem_linear_scanner_equivalence_and_perf(self) -> None:
+        sc = SecretScrubber()
+        b_rsa = "-----BEGIN RSA PRIVATE KEY-----"
+        e_rsa = "-----END RSA PRIVATE KEY-----"
+        b_gen = "-----BEGIN PRIVATE KEY-----"
+        e_gen = "-----END PRIVATE KEY-----"
+
+        # Single, multiple, empty-body, and nested BEGIN-before-END cases.
+        cases = [
+            (f"{b_rsa}\nBODY\n{e_rsa}", "[REDACTED]"),
+            (f"a {b_gen}{e_gen} b", "a [REDACTED] b"),
+            (
+                f"x {b_rsa}1{e_rsa} y {b_gen}2{e_gen} z",
+                "x [REDACTED] y [REDACTED] z",
+            ),
+            (
+                f"pre {b_gen} mid {b_rsa} body {e_rsa} post",
+                "pre [REDACTED] post",
+            ),
+        ]
+        for raw, expected in cases:
+            self.assertEqual(sc.scrub_text(raw), expected)
+
+        # Unmatched, reversed, lowercase, and public-key headers keep identity.
+        unchanged_cases = [
+            f"{e_rsa}\nbody\n{b_rsa}",
+            "-----BEGIN private key-----\nabc\n-----END private key-----",
+            "-----BEGIN PUBLIC KEY-----\nabc\n-----END PUBLIC KEY-----",
+            f"{b_rsa}\nabc\n-----END PUBLIC KEY-----",
+            f"{b_gen}\nno end marker",
+        ]
+        for text in unchanged_cases:
+            self.assertIs(sc.scrub_text(text), text)
+
+        # Linear-time regression: 2,000 unmatched BEGIN markers must finish
+        # well under 100 ms (quadratic _PEM_RE previously stalled >1,400 ms).
+        unmatched_2k = f"{b_gen}\n" * 2000 + "-----END PUBLIC KEY-----"
+        t0 = time.perf_counter()
+        out_unmatched = sc.scrub_text(unmatched_2k)
+        dt_unmatched = time.perf_counter() - t0
+        self.assertIs(out_unmatched, unmatched_2k)
+        self.assertLess(dt_unmatched, 0.1)
+
+        mixed_1k = f"{b_gen}secret{e_gen} " + (f"{b_gen}\n" * 1000)
+        t1 = time.perf_counter()
+        out_mixed = sc.scrub_text(mixed_1k)
+        dt_mixed = time.perf_counter() - t1
+        self.assertEqual(
+            out_mixed, "[REDACTED] " + (f"{b_gen}\n" * 1000)
+        )
+        self.assertLess(dt_mixed, 0.1)
+
+    def test_ephemeral_secret_ring_does_not_evict_primary_secrets(self) -> None:
+        now = [100.0]
+        sc = SecretScrubber(max_entries=4, ttl_s=60.0, clock=lambda: now[0])
+        rt_tok = "runtime-proxy-token-primary-001"
+        jwt_tok = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxIn0.bare-rs256-sig"
+        sc.register_secret(rt_tok)
+        sc.register_secret(jwt_tok)
+
+        # Flood ephemeral ring far past max_entries.
+        for idx in range(80):
+            sc.register_ephemeral_secret(f"s3-presign-sig-{idx:04d}-abcdef")
+
+        # Primary tokens remain protected; newest ephemeral sig is scrubbed;
+        # oldest ephemeral sig was evicted from its own bounded ring.
+        self.assertEqual(sc.scrub_text(f"rt={rt_tok}"), "rt=[REDACTED]")
+        self.assertEqual(sc.scrub_text(f"jwt={jwt_tok}"), "jwt=[REDACTED]")
+        self.assertEqual(
+            sc.scrub_text("sig=s3-presign-sig-0079-abcdef"),
+            "sig=[REDACTED]",
+        )
+        self.assertIn(
+            "s3-presign-sig-0000-abcdef",
+            sc.scrub_text("sig=s3-presign-sig-0000-abcdef"),
+        )
+
+        # Both rings expire cleanly at TTL boundary.
+        now[0] = 160.0
+        self.assertEqual(sc.scrub_text(rt_tok), rt_tok)
+        self.assertEqual(
+            sc.scrub_text("s3-presign-sig-0079-abcdef"),
+            "s3-presign-sig-0079-abcdef",
+        )
+
+    def test_scrub_obj_dict_keys_identity_collisions_sse_and_audit(
+        self,
+    ) -> None:
+        sc = SecretScrubber()
+        reg_tok = "inert-registered-secret-token-67890"
+        regex_tok = "ya29.INERT-TEST-MARKER-12345"
+        sc.register_secret(reg_tok)
+
+        # Regex secret in dict key is scrubbed and allocates a new dict.
+        single = {regex_tok: "ok"}
+        out_single = sc.scrub_obj(single)
+        self.assertEqual(out_single, {"[REDACTED]": "ok"})
+        self.assertIsNot(out_single, single)
+
+        # Sibling container keeps identity when only a later key is dirty.
+        sibling = {"nested": "clean"}
+        mixed: dict[Any, Any] = {
+            "keep": sibling,
+            42: "num-key",
+            (1, 2): f"val-{reg_tok}",
+            f"k-{reg_tok}": [{"inner": {regex_tok: "v"}}],
+        }
+        out_mixed = sc.scrub_obj(mixed)
+        self.assertIsNot(out_mixed, mixed)
+        self.assertIs(out_mixed["keep"], sibling)
+        self.assertEqual(out_mixed[42], "num-key")
+        self.assertEqual(out_mixed[(1, 2)], "val-[REDACTED]")
+        self.assertEqual(
+            out_mixed["k-[REDACTED]"], [{"inner": {"[REDACTED]": "v"}}]
+        )
+
+        # Colliding secret keys collapse deterministically without leaking.
+        colliding = {regex_tok: "first", reg_tok: "second"}
+        out_col = sc.scrub_obj(colliding)
+        self.assertEqual(out_col, {"[REDACTED]": "second"})
+        self.assertNotIn(regex_tok, json.dumps(out_col))
+        self.assertNotIn(reg_tok, json.dumps(out_col))
+
+        # Clean dict preserves exact identity.
+        clean = {"a": {"b": [1, "ok"]}}
+        self.assertIs(sc.scrub_obj(clean), clean)
+
+        # SSE frame with secret only in a JSON object key is rebuilt.
+        key_only_frame = (
+            f'data: {{"result": {{"{regex_tok}": "ok"}}}}'
+        ).encode("utf-8")
+        out_frame, parsed, _ = process_sse_frame(
+            key_only_frame, is_execute_code=False, scrubber=sc
+        )
+        self.assertIsNot(out_frame, key_only_frame)
+        self.assertNotIn(regex_tok.encode("utf-8"), out_frame)
+        self.assertEqual(parsed, {"result": {"[REDACTED]": "ok"}})
+
+        # AuditLogger.write_event scrubs secrets in nested dict keys.
+        audit = AuditLogger(self._tmp.name, sc)
+        try:
+            audit.write_event(
+                {
+                    "request_id": "req-key-audit",
+                    "tool": "s3_list",
+                    "phase": "completed",
+                    "status": "ok",
+                    "summary": {regex_tok: "ok", reg_tok: "ok-2"},
+                }
+            )
+            with open(
+                os.path.join(self._tmp.name, "audit.jsonl"),
+                encoding="utf-8",
+            ) as fh:
+                audit_text = fh.read()
+            self.assertNotIn(regex_tok, audit_text)
+            self.assertNotIn(reg_tok, audit_text)
+            self.assertIn("[REDACTED]", audit_text)
+        finally:
+            audit.close()

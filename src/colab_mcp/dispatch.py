@@ -34,6 +34,7 @@ RATE_LIMITS: dict[str, int] = {
     "runtime_create": 4,
     "token_inject": 10,
     "s3_presign": 30,
+    "s3_list": 60,
 }
 SUPPORTED_METHODS = ("initialize", "ping", "tools/list", "tools/call")
 
