@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import re
 import socket
 import threading
 import time
@@ -129,38 +130,103 @@ def _parse_connection_info(
     return url, token
 
 
-def _next_json_start(val: str, start: int) -> int:
-    brace = val.find("{", start)
-    bracket = val.find("[", start)
-    if brace == -1:
-        return bracket
-    if bracket == -1:
-        return brace
-    return min(brace, bracket)
+_EMBEDDED_TARGET_RE = re.compile(
+    r'(?:"(?P<conn>connectionInfo)"[ \t\r\n]*:[ \t\r\n]*\{)'
+    r'|(?:"(?P<text>text)"[ \t\r\n]*:[ \t\r\n]*")'
+)
+_JSON_STRING_RE = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"')
+_JSON_SPAN_TOKEN_RE = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"|[{}]')
+
+
+def _scan_brace_span(
+    val: str, start: int, cache: dict[int, int | None]
+) -> int | None:
+    """Return end index of the balanced JSON object starting at start."""
+    if start in cache:
+        return cache[start]
+    stack: list[int] = []
+    for match in _JSON_SPAN_TOKEN_RE.finditer(val, start):
+        tok = match.group(0)
+        if tok == "{":
+            stack.append(match.start())
+        elif tok == "}" and stack:
+            open_pos = stack.pop()
+            end_pos = match.end()
+            cache[open_pos] = end_pos
+            if not stack:
+                return end_pos
+    for open_pos in stack:
+        cache[open_pos] = None
+    return cache.get(start)
+
+
+def _redact_embedded_text(
+    val: str, vstart: int, scrubber: SecretScrubber
+) -> tuple[str | None, int]:
+    """Decode and redact a double-encoded JSON text literal at vstart."""
+    str_match = _JSON_STRING_RE.match(val, vstart)
+    if str_match is None:
+        return None, vstart + 1
+    vend = str_match.end()
+    raw_str = val[vstart:vend]
+    if "connectionInfo" not in raw_str and "\\u" not in raw_str:
+        return None, vend
+    try:
+        decoded = json.loads(raw_str)
+    except (json.JSONDecodeError, RecursionError):
+        return None, vstart + 1
+    if isinstance(decoded, str):
+        redacted = _redact_json_text(decoded, scrubber)
+        if redacted is not None:
+            return json.dumps(redacted, ensure_ascii=False), vend
+    return None, vend
 
 
 def _redact_embedded_json(val: str, scrubber: SecretScrubber) -> str | None:
-    decoder = json.JSONDecoder()
     out_parts: list[str] = []
     emit_pos = 0
     scan_pos = 0
     changed = False
     n = len(val)
+    span_cache: dict[int, int | None] = {}
+    fail_pos = -1
     while scan_pos < n:
-        idx = _next_json_start(val, scan_pos)
-        if idx == -1:
+        match = _EMBEDDED_TARGET_RE.search(val, scan_pos)
+        if match is None:
             break
-        try:
-            nested, end = decoder.raw_decode(val, idx)
-        except json.JSONDecodeError:
-            scan_pos = idx + 1
+        vstart = match.end() - 1
+        if match.group("text") is not None:
+            replacement, next_pos = _redact_embedded_text(
+                val, vstart, scrubber
+            )
+            if replacement is not None:
+                out_parts.append(val[emit_pos:vstart])
+                out_parts.append(replacement)
+                emit_pos = next_pos
+                changed = True
+            scan_pos = next_pos
             continue
-        if _redact_connection_tokens(nested, scrubber):
-            out_parts.append(val[emit_pos:idx])
-            out_parts.append(json.dumps(nested, ensure_ascii=False))
-            emit_pos = end
+        vend = _scan_brace_span(val, vstart, span_cache)
+        if vend is None or (vstart < fail_pos < vend):
+            scan_pos = vstart + 1
+            continue
+        try:
+            conn_info = json.loads(val[vstart:vend])
+        except json.JSONDecodeError as exc:
+            fail_pos = max(fail_pos, vstart + exc.pos)
+            scan_pos = vstart + 1
+            continue
+        except RecursionError:
+            scan_pos = vstart + 1
+            continue
+        if isinstance(conn_info, dict) and _redact_connection_tokens(
+            {"connectionInfo": conn_info}, scrubber
+        ):
+            out_parts.append(val[emit_pos:vstart])
+            out_parts.append(json.dumps(conn_info, ensure_ascii=False))
+            emit_pos = vend
             changed = True
-        scan_pos = end
+        scan_pos = vend
     if not changed:
         return None
     out_parts.append(val[emit_pos:])
@@ -174,12 +240,16 @@ def _redact_json_text(val: str, scrubber: SecretScrubber) -> str | None:
     if val.lstrip().startswith(("{", "[")):
         try:
             nested = json.loads(val)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, RecursionError):
             pass
         else:
             if _redact_connection_tokens(nested, scrubber):
-                return json.dumps(nested, ensure_ascii=False)
-            return None
+                try:
+                    return json.dumps(nested, ensure_ascii=False)
+                except RecursionError:
+                    pass
+            else:
+                return None
     return _redact_embedded_json(val, scrubber)
 
 
@@ -190,32 +260,33 @@ def _redact_connection_tokens(obj: Any, scrubber: SecretScrubber) -> bool:
     get_runtime_connection_info() (scrub_response=False) can still read the
     raw proxy token before registering it.
     """
-    if isinstance(obj, list):
-        changed = False
-        for item in obj:
-            if _redact_connection_tokens(item, scrubber):
-                changed = True
-        return changed
-    if not isinstance(obj, dict):
-        return False
     changed = False
-    conn_info = obj.get("connectionInfo")
-    if isinstance(conn_info, dict):
-        tok = conn_info.get("token")
-        if isinstance(tok, str) and tok and tok != "[REDACTED]":
-            scrubber.register_secret(tok)
-            conn_info["token"] = "[REDACTED]"
-            changed = True
-    for key, val in obj.items():
-        # Colab MCP embeds JSON-stringified runtime payloads in content[].text;
-        # parse and redact them before returning scrubbed 2xx responses.
-        if key == "text" and isinstance(val, str):
-            redacted = _redact_json_text(val, scrubber)
-            if redacted is not None:
-                obj["text"] = redacted
+    stack: list[Any] = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, list):
+            stack.extend(cur)
+            continue
+        if not isinstance(cur, dict):
+            continue
+        conn_info = cur.get("connectionInfo")
+        if isinstance(conn_info, dict):
+            tok = conn_info.get("token")
+            if isinstance(tok, str) and tok and tok != "[REDACTED]":
+                scrubber.register_secret(tok)
+                conn_info["token"] = "[REDACTED]"
                 changed = True
-        elif _redact_connection_tokens(val, scrubber):
-            changed = True
+        for key, val in cur.items():
+            # Colab MCP embeds JSON-stringified runtime payloads in
+            # content[].text; parse and redact them before returning
+            # scrubbed 2xx responses.
+            if key == "text" and isinstance(val, str):
+                redacted = _redact_json_text(val, scrubber)
+                if redacted is not None:
+                    cur["text"] = redacted
+                    changed = True
+            elif isinstance(val, (dict, list)):
+                stack.append(val)
     return changed
 
 
