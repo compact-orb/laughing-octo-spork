@@ -231,5 +231,8 @@ class TestConfig(unittest.TestCase):
                     "secret_access_key": "sk",
                 },
             )
-            with self.assertRaises(ConfigError):
+            with self.assertRaises(ConfigError) as ctx:
                 load_config(self._env())
+            if bad_bucket in (".", ".."):
+                self.assertIn("'.'", str(ctx.exception))
+                self.assertIn("'..'", str(ctx.exception))

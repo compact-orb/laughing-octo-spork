@@ -34,7 +34,7 @@ MCP Client
 | `colab_adc.json` | Yes | `authorized_user`, `client_id`, `client_secret`, `refresh_token`, `quota_project_id` |
 | `gcp_sa.json` | No | `service_account`, HTTPS `token_uri`, RSA `private_key`, `project_id`, `client_email` |
 | `github_app.json` + `.pem` | No (pair) | Digits `app_id`/`installation_id`, parseable RSA PEM |
-| `bunny_s3.json` | No | `region`, `bucket`, `access_key_id`, `secret_access_key` |
+| `bunny_s3.json` | No | Lowercase DNS-label `region`, `bucket` (rejects `.`, `..`, whitespace, `/`, `?`, `#`, control chars), `access_key_id`, `secret_access_key` |
 
 Missing optional files mark that provider `unconfigured` in `/healthz` and
 return `auth_error` when called.
@@ -44,10 +44,14 @@ return `auth_error` when called.
 - Streamable HTTP (`POST /mcp`), JSON-RPC `2.0`, protocol `2025-03-26`.
 - `POST /mcp` enforces `MAX_POST_BODY_BYTES = 1024 * 1024` (HTTP `413` with
   `-32700`), decodes `Transfer-Encoding: chunked` via `ChunkedDecoder`, returns
-  HTTP `400` with `-32700` on missing/invalid `Content-Length`, malformed
-  chunked framing, or invalid JSON, and HTTP `400` with `-32600` on non-object
-  or non-`2.0` JSON-RPC payloads, missing string `method`, invalid `id` types,
-  or non-printable ASCII `X-Request-ID`/`Mcp-Session-Id` headers.
+  HTTP `400` with `-32700` on conflicting `Transfer-Encoding` and
+  `Content-Length`, duplicate or missing/invalid `Content-Length`, unsupported
+  `Transfer-Encoding`, malformed chunked framing, truncated `Content-Length`
+  bodies, or invalid JSON, and HTTP `400` with `-32600` on non-object or
+  non-`2.0` JSON-RPC payloads, missing string `method`, invalid `id` types, or
+  non-printable ASCII `X-Request-ID`/`Mcp-Session-Id` headers. Echoed
+  `Mcp-Session-Id` response headers drop non-printable-ASCII values via
+  `is_safe_header_value`.
 - `GET /mcp` returns `405` (`Allow: POST, DELETE`); `DELETE /mcp` returns
   `204`; unknown routes return `404`; any `notifications/*` or `id`-less
   request returns HTTP `202`; unrecognized methods return JSON-RPC `-32601`;
@@ -75,19 +79,21 @@ return `auth_error` when called.
 - Pre-flight `started` writes fail closed for `create_runtime`,
   `create_session`, `execute_code`, `inject_gcp_token`, `inject_github_token`,
   and `s3_presign`; teardown and read-only calls degrade to `stderr`.
-- Post-call audit write failure sets `"audit_degraded": true` on non-streamed
-  responses only; an already-started `execute_code` SSE stream cannot be
-  modified.
+- Post-call audit write failure sets `"audit_degraded": true` via
+  `_mark_audit_degraded` in `result` or `error.data` on non-streamed responses
+  only (creating `error.data` when absent and skipping non-dict `error.data`);
+  an already-started `execute_code` SSE stream cannot be modified.
 - `SecretScrubber` maintains a non-expiring static set
   (`register_static_secret()`) for host-owned credentials (ADC refresh token
   and client secret, S3 secret key, configured provider PEMs) plus dual
   64-entry 90-minute TTL rings — primary (`register_secret()`) for
-  runtime/OAuth tokens and ephemeral (`register_ephemeral_secret()`) for S3
-  presigned signatures — with each ring's 64-entry cap shared by raw and
-  URL-encoded forms (up to 32 distinct secrets per ring when both forms
-  differ), alongside linear-pass PEM scrubbing (`_scrub_pem()`), string
-  dict-key scrubbing (`_scrub_dict_with_snapshot()`), and regex backstops for
-  Google/GitHub/Bearer/SigV4/Colab tokens and AWS query params.
+  runtime/OAuth tokens and ephemeral (`register_ephemeral_secret()`) for
+  `s3_presign` and `s3_list` (`ListObjectsV2`) SigV4 signatures — with each
+  ring's 64-entry cap shared by raw and URL-encoded forms (up to 32 distinct
+  secrets per ring when both forms differ), alongside linear-pass PEM scrubbing
+  (`_scrub_pem()`), string dict-key scrubbing (`_scrub_dict_with_snapshot()`),
+  and regex backstops for Google/GitHub/Bearer/SigV4/Colab tokens and AWS query
+  params.
 - Records cap at 8 KiB with `"truncated": true` via a 5-stage fallback
   (truncate `summary` strings to 256 chars, omit `summary`, truncate non-fixed
   envelope strings to 256 chars, drop non-envelope keys, shrink remaining
