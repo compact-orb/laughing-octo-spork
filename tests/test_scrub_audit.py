@@ -1740,3 +1740,17 @@ class TestScrubAndAudit(unittest.TestCase):
             self.assertIn("[REDACTED]", audit_text)
         finally:
             audit.close()
+
+    def test_aws_query_param_backstop_is_case_insensitive(self) -> None:
+        sc = SecretScrubber()
+        sample = (
+            "https://s3.example/k?x-amz-signature=sig123"
+            "&X-AMZ-CREDENTIAL=cred456"
+            "&x-amz-security-token=tok789"
+            "&awsaccesskeyid=AKIA999"
+        )
+        out = sc.scrub_text(sample)
+        for leaked in ("sig123", "cred456", "tok789", "AKIA999"):
+            self.assertNotIn(leaked, out)
+        self.assertIn("x-amz-signature=[REDACTED]", out)
+        self.assertIn("awsaccesskeyid=[REDACTED]", out)

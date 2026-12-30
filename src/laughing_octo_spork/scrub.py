@@ -34,14 +34,22 @@ _CI_REGEX_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
         re.compile(r"(?i)(X-Colab-Runtime-Proxy-Token[:=]\s*)[^\s\"',}]+"),
         r"\1[REDACTED]",
     ),
+    (
+        "x-amz-",
+        re.compile(
+            r"(?i)(X-Amz-Signature|X-Amz-Credential|"
+            r"X-Amz-Security-Token)=[^&\s\"']+"
+        ),
+        r"\1=[REDACTED]",
+    ),
+    (
+        "awsaccesskeyid=",
+        re.compile(r"(?i)(AWSAccessKeyId)=[^&\s\"']+"),
+        r"\1=[REDACTED]",
+    ),
 )
 _CI_CUE_CHUNK_CHARS = 32768
 _CI_CUE_OVERLAP_CHARS = max(len(cue) for cue, _, _ in _CI_REGEX_RULES) - 1
-_AWS_QUERY_RE = re.compile(
-    r"(X-Amz-Signature|X-Amz-Credential|"
-    r"X-Amz-Security-Token|AWSAccessKeyId)=[^&\s\"']+"
-)
-_AWS_QUERY_REPL = r"\1=[REDACTED]"
 
 
 def _matching_ci_rules(
@@ -211,8 +219,6 @@ class SecretScrubber:
             out = pattern.sub(repl, out)
         for pattern, repl in _matching_ci_rules(out):
             out = pattern.sub(repl, out)
-        if "X-Amz-" in out or "AWSAccessKeyId=" in out:
-            out = _AWS_QUERY_RE.sub(_AWS_QUERY_REPL, out)
         # Preserve original identity when unchanged; callers (e.g. sse.py)
         # rely on `is not` checks for copy-on-write fast paths.
         return text if out == text else out

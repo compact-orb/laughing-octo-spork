@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import collections
 import http.client
+import re
 import selectors
 import socket
 import ssl
@@ -21,6 +22,7 @@ MAX_ERROR_BODY_CHARS = 300
 MAX_IDLE_PER_HOST = 4
 MAX_IDLE_HOSTS = 16
 IDLE_CONNECTION_TTL_S = 60.0
+_HEX_CHUNK_SIZE_RE = re.compile(rb"[0-9A-Fa-f]+")
 
 STALE_SOCKET_ERRORS = (
     http.client.RemoteDisconnected,
@@ -499,15 +501,12 @@ class ChunkedDecoder:
             raise http.client.HTTPException("chunk size line too long")
         raw_line = bytes(self._buf[:nl])
         del self._buf[: nl + 2]
-        size_part = raw_line.split(b";", 1)[0].strip()
+        size_part = raw_line.split(b";", 1)[0].strip(b" \t")
         if not size_part:
             raise http.client.HTTPException("empty chunk size")
-        try:
-            size = int(size_part, 16)
-        except ValueError as exc:
-            raise http.client.HTTPException("invalid chunk size") from exc
-        if size < 0:
-            raise http.client.HTTPException("negative chunk size")
+        if _HEX_CHUNK_SIZE_RE.fullmatch(size_part) is None:
+            raise http.client.HTTPException("invalid chunk size")
+        size = int(size_part, 16)
         if size == 0:
             self._state = "trailers"
         else:

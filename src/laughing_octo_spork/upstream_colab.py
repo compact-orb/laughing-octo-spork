@@ -493,7 +493,7 @@ class UpstreamColabClient:
             )
         res = body.get("result")
         if not isinstance(res, dict) or res.get("isError"):
-            msg = self._scrubber.scrub_text(json.dumps(res)[:300])
+            msg = self._scrubber.scrub_text(json.dumps(res))[:300]
             raise BrokerError(
                 "runtime_not_found",
                 f"get_runtime failed for '{runtime_id}': {msg}",

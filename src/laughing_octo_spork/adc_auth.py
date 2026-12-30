@@ -13,7 +13,12 @@ from dataclasses import dataclass
 from typing import Callable, NoReturn
 
 from .config import BrokerError, ColabAdcConfig
-from .http_transport import close_quietly, open_connection, read_bounded
+from .http_transport import (
+    close_quietly,
+    open_connection,
+    read_bounded,
+    scrub_error_body,
+)
 from .scrub import SecretScrubber
 
 __all__ = [
@@ -143,8 +148,8 @@ class AdcTokenCache:
         close_quietly(conn)
 
     def _raise_adc_http_error(self, status: int, raw: bytes) -> NoReturn:
-        err_body = self._scrubber.scrub_text(
-            raw.decode("utf-8", errors="replace").strip()[:300]
+        err_body = scrub_error_body(
+            raw.decode("utf-8", errors="replace").strip(), self._scrubber
         )
         detail = (
             f"HTTP {status}: {err_body}" if err_body else f"HTTP {status}"

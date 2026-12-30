@@ -319,6 +319,7 @@ def list_objects(
         date_stamp=date_stamp,
         scope=scope,
     )
+    scrubber.register_ephemeral_secret(sig)
     auth = (
         f"AWS4-HMAC-SHA256 Credential={cfg.access_key_id}/{scope}, "
         f"SignedHeaders={signed_hdrs}, Signature={sig}"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 
@@ -210,14 +211,29 @@ def _load_github_app(json_path: str, pem_path: str) -> GitHubAppConfig | None:
     )
 
 
+_S3_REGION_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$")
+_S3_BUCKET_BAD_RE = re.compile(r"[\s/?#\x00-\x1f\x7f]")
+
+
 def _load_bunny_s3(path: str) -> BunnyS3Config | None:
     if not os.path.exists(path):
         return None
     fname = os.path.basename(path)
     data = _read_json(path)
+    region = _req_str(data, "region", fname)
+    if _S3_REGION_RE.fullmatch(region) is None:
+        raise ConfigError(
+            f"{fname}: 'region' must be a lowercase DNS label"
+        )
+    bucket = _req_str(data, "bucket", fname)
+    if bucket in (".", "..") or _S3_BUCKET_BAD_RE.search(bucket) is not None:
+        raise ConfigError(
+            f"{fname}: 'bucket' must not contain whitespace, '/', '?', '#', "
+            "or control characters"
+        )
     return BunnyS3Config(
-        region=_req_str(data, "region", fname),
-        bucket=_req_str(data, "bucket", fname),
+        region=region,
+        bucket=bucket,
         access_key_id=_req_str(data, "access_key_id", fname),
         secret_access_key=_req_str(data, "secret_access_key", fname),
     )
@@ -231,13 +247,12 @@ def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
         or "127.0.0.1"
     )
     raw_port = environ.get("LAUGHING_OCTO_SPORK_PORT", "8003").strip()
-    try:
-        port = int(raw_port)
-    except ValueError as exc:
+    port = parse_ascii_uint(raw_port)
+    if port is None:
         raise ConfigError(
             f"invalid LAUGHING_OCTO_SPORK_PORT '{raw_port}': "
             "must be an integer in 1..65535"
-        ) from exc
+        )
     if not (1 <= port <= 65535):
         raise ConfigError(
             f"LAUGHING_OCTO_SPORK_PORT out of range ({port}): must be 1..65535"

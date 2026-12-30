@@ -642,15 +642,17 @@ class BrokerApp:
             )
         else:
             out_bytes = 0
+        is_up_err = _is_upstream_error_body(body)
         degraded = self._write_completed(
             self._audit_record(
                 request_id=request_id,
                 tool=tool,
                 phase="completed",
-                status="ok",
+                status="error" if is_up_err else "ok",
                 duration_ms=dur_ms,
                 runtime_id=rt_str,
                 execution_id=ex_str,
+                error_class="upstream_error" if is_up_err else None,
                 upstream_status=up_status,
                 bytes_in=bytes_in,
                 bytes_out=out_bytes,
@@ -796,7 +798,21 @@ class BrokerApp:
                 sem.release()
 
 
+def _is_upstream_error_body(body: Any) -> bool:
+    if not isinstance(body, dict):
+        return False
+    if body.get("error") is not None:
+        return True
+    res = body.get("result")
+    return isinstance(res, dict) and bool(res.get("isError"))
+
+
+def _is_safe_header_value(value: str) -> bool:
+    return "\r" not in value and "\n" not in value and "\x00" not in value
+
+
 def _session_header(up_hdrs: dict[str, str]) -> dict[str, str]:
-    if "mcp-session-id" in up_hdrs:
-        return {"Mcp-Session-Id": up_hdrs["mcp-session-id"]}
+    val = up_hdrs.get("mcp-session-id")
+    if isinstance(val, str) and _is_safe_header_value(val):
+        return {"Mcp-Session-Id": val}
     return {}

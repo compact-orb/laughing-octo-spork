@@ -365,3 +365,18 @@ class TestAdcAuth(unittest.TestCase):
                 "(re-authenticate colab_adc.json)", ctx.exception.message
             )
             self.assertIn(expected_substr, ctx.exception.message)
+
+    def test_adc_error_scrubs_secret_spanning_truncation_boundary(self) -> None:
+        scrubber = SecretScrubber()
+        secret = "adc-boundary-secret-0123456789abcdef"
+        scrubber.register_secret(secret)
+        payload = ("x" * 290 + secret + "tail").encode("utf-8")
+        with FakeUpstreamServer() as srv:
+            srv.add_raw_route("POST", "/token", 400, payload)
+            cache = AdcTokenCache(
+                _adc(), scrubber, token_url=f"{srv.url}/token"
+            )
+            with self.assertRaises(BrokerError) as ctx:
+                cache.get_access_token()
+            self.assertNotIn("adc-boundary-secret", ctx.exception.message)
+            self.assertIn("[REDACTED]", ctx.exception.message)

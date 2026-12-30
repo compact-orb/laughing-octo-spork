@@ -200,3 +200,36 @@ class TestConfig(unittest.TestCase):
                 _req_digits(
                     {"app_id": bad_val}, "app_id", "github_app.json"
                 )
+
+    def test_port_and_bunny_s3_strict_validation(self) -> None:
+        write_json(os.path.join(self.creds, "colab_adc.json"), _valid_adc())
+        for bad_port in ("8_0_0_3", "８００３", "+8003"):
+            with self.assertRaises(ConfigError):
+                load_config(self._env(LAUGHING_OCTO_SPORK_PORT=bad_port))
+
+        s3_path = os.path.join(self.creds, "bunny_s3.json")
+        for bad_region in ("sg/evil", "SG", "-sg", "sg-", "sg?x=1"):
+            write_json(
+                s3_path,
+                {
+                    "region": bad_region,
+                    "bucket": "zone-1",
+                    "access_key_id": "ak",
+                    "secret_access_key": "sk",
+                },
+            )
+            with self.assertRaises(ConfigError):
+                load_config(self._env())
+
+        for bad_bucket in ("a/b", "a?b", "a#b", "a b", "..", "."):
+            write_json(
+                s3_path,
+                {
+                    "region": "sg",
+                    "bucket": bad_bucket,
+                    "access_key_id": "ak",
+                    "secret_access_key": "sk",
+                },
+            )
+            with self.assertRaises(ConfigError):
+                load_config(self._env())

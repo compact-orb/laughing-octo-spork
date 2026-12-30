@@ -49,8 +49,9 @@ class TestUpstreamColab(unittest.TestCase):
         with self.assertRaises(http.client.IncompleteRead):
             dec2.finish()
 
-        with self.assertRaises(http.client.HTTPException):
-            ChunkedDecoder().feed(b"ZZZZ\r\n")
+        for bad_chunk in (b"ZZZZ\r\n", b"1_0\r\n", b"+5\r\n", b"0x5\r\n"):
+            with self.assertRaises(http.client.HTTPException):
+                ChunkedDecoder().feed(bad_chunk)
 
         with self.assertRaises(http.client.HTTPException):
             ChunkedDecoder().feed(b"1\r\naXX")
@@ -1230,5 +1231,40 @@ class TestUpstreamColab(unittest.TestCase):
                     ],
                     "[REDACTED]",
                 )
+            finally:
+                client.close()
+
+    def test_get_runtime_error_scrubs_secret_past_300_chars(self) -> None:
+        scrubber = SecretScrubber()
+        secret = "rt-boundary-secret-0123456789abcdef"
+        scrubber.register_secret(secret)
+        with FakeUpstreamServer() as srv:
+            srv.add_json_route(
+                "POST", "/token", 200, {"access_token": "ya29.a"}
+            )
+            srv.add_json_route(
+                "POST",
+                "/mcp",
+                200,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {
+                        "isError": True,
+                        "detail": ("x" * 255) + secret + "tail",
+                    },
+                },
+            )
+            client = UpstreamColabClient(
+                _adc(),
+                scrubber,
+                mcp_url=f"{srv.url}/mcp",
+                token_url=f"{srv.url}/token",
+            )
+            try:
+                with self.assertRaises(BrokerError) as ctx:
+                    client.get_runtime_connection_info("rt-1", "req-b")
+                self.assertNotIn("rt-boundary-secret", ctx.exception.message)
+                self.assertIn("[REDACTED]", ctx.exception.message)
             finally:
                 client.close()

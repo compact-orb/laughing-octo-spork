@@ -302,6 +302,20 @@ class BoundedThreadingHTTPServer(http.server.HTTPServer):
             )
 
 
+def _is_safe_header_text(value: str) -> bool:
+    return "\r" not in value and "\n" not in value and "\x00" not in value
+
+
+def _is_single_chunked_te(te_headers: list[str]) -> bool:
+    codings = [
+        part.strip().lower()
+        for hdr in te_headers
+        for part in hdr.split(",")
+        if part.strip()
+    ]
+    return codings == ["chunked"]
+
+
 class McpRequestHandler(http.server.BaseHTTPRequestHandler):
     """HTTP/1.1 handler forcing Connection: close behind loopback proxy."""
 
@@ -317,6 +331,13 @@ class McpRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def log_message(self, format: str, *args: Any) -> None:
         return
+
+    def _send_extra_headers(
+        self, extra_headers: dict[str, str] | None
+    ) -> None:
+        for k, v in (extra_headers or {}).items():
+            if _is_safe_header_text(k) and _is_safe_header_text(v):
+                self.send_header(k, v)
 
     def _send_json(
         self,
@@ -336,8 +357,7 @@ class McpRequestHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Connection", "close")
-            for k, v in (extra_headers or {}).items():
-                self.send_header(k, v)
+            self._send_extra_headers(extra_headers)
             self.end_headers()
             self.wfile.write(body)
         except _CLIENT_DISCONNECT_ERRORS:
@@ -350,8 +370,7 @@ class McpRequestHandler(http.server.BaseHTTPRequestHandler):
             self.send_response(status)
             self.send_header("Content-Length", "0")
             self.send_header("Connection", "close")
-            for k, v in (extra_headers or {}).items():
-                self.send_header(k, v)
+            self._send_extra_headers(extra_headers)
             self.end_headers()
         except _CLIENT_DISCONNECT_ERRORS:
             return
@@ -378,10 +397,21 @@ class McpRequestHandler(http.server.BaseHTTPRequestHandler):
         return bytes(out), 200, None
 
     def _read_post_body(self) -> tuple[bytes | None, int, str | None]:
-        te = self.headers.get("Transfer-Encoding", "").lower()
-        if "chunked" in te:
+        te_headers = self.headers.get_all("Transfer-Encoding") or []
+        cl_headers = self.headers.get_all("Content-Length") or []
+        if te_headers and cl_headers:
+            return (
+                None,
+                400,
+                "conflicting Transfer-Encoding and Content-Length headers",
+            )
+        if te_headers:
+            if not _is_single_chunked_te(te_headers):
+                return None, 400, "unsupported Transfer-Encoding header"
             return self._read_chunked_body()
-        raw_len = self.headers.get("Content-Length")
+        if len(cl_headers) > 1:
+            return None, 400, "duplicate Content-Length headers"
+        raw_len = cl_headers[0] if cl_headers else None
         length = parse_ascii_uint(raw_len) if raw_len is not None else None
         if length is None:
             return (
@@ -396,7 +426,10 @@ class McpRequestHandler(http.server.BaseHTTPRequestHandler):
                 413,
                 f"request body exceeds {MAX_POST_BODY_BYTES} byte limit",
             )
-        return self.rfile.read(length), 200, None
+        data = self.rfile.read(length)
+        if len(data) != length:
+            return None, 400, "unexpected EOF in request body"
+        return data, 200, None
 
     def do_GET(self) -> None:
         path = self.path.split("?", 1)[0]
@@ -448,6 +481,12 @@ class McpRequestHandler(http.server.BaseHTTPRequestHandler):
             return
         request_id = self.headers.get("X-Request-ID") or str(uuid.uuid4())
         session_id = self.headers.get("Mcp-Session-Id")
+        if session_id is not None and not _is_safe_header_text(session_id):
+            self._send_json(
+                400,
+                _jsonrpc_error(None, -32600, "invalid Mcp-Session-Id header"),
+            )
+            return
         try:
             msg = json.loads(raw_body.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
@@ -469,8 +508,9 @@ class McpRequestHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Transfer-Encoding", "chunked")
             self.send_header("Connection", "close")
-            if "mcp-session-id" in hdrs:
-                self.send_header("Mcp-Session-Id", hdrs["mcp-session-id"])
+            sess = hdrs.get("mcp-session-id")
+            if isinstance(sess, str) and _is_safe_header_text(sess):
+                self.send_header("Mcp-Session-Id", sess)
             self.end_headers()
 
         def _write_sse(data: bytes) -> None:

@@ -19,6 +19,7 @@ import unittest
 from typing import Any
 from unittest import mock
 
+from laughing_octo_spork import dispatch
 from laughing_octo_spork.audit import AuditLogger, AuditWriteError
 from laughing_octo_spork.config import (
     AppConfig,
@@ -2723,6 +2724,115 @@ class TestServer(unittest.TestCase):
                 )
                 self.assertNotIn(m_regex, txt_err)
                 self.assertNotIn(m_reg, txt_err)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                th.join(timeout=5)
+                upstream.close()
+                app.audit.close()
+
+    def test_http_framing_header_injection_and_upstream_error_audit(
+        self,
+    ) -> None:
+        with FakeUpstreamServer() as up:
+            up.add_json_route("POST", "/token", 200, {"access_token": "ya29.a"})
+            up.add_json_route(
+                "POST",
+                "/mcp",
+                200,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 9,
+                    "error": {"code": -32001, "message": "upstream boom"},
+                },
+            )
+            cfg = _cfg(self._tmp.name)
+            sc = SecretScrubber()
+            upstream = UpstreamColabClient(
+                cfg.colab_adc,
+                sc,
+                mcp_url=f"{up.url}/mcp",
+                token_url=f"{up.url}/token",
+            )
+            app = BrokerApp(cfg, upstream=upstream, scrubber=sc)
+            srv, th, port = self._start_server(app)
+            try:
+                raw_bad_reqs = (
+                    (
+                        b"POST /mcp HTTP/1.1\r\nHost: localhost\r\n"
+                        b"Transfer-Encoding: chunked\r\n"
+                        b"Content-Length: 2\r\n\r\n0\r\n\r\n",
+                        b"conflicting Transfer-Encoding",
+                    ),
+                    (
+                        b"POST /mcp HTTP/1.1\r\nHost: localhost\r\n"
+                        b"Content-Length: 2\r\nContent-Length: 4\r\n\r\n{}",
+                        b"duplicate Content-Length",
+                    ),
+                    (
+                        b"POST /mcp HTTP/1.1\r\nHost: localhost\r\n"
+                        b"Transfer-Encoding: gzip\r\n\r\n",
+                        b"unsupported Transfer-Encoding",
+                    ),
+                    (
+                        b"POST /mcp HTTP/1.1\r\nHost: localhost\r\n"
+                        b"Content-Length: 100\r\n\r\n{}",
+                        b"unexpected EOF",
+                    ),
+                )
+                for raw_req, expected in raw_bad_reqs:
+                    with socket.create_connection(
+                        ("127.0.0.1", port), timeout=3.0
+                    ) as sock:
+                        sock.sendall(raw_req)
+                        sock.shutdown(socket.SHUT_WR)
+                        resp_bytes = b""
+                        while True:
+                            chunk = sock.recv(4096)
+                            if not chunk:
+                                break
+                            resp_bytes += chunk
+                    self.assertIn(b"HTTP/1.1 400", resp_bytes)
+                    self.assertIn(expected, resp_bytes)
+
+                # Unsafe CR/LF in upstream Mcp-Session-Id is dropped.
+                self.assertEqual(
+                    dispatch._session_header(
+                        {"mcp-session-id": "ok\r\nX-Injected: 1"}
+                    ),
+                    {},
+                )
+                self.assertEqual(
+                    dispatch._session_header({"mcp-session-id": "clean-id"}),
+                    {"Mcp-Session-Id": "clean-id"},
+                )
+
+                # Upstream JSON-RPC error on HTTP 200 is audited as error.
+                st, _, _ = _http_req(
+                    port,
+                    "POST",
+                    "/mcp",
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 9,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "list_runtimes",
+                                "arguments": {},
+                            },
+                        }
+                    ).encode("utf-8"),
+                )
+                self.assertEqual(st, 200)
+                with open(
+                    os.path.join(self._tmp.name, "audit.jsonl"),
+                    encoding="utf-8",
+                ) as fh:
+                    recs = [json.loads(line) for line in fh if line.strip()]
+                comp = [r for r in recs if r.get("phase") == "completed"]
+                self.assertEqual(comp[-1]["status"], "error")
+                self.assertEqual(comp[-1]["error_class"], "upstream_error")
             finally:
                 srv.shutdown()
                 srv.server_close()

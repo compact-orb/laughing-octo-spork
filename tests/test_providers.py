@@ -988,3 +988,40 @@ class TestProviders(unittest.TestCase):
         self.assertEqual(calls[0], 1)
         self.assertEqual(len(errs), 1)
         self.assertEqual(errs[0].error_class, "upstream_error")
+
+    def test_bunny_s3_list_objects_registers_ephemeral_signature(self) -> None:
+        cfg = BunnyS3Config(
+            region="sg",
+            bucket="my-zone",
+            access_key_id="ak-list-sig",
+            secret_access_key="sk-list-sig-secret",
+        )
+        captured_sig = [""]
+        with FakeUpstreamServer() as srv:
+            def _echo_sig(
+                req: http.server.BaseHTTPRequestHandler, _raw: bytes
+            ) -> None:
+                auth = req.headers.get("Authorization", "")
+                sig = auth.split("Signature=", 1)[1]
+                captured_sig[0] = sig
+                body = (
+                    f"<Error><Code>SignatureDoesNotMatch</Code>"
+                    f"<Message>bad sig {sig}</Message></Error>"
+                ).encode("utf-8")
+                req.send_response(403)
+                req.send_header("Content-Type", "application/xml")
+                req.send_header("Content-Length", str(len(body)))
+                req.end_headers()
+                req.wfile.write(body)
+                req.wfile.flush()
+
+            srv.add_route("GET", "/my-zone", _echo_sig)
+            with self.assertRaises(BrokerError) as ctx:
+                bunny_s3.list_objects(
+                    cfg,
+                    self.scrubber,
+                    endpoint_override=srv.url,
+                )
+        self.assertTrue(captured_sig[0])
+        self.assertNotIn(captured_sig[0], ctx.exception.message)
+        self.assertIn("[REDACTED]", ctx.exception.message)
