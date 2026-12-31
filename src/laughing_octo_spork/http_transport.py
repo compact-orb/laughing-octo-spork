@@ -153,9 +153,14 @@ def read_bounded(
     max_bytes: int,
     label: str = "upstream",
 ) -> bytes:
-    """Read an HTTP response body up to max_bytes, raising on overflow."""
+    """Read an HTTP response body up to max_bytes, verifying length."""
     length = getattr(resp, "length", None)
-    if isinstance(length, int) and length > max_bytes:
+    expected_length = (
+        length
+        if isinstance(length, int) and not isinstance(length, bool)
+        else None
+    )
+    if expected_length is not None and expected_length > max_bytes:
         raise BrokerError(
             "upstream_error",
             f"{label} response exceeds {max_bytes} byte limit",
@@ -165,6 +170,12 @@ def read_bounded(
         raise BrokerError(
             "upstream_error",
             f"{label} response exceeds {max_bytes} byte limit",
+        )
+    if expected_length is not None and len(data) < expected_length:
+        raise BrokerError(
+            "upstream_error",
+            f"{label} response truncated "
+            f"(expected {expected_length} bytes, got {len(data)})",
         )
     return data
 
@@ -201,15 +212,17 @@ def close_quietly(conn: http.client.HTTPConnection) -> None:
 
 
 def abort_http_conn(conn: http.client.HTTPConnection) -> None:
-    """Shutdown and close an active HTTPConnection to unblock I/O."""
+    """Shutdown an active HTTPConnection socket so its worker unblocks.
+
+    Call SHUT_RDWR only (never close) so the owning worker thread remains
+    the sole closer of the fd and blocked epoll/select waits wake cleanly.
+    """
     sock = getattr(conn, "sock", None)
     if sock is not None:
         try:
-            # SHUT_RDWR wakes threads blocked in read/write before close().
             sock.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
-    close_quietly(conn)
 
 
 def parse_pool_target(url: str) -> tuple[HostKey | None, str]:
@@ -357,7 +370,7 @@ class HttpConnectionPool:
             else:
                 self._active_conns.add(conn)
         if closed:
-            abort_http_conn(conn)
+            close_quietly(conn)
             raise BrokerError("server_shutdown", "broker shutting down")
 
     def discard_active(self, conn: http.client.HTTPConnection) -> None:
@@ -438,7 +451,7 @@ class HttpConnectionPool:
             close_quietly(old)
 
     def abort_active(self) -> None:
-        """Shutdown and close all currently active connections."""
+        """Shutdown all currently active connections without closing them."""
         with self._lock:
             self._abort_gen += 1
             # Snapshot without clearing so callers still discard on exit.

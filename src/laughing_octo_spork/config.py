@@ -113,7 +113,10 @@ def parse_ascii_uint(raw: str) -> int | None:
     text = raw.strip(" \t\r\n")
     if not text or not text.isascii() or not text.isdigit():
         return None
-    return int(text)
+    try:
+        return int(text)
+    except ValueError:
+        return None
 
 
 def _req_digits(data: Mapping[str, Any], key: str, fname: str) -> str:

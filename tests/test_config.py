@@ -256,14 +256,25 @@ class TestConfig(unittest.TestCase):
     def test_parse_ascii_uint_and_req_digits_reject_unicode(self) -> None:
         self.assertEqual(parse_ascii_uint("0"), 0)
         self.assertEqual(parse_ascii_uint("  42\t\n"), 42)
-        for bad in ("", "   ", "²", "٢", "-1", "12a", "\u00a042"):
+        huge_digits = "9" * 5000
+        for bad in (
+            "",
+            "   ",
+            "²",
+            "٢",
+            "-1",
+            "12a",
+            "\u00a042",
+            huge_digits,
+            "0" * 5000,
+        ):
             self.assertIsNone(parse_ascii_uint(bad))
 
         self.assertEqual(
             _req_digits({"app_id": " 123 "}, "app_id", "github_app.json"),
             "123",
         )
-        for bad_val in ("²", "٢", "", "   ", "0", 0, -5, True):
+        for bad_val in ("²", "٢", "", "   ", "0", 0, -5, True, huge_digits):
             with self.assertRaises(ConfigError):
                 _req_digits(
                     {"app_id": bad_val}, "app_id", "github_app.json"
@@ -271,7 +282,7 @@ class TestConfig(unittest.TestCase):
 
     def test_port_and_s3_strict_validation(self) -> None:
         write_json(os.path.join(self.creds, "colab_adc.json"), _valid_adc())
-        for bad_port in ("8_0_0_3", "８００３", "+8003"):
+        for bad_port in ("8_0_0_3", "８００３", "+8003", "9" * 5000):
             with self.assertRaises(ConfigError):
                 load_config(self._env(LAUGHING_OCTO_SPORK_PORT=bad_port))
 

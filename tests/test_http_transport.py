@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import http.client
+import selectors
 import socket
 import ssl
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -113,6 +115,77 @@ class TestHttpTransport(unittest.TestCase):
         self.assertEqual(c_ctx.exception.error_class, "upstream_error")
         chunked_resp.read.assert_called_once_with(11)
 
+    def test_read_bounded_rejects_truncated_content_length(self) -> None:
+        empty_resp = mock.MagicMock(spec=http.client.HTTPResponse)
+        empty_resp.length = 0
+        empty_resp.read.return_value = b""
+        self.assertEqual(
+            http_transport.read_bounded(empty_resp, 10, "test"), b""
+        )
+
+        unset_resp = mock.MagicMock(spec=http.client.HTTPResponse)
+        unset_resp.length = None
+        unset_resp.read.return_value = b"ok"
+        self.assertEqual(
+            http_transport.read_bounded(unset_resp, 10, "test"), b"ok"
+        )
+
+        short_resp = mock.MagicMock(spec=http.client.HTTPResponse)
+        short_resp.length = 10
+        short_resp.read.return_value = b"1234"
+        with self.assertRaises(BrokerError) as s_ctx:
+            http_transport.read_bounded(short_resp, 100, "test")
+        self.assertEqual(s_ctx.exception.error_class, "upstream_error")
+        self.assertIn("test", s_ctx.exception.message)
+        self.assertIn("10", s_ctx.exception.message)
+        self.assertIn("4", s_ctx.exception.message)
+
+        partial_sse = b'data: {"partial":"frame"}\n\n\r\n'
+        self.assertEqual(len(partial_sse), 29)
+        for payload in (b"", partial_sse):
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind(("127.0.0.1", 0))
+            port = srv.getsockname()[1]
+            srv.listen(1)
+
+            def _serve(
+                body: bytes = payload, sock: socket.socket = srv
+            ) -> None:
+                client, _ = sock.accept()
+                try:
+                    client.recv(4096)
+                    client.sendall(
+                        b"HTTP/1.1 200 OK\r\n"
+                        b"Content-Length: 500\r\n\r\n" + body
+                    )
+                finally:
+                    client.close()
+
+            th = threading.Thread(target=_serve, daemon=True)
+            th.start()
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+            try:
+                conn.request("GET", "/")
+                resp = conn.getresponse()
+                try:
+                    with self.assertRaises(BrokerError) as t_ctx:
+                        http_transport.read_bounded(resp, 1024, "loopback")
+                    self.assertEqual(
+                        t_ctx.exception.error_class, "upstream_error"
+                    )
+                    self.assertIn("loopback", t_ctx.exception.message)
+                    self.assertIn("500", t_ctx.exception.message)
+                    self.assertIn(
+                        str(len(payload)), t_ctx.exception.message
+                    )
+                finally:
+                    resp.close()
+            finally:
+                conn.close()
+                th.join(timeout=5.0)
+                srv.close()
+
     def test_is_connection_alive_tcp_tls_and_mock(self) -> None:
         # Mock or non-socket object passes through as alive.
         mock_conn = mock.MagicMock()
@@ -190,7 +263,7 @@ class TestHttpTransport(unittest.TestCase):
         pool.abort_active()
         self.assertTrue(pool.was_aborted(gen))
         active_sock.shutdown.assert_called_once_with(socket.SHUT_RDWR)
-        active_conn.close.assert_called_once()
+        active_conn.close.assert_not_called()
 
         # reject_after_close=True rejects releases and returns None on acquire.
         closed_pool = http_transport.HttpConnectionPool(
@@ -284,5 +357,62 @@ class TestHttpTransport(unittest.TestCase):
                 pool.release(key, conn, True)
             self.assertEqual(len(pool), 0)
         finally:
+            s1.close()
+            s2.close()
+
+    def test_pool_close_register_active_and_abort_wakes_selector(
+        self,
+    ) -> None:
+        pool = http_transport.HttpConnectionPool(reject_after_close=True)
+        key = ("http", "127.0.0.1", 8080)
+        idle_conn = mock.MagicMock()
+        idle_conn.sock = mock.MagicMock()
+        pool.release(key, idle_conn, True)
+
+        active_conn = mock.MagicMock()
+        active_sock = mock.MagicMock()
+        active_conn.sock = active_sock
+        pool.register_active(active_conn)
+
+        pool.close()
+        self.assertTrue(pool.is_closed())
+        idle_conn.close.assert_called_once()
+        active_sock.shutdown.assert_called_once_with(socket.SHUT_RDWR)
+        active_conn.close.assert_not_called()
+
+        rejected_conn = mock.MagicMock()
+        rejected_conn.sock = mock.MagicMock()
+        with self.assertRaises(BrokerError) as r_ctx:
+            pool.register_active(rejected_conn)
+        self.assertEqual(r_ctx.exception.error_class, "server_shutdown")
+        rejected_conn.close.assert_called_once()
+
+        # abort_http_conn wakes a blocked DefaultSelector.select() promptly
+        # without closing the underlying fd out from under the worker.
+        s1, s2 = socket.socketpair()
+        sel = selectors.DefaultSelector()
+        abort_conn = mock.MagicMock()
+        abort_conn.sock = s1
+        ready = threading.Event()
+
+        def _trigger_abort() -> None:
+            ready.wait(timeout=2.0)
+            time.sleep(0.05)
+            http_transport.abort_http_conn(abort_conn)
+
+        th = threading.Thread(target=_trigger_abort, daemon=True)
+        try:
+            sel.register(s1, selectors.EVENT_READ)
+            th.start()
+            ready.set()
+            t0 = time.monotonic()
+            events = sel.select(timeout=2.0)
+            elapsed = time.monotonic() - t0
+            self.assertTrue(events)
+            self.assertLess(elapsed, 1.0)
+            self.assertGreaterEqual(s1.fileno(), 0)
+        finally:
+            th.join(timeout=5.0)
+            sel.close()
             s1.close()
             s2.close()
