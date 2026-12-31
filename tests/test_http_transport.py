@@ -445,6 +445,12 @@ class TestHttpTransport(unittest.TestCase):
             "https:///path",
             "http:///path",
         ):
+            with self.assertRaises(BrokerError) as p_ctx:
+                http_transport.parse_http_url(
+                    bad_url, scheme_error_class="auth_error"
+                )
+            self.assertEqual(p_ctx.exception.error_class, "auth_error")
+
             with self.assertRaises(BrokerError) as o_ctx:
                 http_transport.open_connection(
                     bad_url, 5.0, scheme_error_class="auth_error"
@@ -460,3 +466,27 @@ class TestHttpTransport(unittest.TestCase):
                     scheme_error_class="auth_error",
                 )
             self.assertEqual(r_ctx.exception.error_class, "auth_error")
+
+    def test_parse_http_url_valid_and_scheme_errors(self) -> None:
+        self.assertEqual(
+            http_transport.parse_http_url("HTTPS://RT.Example/v1?x=1"),
+            ("https", "rt.example", 443, "/v1?x=1"),
+        )
+        self.assertEqual(
+            http_transport.parse_http_url("http://127.0.0.1:8080"),
+            ("http", "127.0.0.1", 8080, "/"),
+        )
+        self.assertEqual(
+            http_transport.parse_http_url("https://[::1]/path"),
+            ("https", "::1", 443, "/path"),
+        )
+        with self.assertRaises(BrokerError) as s_ctx:
+            http_transport.parse_http_url(
+                "ftp://rt.example/path", scheme_label="runtime scheme"
+            )
+        self.assertEqual(s_ctx.exception.error_class, "upstream_error")
+        self.assertIn("runtime scheme", s_ctx.exception.message)
+        with self.assertRaises(BrokerError) as h_ctx:
+            http_transport.parse_http_url("https:///path")
+        self.assertEqual(h_ctx.exception.error_class, "upstream_error")
+        self.assertEqual(h_ctx.exception.message, "invalid URL: missing host")

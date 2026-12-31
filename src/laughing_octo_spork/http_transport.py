@@ -122,6 +122,37 @@ def open_host_connection(
     )
 
 
+def parse_http_url(
+    url: str,
+    *,
+    scheme_error_class: str = "upstream_error",
+    scheme_label: str = "scheme",
+) -> tuple[str, str, int, str]:
+    """Validate an HTTP/HTTPS URL, returning (scheme, host, port, path)."""
+    try:
+        parsed = urllib.parse.urlparse(url)
+        raw_port = parsed.port
+    except ValueError as exc:
+        raise BrokerError(
+            scheme_error_class, f"invalid URL: {exc}"
+        ) from exc
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        raise BrokerError(
+            scheme_error_class, f"unsupported {scheme_label}: {parsed.scheme}"
+        )
+    host = (parsed.hostname or "").lower()
+    if not host:
+        raise BrokerError(
+            scheme_error_class, "invalid URL: missing host"
+        )
+    port = raw_port or (443 if scheme == "https" else 80)
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+    return scheme, host, port, path
+
+
 def open_connection(
     url: str,
     timeout: float,
@@ -131,27 +162,13 @@ def open_connection(
     ssl_context: ssl.SSLContext | None = None,
 ) -> tuple[http.client.HTTPConnection, str]:
     """Parse URL and open an HTTP/HTTPS connection, returning (conn, path)."""
-    try:
-        parsed = urllib.parse.urlparse(url)
-        port = parsed.port
-    except ValueError as exc:
-        raise BrokerError(
-            scheme_error_class, f"invalid URL: {exc}"
-        ) from exc
-    if parsed.scheme not in ("http", "https"):
-        raise BrokerError(
-            scheme_error_class, f"unsupported {scheme_label}: {parsed.scheme}"
-        )
-    host = parsed.hostname or ""
-    if not host:
-        raise BrokerError(
-            scheme_error_class, "invalid URL: missing host"
-        )
-    path = parsed.path or "/"
-    if parsed.query:
-        path = f"{path}?{parsed.query}"
+    scheme, host, port, path = parse_http_url(
+        url,
+        scheme_error_class=scheme_error_class,
+        scheme_label=scheme_label,
+    )
     conn = open_host_connection(
-        parsed.scheme,
+        scheme,
         host,
         port,
         timeout,
