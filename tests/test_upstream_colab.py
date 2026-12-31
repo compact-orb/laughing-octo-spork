@@ -2113,6 +2113,169 @@ class TestUpstreamColab(unittest.TestCase):
             finally:
                 client.close()
 
+        # 6) _find_oversized_int_pos handles positive, negative, quoted,
+        # float, and custom sys.get_int_max_str_digits() limits.
+        find_pos = upstream_colab._find_oversized_int_pos
+        pos_json = f'{{"s": "{big_int}", "f": {big_int}.5, "n": {big_int}}}'
+        self.assertEqual(
+            find_pos(pos_json, 0, len(pos_json)),
+            pos_json.rfind(big_int),
+        )
+        neg_ok = f'{{"n": -{"9" * 4300}}}'
+        self.assertIsNone(find_pos(neg_ok, 0, len(neg_ok)))
+        neg_big = f'{{"n": -{big_int}}}'
+        self.assertEqual(
+            find_pos(neg_big, 0, len(neg_big)),
+            neg_big.index("-" + big_int),
+        )
+        quoted_and_floats = (
+            f'{{"q": "a\\"{big_int}", "f1": {big_int}.25, '
+            f'"f2": {big_int}e-2, "f3": -{big_int}E+3}}'
+        )
+        self.assertIsNone(
+            find_pos(quoted_and_floats, 0, len(quoted_and_floats))
+        )
+
+        orig_limit = sys.get_int_max_str_digits()
+        try:
+            sys.set_int_max_str_digits(0)
+            self.assertIsNone(find_pos(pos_json, 0, len(pos_json)))
+            sys.set_int_max_str_digits(640)
+            custom_json = f'{{"ok": {"9" * 640}, "bad": {"9" * 641}}}'
+            self.assertEqual(
+                find_pos(custom_json, 0, len(custom_json)),
+                custom_json.index('"bad": ') + len('"bad": '),
+            )
+        finally:
+            sys.set_int_max_str_digits(orig_limit)
+
+    def test_redact_embedded_json_oversized_int_linear_scaling(self) -> None:
+        big_int = "9" * 4301
+        real_loads = upstream_colab._loads_json_object_span
+        for label, bad_literal in (("pos", big_int), ("neg", f"-{big_int}")):
+            scrubber = SecretScrubber()
+            tok_before = f"rt-bigint-{label}-before"
+            tok_after = f"rt-bigint-{label}-after"
+            count = 300
+            pad = "x" * 700
+            prefix = f'{{"connectionInfo": {{"p": "{pad}", "a": '
+            suffix = "}}"
+            payload = (
+                prefix * count
+                + f'{{"connectionInfo": {{"token": "{tok_before}"}}, '
+                + f'"big": {bad_literal}, '
+                + f'"after": {{"connectionInfo": {{"token": "{tok_after}"}}}}}}'
+                + suffix * count
+            )
+            with mock.patch.object(
+                upstream_colab,
+                "_loads_json_object_span",
+                wraps=real_loads,
+            ) as loads_spy:
+                t0 = time.monotonic()
+                out = _redact_json_text(payload, scrubber)
+                elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 1.0)
+            self.assertLessEqual(loads_spy.call_count, 4)
+            assert out is not None
+            self.assertNotIn(tok_before, out)
+            self.assertNotIn(tok_after, out)
+            self.assertIn("[REDACTED]", out)
+            self.assertEqual(scrubber.scrub_text(tok_before), "[REDACTED]")
+            self.assertEqual(scrubber.scrub_text(tok_after), "[REDACTED]")
+
+        # Multiple oversized ints left-to-right and synthetic ValueError.
+        scrubber_multi = SecretScrubber()
+        tok_mid = "rt-bigint-multi-mid"
+        tok_end = "rt-bigint-multi-end"
+        multi_payload = (
+            'prefix {"connectionInfo": {"a": '
+            f'{{"connectionInfo": {{"big": {big_int}}}}}, '
+            f'"mid": {{"connectionInfo": {{"token": "{tok_mid}"}}}}, '
+            f'"b": {{"connectionInfo": {{"big2": -{big_int}}}}}, '
+            f'"end": {{"connectionInfo": {{"token": "{tok_end}"}}}}}}}}'
+        )
+        out_multi = _redact_json_text(multi_payload, scrubber_multi)
+        assert out_multi is not None
+        self.assertNotIn(tok_mid, out_multi)
+        self.assertNotIn(tok_end, out_multi)
+
+        # Synthetic ValueError without an oversized int falls back safely.
+        tok_syn = "rt-bigint-synth-inner"
+        synth_payload = (
+            'prefix {"connectionInfo": {"a": 1, '
+            f'"inner": {{"connectionInfo": {{"token": "{tok_syn}"}}}}}}}}'
+        )
+        call_idx = 0
+
+        def _fail_outer_once(val: str, vstart: int, vend: int) -> Any:
+            nonlocal call_idx
+            call_idx += 1
+            if call_idx == 1:
+                raise ValueError("synthetic value error")
+            return real_loads(val, vstart, vend)
+
+        scrubber_syn = SecretScrubber()
+        with mock.patch.object(
+            upstream_colab,
+            "_loads_json_object_span",
+            side_effect=_fail_outer_once,
+        ):
+            out_syn = upstream_colab._redact_embedded_json(
+                synth_payload, scrubber_syn
+            )
+        assert out_syn is not None
+        self.assertNotIn(tok_syn, out_syn)
+        self.assertIn("[REDACTED]", out_syn)
+
+    def test_redact_embedded_json_oversized_floats_and_digit_strings(
+        self,
+    ) -> None:
+        big_digits = "9" * 5000
+        # Place oversized float endings (digit, '.', 'e', 'e+', 'e-') right
+        # across the 8192-char prefix probe boundary in _loads_json_object_span.
+        cases = (
+            (
+                "rt-big-str-1111",
+                f'{{"s": "{big_digits}", "token": "rt-big-str-1111"}}',
+                None,
+            ),
+            (
+                "rt-big-flt-digit",
+                '{"p": "' + "a" * 3500 + '", "n": ' + big_digits + '.5, '
+                '"token": "rt-big-flt-digit"}',
+                "9",
+            ),
+            (
+                "rt-big-flt-dot",
+                '{"p": "' + "a" * 3176 + '", "n": ' + big_digits + '.5, '
+                '"token": "rt-big-flt-dot"}',
+                ".",
+            ),
+            (
+                "rt-big-flt-exp",
+                '{"p": "' + "a" * 3176 + '", "n": ' + big_digits + 'e-2, '
+                '"token": "rt-big-flt-exp"}',
+                "e",
+            ),
+            (
+                "rt-big-flt-sign",
+                '{"p": "' + "a" * 3175 + '", "n": ' + big_digits + 'e+2, '
+                '"token": "rt-big-flt-sign"}',
+                "+",
+            ),
+        )
+        for tok, obj_json, boundary_ch in cases:
+            if boundary_ch is not None:
+                self.assertEqual(obj_json[8191], boundary_ch)
+            scrubber = SecretScrubber()
+            prose = f'prefix {{"connectionInfo": {obj_json}}} tail'
+            out = _redact_json_text(prose, scrubber)
+            assert out is not None, f"failed to redact {tok}"
+            self.assertNotIn(tok, out)
+            self.assertIn("[REDACTED]", out)
+            self.assertEqual(scrubber.scrub_text(tok), "[REDACTED]")
+
     def test_get_runtime_connection_info_rejects_malformed_urls_and_scrubs(
         self,
     ) -> None:
