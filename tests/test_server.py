@@ -1305,6 +1305,127 @@ class TestServer(unittest.TestCase):
         finally:
             app2.audit.close()
 
+    def test_malformed_runtime_url_audits_mint_summary_without_dialing(
+        self,
+    ) -> None:
+        bad_urls = (
+            "https://[::1/path",
+            "https://rt.example:99999",
+            "https://rt.example:notaport",
+            "https://",
+            "https:///path",
+        )
+        with FakeUpstreamServer() as up:
+            up.add_json_route(
+                "POST", "/token", 200, {"access_token": "ya29.up"}
+            )
+            sc = SecretScrubber()
+            cfg = _cfg(self._tmp.name, with_gcp=True, with_github=True)
+            upstream = UpstreamColabClient(
+                cfg.colab_adc,
+                sc,
+                mcp_url=f"{up.url}/mcp",
+                token_url=f"{up.url}/token",
+            )
+            app = BrokerApp(
+                cfg,
+                scrubber=sc,
+                upstream=upstream,
+                providers=ProviderAdapters(
+                    mint_gcp_token=lambda *_a, **_kw: {
+                        "token": "ya29.RAW-BADURL-GCP",
+                        "project_id": "sandbox-1",
+                        "scope": "compute",
+                        "token_fingerprint": "sha256:gcpbadurl1234",
+                        "expires_at": "2026-12-29T11:00:00Z",
+                        "env": {},
+                    },
+                    mint_github_token=lambda *_a, **_kw: {
+                        "token": "ghs_RAW-BADURL-GH",
+                        "repositories": "all",
+                        "permissions": github.DEFAULT_PERMISSIONS,
+                        "token_fingerprint": "sha256:ghbadurl12345",
+                        "expires_at": "2026-12-29T11:00:00Z",
+                        "setup": "",
+                    },
+                ),
+            )
+            try:
+                for idx, bad_url in enumerate(bad_urls):
+                    proxy_tok = f"proxy-secret-badurl-{idx}"
+                    up.add_json_route(
+                        "POST",
+                        "/mcp",
+                        200,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": {
+                                "structuredContent": {
+                                    "connectionInfo": {
+                                        "url": bad_url,
+                                        "token": proxy_tok,
+                                    }
+                                }
+                            },
+                        },
+                    )
+                    with mock.patch(
+                        "laughing_octo_spork.contents_api.open_host_connection"
+                    ) as open_mock:
+                        for tool, exp_fp in (
+                            ("inject_gcp_token", "sha256:gcpbadurl1234"),
+                            ("inject_github_token", "sha256:ghbadurl12345"),
+                        ):
+                            req_id = f"req-badurl-{idx}-{tool}"
+                            resp, _ = app.handle_tool_call(
+                                idx + 1,
+                                tool,
+                                {"runtime_id": "runtimes/1"},
+                                req_id,
+                                None,
+                                10,
+                            )
+                            assert resp is not None
+                            self.assertTrue(resp["result"]["isError"])
+                            self.assertEqual(
+                                resp["result"]["structuredContent"][
+                                    "error_class"
+                                ],
+                                "upstream_error",
+                            )
+                            entries = app.audit.query(
+                                request_id=req_id, limit=10
+                            )["entries"]
+                            completed = [
+                                e for e in entries if e["phase"] == "completed"
+                            ]
+                            self.assertEqual(len(completed), 1)
+                            self.assertEqual(
+                                completed[0]["summary"]["token_fingerprint"],
+                                exp_fp,
+                            )
+                            self.assertEqual(
+                                completed[0]["summary"]["expires_at"],
+                                "2026-12-29T11:00:00Z",
+                            )
+                        open_mock.assert_not_called()
+                    self.assertNotIn(proxy_tok, sc.scrub_text(proxy_tok))
+                with open(
+                    os.path.join(self._tmp.name, "audit.jsonl"),
+                    encoding="utf-8",
+                ) as fh:
+                    audit_text = fh.read()
+                self.assertNotIn("ya29.RAW-BADURL-GCP", audit_text)
+                self.assertNotIn("ghs_RAW-BADURL-GH", audit_text)
+                for idx in range(len(bad_urls)):
+                    self.assertNotIn(
+                        f"proxy-secret-badurl-{idx}", audit_text
+                    )
+            finally:
+                upstream.close()
+                app.audit.close()
+
     def test_tools_list_propagates_upstream_jsonrpc_errors(self) -> None:
         with FakeUpstreamServer() as up:
             up.add_json_route("POST", "/token", 200, {"access_token": "ya29.t"})

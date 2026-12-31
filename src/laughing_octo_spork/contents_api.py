@@ -18,7 +18,7 @@ from .http_transport import (
     is_reusable_response,
     map_http_error,
     open_host_connection,
-    parse_pool_target,
+    parse_http_url,
     scrub_transport_error,
 )
 from .scrub import SecretScrubber
@@ -68,24 +68,22 @@ def _encode_target(prefix: str, rel_path: str) -> str:
 
 
 def _release_conn(
-    pool_key: HostKey | None,
+    pool_key: HostKey,
     conn: http.client.HTTPConnection,
     reusable: bool,
 ) -> None:
-    if pool_key is not None:
-        _CONTENTS_POOL.release(pool_key, conn, reusable)
-    else:
-        _CONTENTS_POOL.discard_active(conn)
-        close_quietly(conn)
+    _CONTENTS_POOL.release(pool_key, conn, reusable)
 
 
 def _open_connected(
-    parsed: urllib.parse.ParseResult,
+    scheme: str,
+    host: str,
+    port: int,
 ) -> http.client.HTTPConnection:
     conn = open_host_connection(
-        parsed.scheme,
-        parsed.hostname or "",
-        parsed.port,
+        scheme,
+        host,
+        port,
         CONNECT_TIMEOUT_S,
         scheme_label="runtime scheme",
     )
@@ -100,15 +98,17 @@ def _open_connected(
 
 
 def _acquire_conn(
-    parsed: urllib.parse.ParseResult,
-    pool_key: HostKey | None,
+    scheme: str,
+    host: str,
+    port: int,
+    pool_key: HostKey,
 ) -> tuple[http.client.HTTPConnection, bool]:
-    conn = _CONTENTS_POOL.acquire(pool_key) if pool_key is not None else None
+    conn = _CONTENTS_POOL.acquire(pool_key)
     if conn is not None:
         if conn.sock is not None:
             conn.sock.settimeout(READ_TIMEOUT_S)
         return conn, True
-    return _open_connected(parsed), False
+    return _open_connected(scheme, host, port), False
 
 
 def _send_put(
@@ -145,13 +145,15 @@ def _send_put(
 
 
 def _reconnect_and_put(
-    parsed: urllib.parse.ParseResult,
-    pool_key: HostKey | None,
+    scheme: str,
+    host: str,
+    port: int,
+    pool_key: HostKey,
     target: str,
     proxy_token: str,
     payload: dict[str, str],
 ) -> tuple[http.client.HTTPConnection, int, bool]:
-    new_conn = _open_connected(parsed)
+    new_conn = _open_connected(scheme, host, port)
     try:
         status, next_reusable = _send_put(
             new_conn, target, proxy_token, payload
@@ -165,8 +167,10 @@ def _reconnect_and_put(
 def _put_on_conn(
     conn: http.client.HTTPConnection,
     reusable: bool,
-    parsed: urllib.parse.ParseResult,
-    pool_key: HostKey | None,
+    scheme: str,
+    host: str,
+    port: int,
+    pool_key: HostKey,
     target: str,
     proxy_token: str,
     payload: dict[str, str],
@@ -177,7 +181,7 @@ def _put_on_conn(
         if _CONTENTS_POOL.was_aborted(abort_gen):
             raise ConnectionAbortedError("connection aborted")
         return _reconnect_and_put(
-            parsed, pool_key, target, proxy_token, payload
+            scheme, host, port, pool_key, target, proxy_token, payload
         )
     try:
         status, next_reusable = _send_put(conn, target, proxy_token, payload)
@@ -189,7 +193,7 @@ def _put_on_conn(
         if _CONTENTS_POOL.was_aborted(abort_gen):
             raise
         return _reconnect_and_put(
-            parsed, pool_key, target, proxy_token, payload
+            scheme, host, port, pool_key, target, proxy_token, payload
         )
     except Exception:
         _release_conn(pool_key, conn, False)
@@ -204,15 +208,17 @@ def _put_json(
     scrubber: SecretScrubber,
 ) -> int:
     scrubber.register_secret(proxy_token)
-    parsed = urllib.parse.urlparse(base_url)
-    target = _encode_target(parsed.path.rstrip("/"), rel_path)
-    pool_key, _ = parse_pool_target(base_url)
+    scheme, host, port, path = parse_http_url(
+        base_url, scheme_label="runtime scheme"
+    )
+    target = _encode_target(path.split("?", 1)[0].rstrip("/"), rel_path)
+    pool_key: HostKey = (scheme, host, port)
     abort_gen = _CONTENTS_POOL.abort_generation
 
     conn: http.client.HTTPConnection | None = None
     reusable = False
     try:
-        conn, reused = _acquire_conn(parsed, pool_key)
+        conn, reused = _acquire_conn(scheme, host, port, pool_key)
         try:
             status, reusable = _send_put(conn, target, proxy_token, payload)
         except STALE_SOCKET_ERRORS:
@@ -224,7 +230,7 @@ def _put_json(
             conn = None
             _release_conn(pool_key, old_conn, False)
             conn, status, reusable = _reconnect_and_put(
-                parsed, pool_key, target, proxy_token, payload
+                scheme, host, port, pool_key, target, proxy_token, payload
             )
         return status
     except (
@@ -319,19 +325,21 @@ def ensure_dir_and_put_file(
     """
     scrubber.register_secret(proxy_token)
     scrubber.register_secret(content)
-    parsed = urllib.parse.urlparse(base_url)
-    prefix = parsed.path.rstrip("/")
+    scheme, host, port, path = parse_http_url(
+        base_url, scheme_label="runtime scheme"
+    )
+    prefix = path.split("?", 1)[0].rstrip("/")
     file_target = _encode_target(prefix, rel_path)
     dir_target = _encode_target(prefix, dir_path)
     file_payload = {"type": "file", "format": "text", "content": content}
     dir_payload = {"type": "directory"}
-    pool_key, _ = parse_pool_target(base_url)
+    pool_key: HostKey = (scheme, host, port)
     abort_gen = _CONTENTS_POOL.abort_generation
 
     conn: http.client.HTTPConnection | None = None
     reusable = False
     try:
-        conn, reused = _acquire_conn(parsed, pool_key)
+        conn, reused = _acquire_conn(scheme, host, port, pool_key)
         try:
             status, reusable = _send_put(
                 conn, file_target, proxy_token, file_payload
@@ -345,7 +353,13 @@ def ensure_dir_and_put_file(
             conn = None
             _release_conn(pool_key, old_conn, False)
             conn, status, reusable = _reconnect_and_put(
-                parsed, pool_key, file_target, proxy_token, file_payload
+                scheme,
+                host,
+                port,
+                pool_key,
+                file_target,
+                proxy_token,
+                file_payload,
             )
         if status in (200, 201):
             return SUPPORTS_POSIX_MODE
@@ -362,7 +376,9 @@ def ensure_dir_and_put_file(
         conn, dir_status, reusable = _put_on_conn(
             prev_conn,
             prev_reusable,
-            parsed,
+            scheme,
+            host,
+            port,
             pool_key,
             dir_target,
             proxy_token,
@@ -378,7 +394,9 @@ def ensure_dir_and_put_file(
         conn, retry_status, reusable = _put_on_conn(
             prev_conn,
             prev_reusable,
-            parsed,
+            scheme,
+            host,
+            port,
             pool_key,
             file_target,
             proxy_token,
