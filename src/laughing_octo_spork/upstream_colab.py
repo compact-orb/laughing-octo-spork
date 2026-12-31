@@ -156,6 +156,10 @@ _EMBEDDED_TARGET_RE = re.compile(
 )
 _JSON_STRING_RE = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"')
 _JSON_SPAN_TOKEN_RE = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"|[{}[\]]')
+_JSON_NUM_TOKEN_RE = re.compile(
+    r'"[^"\\]*(?:\\.[^"\\]*)*"'
+    r'|(?P<num>-?[0-9]+)(?P<flt>(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)'
+)
 
 
 def _scan_brace_span(
@@ -223,10 +227,32 @@ def _loads_json_object_span(val: str, vstart: int, vend: int) -> Any:
                     and not exc.msg.startswith("Unterminated string")
                 ):
                     raise
+            except ValueError:
+                if val[vstart + chunk - 1] not in "0123456789.eE+-":
+                    raise
             else:
                 break
             chunk *= 2
     return json.loads(val[vstart:vend])
+
+
+def _find_oversized_int_pos(
+    val: str, vstart: int, vend: int
+) -> int | None:
+    """Return offset of first oversized JSON int in val[vstart:vend]."""
+    limit = sys.get_int_max_str_digits()
+    if limit <= 0:
+        return None
+    for match in _JSON_NUM_TOKEN_RE.finditer(val, vstart, vend):
+        num_start = match.start("num")
+        if num_start < 0 or match.end("flt") > match.start("flt"):
+            continue
+        digits = match.end("num") - num_start
+        if val[num_start] == "-":
+            digits -= 1
+        if digits > limit:
+            return num_start
+    return None
 
 
 def _json_loads_exceeds_recursion(depth: int) -> bool:
@@ -356,6 +382,9 @@ def _redact_embedded_json(val: str, scrubber: SecretScrubber) -> str | None:
             scan_pos = vstart + 1
             continue
         except ValueError:
+            int_pos = _find_oversized_int_pos(val, vstart, vend)
+            if int_pos is not None:
+                fail_pos = max(fail_pos, int_pos)
             scan_pos = vstart + 1
             continue
         except RecursionError:
