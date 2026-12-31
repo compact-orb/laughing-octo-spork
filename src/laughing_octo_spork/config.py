@@ -91,6 +91,7 @@ def _read_json(path: str) -> dict[str, Any]:
         OSError,
         UnicodeDecodeError,
         json.JSONDecodeError,
+        ValueError,
         RecursionError,
     ) as exc:
         raise ConfigError(

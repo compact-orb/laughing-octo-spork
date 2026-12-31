@@ -47,7 +47,12 @@ class _RefreshFlight:
 def _parse_adc_token_response(raw: bytes) -> tuple[str, float]:
     try:
         data = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+    except (
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        ValueError,
+        RecursionError,
+    ) as exc:
         raise BrokerError(
             "auth_error",
             f"bad ADC token JSON (re-authenticate colab_adc.json): {exc}",

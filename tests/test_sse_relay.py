@@ -1418,3 +1418,39 @@ class TestSseRelay(unittest.TestCase):
         out_txt = trunc_msg["result"]["content"][0]["text"]
         self.assertLessEqual(len(out_txt.encode("utf-8")), OUTPUT_CAP_BYTES)
         self.assertIn("...[truncated ", out_txt)
+
+    def test_sse_oversized_int_fallbacks(self) -> None:
+        big_int = "9" * 4301
+        secret = "sse-big-int-secret-778899"
+        scrubber = SecretScrubber()
+        scrubber.register_secret(secret)
+
+        # Oversized JSON integer in SSE frame falls back to raw text scrubbing.
+        sse_json = f'{{"big": {big_int}, "msg": "leak={secret}"}}'
+        sse_frame = f"data: {sse_json}".encode("utf-8")
+        out_frame, parsed, did_trunc = process_sse_frame(
+            sse_frame, is_execute_code=False, scrubber=scrubber
+        )
+        self.assertIsNone(parsed)
+        self.assertFalse(did_trunc)
+        self.assertNotIn(secret.encode("utf-8"), out_frame)
+        self.assertIn(b"[REDACTED]", out_frame)
+        self.assertEqual(parse_sse_events(sse_frame + b"\n\n"), [])
+
+        # Oversized JSON integer in execute_code content[].text falls back to
+        # raw truncate_text without raising ValueError.
+        big_text = (
+            f'{{"big": {big_int}, "stdout": "'
+            + ("A" * (OUTPUT_CAP_BYTES + 1024))
+            + '"}'
+        )
+        msg = {
+            "jsonrpc": "2.0",
+            "id": 10,
+            "result": {"content": [{"type": "text", "text": big_text}]},
+        }
+        trunc_msg, did_trunc = truncate_execute_code_message(msg)
+        self.assertTrue(did_trunc)
+        out_txt = trunc_msg["result"]["content"][0]["text"]
+        self.assertLessEqual(len(out_txt.encode("utf-8")), OUTPUT_CAP_BYTES)
+        self.assertIn("...[truncated ", out_txt)

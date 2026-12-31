@@ -255,6 +255,58 @@ class TestScrubAndAudit(unittest.TestCase):
             finally:
                 restarted.close()
 
+    def test_oversized_int_cursor_and_audit_line_degraded(self) -> None:
+        oversized = ('{"big": ' + ("9" * 4301) + "}").encode("utf-8")
+        self.assertIsNone(audit_reader._decode_entry(oversized))
+        bad_cursor = base64.urlsafe_b64encode(oversized).decode("ascii")
+
+        audit = AuditLogger(self._tmp.name, self.scrubber)
+        try:
+            with self.assertRaises(InvalidCursorError) as c_ctx:
+                audit.query(cursor=bad_cursor)
+            self.assertIn("next_cursor", str(c_ctx.exception))
+
+            audit.write_event(
+                {
+                    "request_id": "ok-bigint-1",
+                    "tool": "s3_list",
+                    "phase": "completed",
+                    "status": "ok",
+                }
+            )
+            log_path = os.path.join(self._tmp.name, "audit.jsonl")
+            with open(log_path, "ab") as fh:
+                fh.write(oversized + b"\n")
+
+            res = audit.query(limit=10)
+            self.assertTrue(res["audit_degraded"])
+            self.assertEqual(
+                [e["request_id"] for e in res["entries"]], ["ok-bigint-1"]
+            )
+        finally:
+            audit.close()
+
+        # Verify _seed_last_ts_locked tolerates an oversized-int tail line on
+        # restart and preserves subsequent writes and queries.
+        restarted = AuditLogger(self._tmp.name, self.scrubber)
+        try:
+            restarted.write_event(
+                {
+                    "request_id": "ok-bigint-2",
+                    "tool": "s3_list",
+                    "phase": "completed",
+                    "status": "ok",
+                }
+            )
+            res2 = restarted.query(limit=10)
+            self.assertTrue(res2["audit_degraded"])
+            self.assertEqual(
+                [e["request_id"] for e in res2["entries"]],
+                ["ok-bigint-2", "ok-bigint-1"],
+            )
+        finally:
+            restarted.close()
+
     def test_concurrent_write_rotate_safety(self) -> None:  # noqa: C901
         audit = AuditLogger(
             self._tmp.name, self.scrubber, max_bytes=1024, backup_count=4

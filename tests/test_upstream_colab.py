@@ -1999,3 +1999,116 @@ class TestUpstreamColab(unittest.TestCase):
                 )
             finally:
                 client.close()
+
+    def test_oversized_int_parsing_and_redaction(self) -> None:
+        big_int = "9" * 4301
+        big_json = f'{{"big": {big_int}}}'
+        with self.assertRaises(ValueError):
+            json.loads(big_json)
+
+        # 1) _extract_runtime_info skips oversized-int text and continues.
+        info = _extract_runtime_info(
+            {
+                "content": [
+                    {"type": "text", "text": big_json},
+                    {
+                        "type": "text",
+                        "text": json.dumps(
+                            {
+                                "connectionInfo": {
+                                    "url": "https://rt.example",
+                                    "token": "rt-ok-bigint",
+                                }
+                            }
+                        ),
+                    },
+                ]
+            }
+        )
+        self.assertIsNotNone(info)
+        assert info is not None
+        self.assertEqual(info["connectionInfo"]["token"], "rt-ok-bigint")
+        self.assertIsNone(
+            _extract_runtime_info(
+                {"content": [{"type": "text", "text": big_json}]}
+            )
+        )
+
+        # 2) _redact_json_text catches ValueError on outer JSON and still
+        # redacts sibling connectionInfo tokens via _redact_embedded_json.
+        scrubber = SecretScrubber()
+        tok1 = "colab-bigint-tok-1"
+        outer_with_big = (
+            f'{{"big": {big_int}, '
+            f'"connectionInfo": {{"token": "{tok1}"}}}}'
+        )
+        redacted_outer = _redact_json_text(outer_with_big, scrubber)
+        self.assertIsNotNone(redacted_outer)
+        assert redacted_outer is not None
+        self.assertNotIn(tok1, redacted_outer)
+        self.assertIn("[REDACTED]", redacted_outer)
+
+        # 3) _redact_embedded_json advances scan_pos safely on bare ValueError
+        # inside a connectionInfo object so inner/following tokens redact,
+        # while still tracking fail_pos on json.JSONDecodeError.
+        tok2 = "colab-bigint-tok-2"
+        embedded_big = (
+            f'prefix "connectionInfo": {{"big": {big_int}, '
+            f'"nested": {{"connectionInfo": {{"token": "{tok2}"}}}}}} suffix'
+        )
+        redacted_emb = upstream_colab._redact_embedded_json(
+            embedded_big, scrubber
+        )
+        self.assertIsNotNone(redacted_emb)
+        assert redacted_emb is not None
+        self.assertNotIn(tok2, redacted_emb)
+        self.assertIn("[REDACTED]", redacted_emb)
+
+        # 4) _redact_embedded_text catches bare ValueError from json.loads
+        # and returns (None, vstart + 1); double-encoded text with oversized
+        # int still redacts embedded connectionInfo tokens.
+        tok3 = "colab-bigint-tok-3"
+        dbl_text = json.dumps(
+            f'{{"big": {big_int}, "connectionInfo": {{"token": "{tok3}"}}}}'
+        )
+        repl, _ = upstream_colab._redact_embedded_text(dbl_text, 0, scrubber)
+        self.assertIsNotNone(repl)
+        assert repl is not None
+        self.assertNotIn(tok3, repl)
+        self.assertIn("[REDACTED]", repl)
+
+        with mock.patch(
+            "laughing_octo_spork.upstream_colab.json.loads",
+            side_effect=ValueError("synthetic int limit"),
+        ):
+            res_none, next_pos = upstream_colab._redact_embedded_text(
+                dbl_text, 0, scrubber
+            )
+        self.assertIsNone(res_none)
+        self.assertEqual(next_pos, 1)
+
+        # 5) _decode_buffered_response maps oversized-int JSON to BrokerError.
+        with FakeUpstreamServer() as srv:
+            srv.add_json_route(
+                "POST", "/token", 200, {"access_token": "ya29.bigint"}
+            )
+            big_bytes = big_json.encode("utf-8")
+            srv.add_raw_route("POST", "/mcp", 200, big_bytes)
+            client = UpstreamColabClient(
+                _adc(),
+                scrubber,
+                mcp_url=f"{srv.url}/mcp",
+                token_url=f"{srv.url}/token",
+            )
+            try:
+                with self.assertRaises(BrokerError) as ctx:
+                    client.forward_jsonrpc(
+                        {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                        request_id="req-bigint",
+                    )
+                self.assertEqual(ctx.exception.error_class, "upstream_error")
+                self.assertIn(
+                    "invalid Colab MCP JSON response", ctx.exception.message
+                )
+            finally:
+                client.close()

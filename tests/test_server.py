@@ -3149,6 +3149,30 @@ class TestServer(unittest.TestCase):
             app.upstream.close()
             app.audit.close()
 
+    def test_post_mcp_oversized_int_returns_400_parse_error(self) -> None:
+        oversized_body = (
+            '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"n":'
+            + ("9" * 4301)
+            + "}}"
+        ).encode("utf-8")
+        self.assertLess(len(oversized_body), MAX_POST_BODY_BYTES)
+
+        cfg = _cfg(self._tmp.name)
+        app = BrokerApp(cfg)
+        srv, th, port = self._start_server(app)
+        try:
+            st, _, raw = _http_req(port, "POST", "/mcp", oversized_body)
+            self.assertEqual(st, 400)
+            body = json.loads(raw)
+            self.assertEqual(body["error"]["code"], -32700)
+            self.assertIn("invalid JSON", body["error"]["message"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=5)
+            app.upstream.close()
+            app.audit.close()
+
     def test_read_audit_log_overdeep_cursor_returns_policy_rejected(
         self,
     ) -> None:

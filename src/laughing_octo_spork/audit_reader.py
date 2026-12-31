@@ -249,7 +249,12 @@ def _parse_query_params(
 def _decode_entry(raw_line: bytes) -> tuple[dict[str, Any], _EntryKey] | None:
     try:
         entry = json.loads(raw_line.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+    except (
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        ValueError,
+        RecursionError,
+    ):
         return None
     if not isinstance(entry, dict):
         return None
