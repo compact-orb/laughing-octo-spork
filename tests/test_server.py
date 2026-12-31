@@ -9,6 +9,7 @@ import http.server
 import io
 import json
 import os
+import selectors
 import signal
 import socket
 import subprocess
@@ -20,6 +21,7 @@ import unittest
 from typing import Any
 from unittest import mock
 
+import laughing_octo_spork
 from laughing_octo_spork import dispatch
 from laughing_octo_spork.audit import AuditLogger, AuditWriteError
 from laughing_octo_spork.config import (
@@ -107,6 +109,44 @@ def _http_req(
         return resp.status, rhdrs, resp.read().decode("utf-8")
     finally:
         conn.close()
+
+
+def _read_subprocess_port(
+    proc: subprocess.Popen[bytes], timeout_s: float = 5.0
+) -> int:
+    assert proc.stdout is not None
+    fd = proc.stdout.fileno()
+    buf = bytearray()
+    eof = False
+    deadline = time.monotonic() + timeout_s
+    with selectors.DefaultSelector() as sel:
+        sel.register(fd, selectors.EVENT_READ)
+        while b"\n" not in buf:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if not sel.select(timeout=remaining):
+                break
+            chunk = os.read(fd, 64)
+            if not chunk:
+                eof = True
+                break
+            buf.extend(chunk)
+    line = buf.partition(b"\n")[0].decode("utf-8", "replace").strip()
+    if line.isdigit():
+        return int(line)
+    if eof and proc.poll() is None:
+        try:
+            proc.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            pass
+    stderr_text = ""
+    if proc.stderr is not None and proc.poll() is not None:
+        stderr_text = proc.stderr.read().decode("utf-8", "replace")
+    raise AssertionError(
+        "subprocess did not report bound port "
+        f"(stdout={bytes(buf)!r}, rc={proc.poll()}, stderr={stderr_text!r})"
+    )
 
 
 class TestServer(unittest.TestCase):
@@ -1642,20 +1682,16 @@ class TestServer(unittest.TestCase):
                 )
             os.chmod(adc_path, 0o600)
 
-            # Find a free loopback port.
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-                probe.bind(("127.0.0.1", 0))
-                port = probe.getsockname()[1]
-
             script = (
                 "import sys\n"
                 "import laughing_octo_spork.server as s\n"
                 "import laughing_octo_spork.upstream_colab as u\n"
                 "orig_cls = s.BoundedThreadingHTTPServer\n"
                 "class _FastSrv(orig_cls):\n"
-                "    def __init__(self, *a, **kw):\n"
+                "    def __init__(self, server_address, *a, **kw):\n"
                 "        kw.setdefault('shutdown_grace_s', 0.25)\n"
-                "        super().__init__(*a, **kw)\n"
+                "        super().__init__((server_address[0], 0), *a, **kw)\n"
+                "        print(self.server_address[1], flush=True)\n"
                 "s.BoundedThreadingHTTPServer = _FastSrv\n"
                 "orig_up = u.UpstreamColabClient\n"
                 "class _FastUp(orig_up):\n"
@@ -1669,13 +1705,17 @@ class TestServer(unittest.TestCase):
             )
             env = dict(os.environ)
             env["LAUGHING_OCTO_SPORK_HOST"] = "127.0.0.1"
-            env["LAUGHING_OCTO_SPORK_PORT"] = str(port)
+            env["LAUGHING_OCTO_SPORK_PORT"] = "8003"
             env["LAUGHING_OCTO_SPORK_CREDENTIALS_DIR"] = creds_dir
             env["LAUGHING_OCTO_SPORK_STATE_DIR"] = state_dir
-            src_dir = os.path.abspath(
+            src_dir = os.path.realpath(
                 os.path.join(os.path.dirname(__file__), "..", "src")
             )
-            env["PYTHONPATH"] = src_dir
+            pkg_file = getattr(laughing_octo_spork, "__file__", None)
+            if "PYTHONPATH" not in env and pkg_file is not None:
+                pkg_path = os.path.realpath(pkg_file)
+                if os.path.commonpath([src_dir, pkg_path]) == src_dir:
+                    env["PYTHONPATH"] = src_dir
 
             proc = subprocess.Popen(
                 [sys.executable, "-c", script],
@@ -1685,6 +1725,7 @@ class TestServer(unittest.TestCase):
             )
             req_th: threading.Thread | None = None
             try:
+                port = _read_subprocess_port(proc, timeout_s=5.0)
                 # Wait for /healthz to come up.
                 deadline = time.monotonic() + 5.0
                 ready = False
