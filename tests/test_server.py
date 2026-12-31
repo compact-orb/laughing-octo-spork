@@ -1910,6 +1910,44 @@ class TestServer(unittest.TestCase):
             err_doc = json.loads(body.decode("utf-8"))
             self.assertEqual(err_doc["error"]["code"], -32700)
 
+            # 5000-digit Content-Length exceeds int_max_str_digits -> HTTP 400.
+            raw_huge = (
+                b"POST /mcp HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Content-Length: " + (b"9" * 5000) + b"\r\n\r\n"
+            )
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+                s.sendall(raw_huge)
+                chunks_huge: list[bytes] = []
+                while True:
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        break
+                    chunks_huge.append(chunk)
+            head_huge, _, body_huge = b"".join(chunks_huge).partition(
+                b"\r\n\r\n"
+            )
+            self.assertIn(b"400 ", head_huge)
+            err_huge = json.loads(body_huge.decode("utf-8"))
+            self.assertEqual(err_huge["error"]["code"], -32700)
+
+            # Valid Content-Length above MAX_POST_BODY_BYTES still returns 413.
+            raw_413 = (
+                b"POST /mcp HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Content-Length: 999999999\r\n\r\n"
+            )
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+                s.sendall(raw_413)
+                chunks_413: list[bytes] = []
+                while True:
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        break
+                    chunks_413.append(chunk)
+            head_413, _, _ = b"".join(chunks_413).partition(b"\r\n\r\n")
+            self.assertIn(b"413 ", head_413)
+
             # Whitespace-padded ASCII Content-Length is accepted.
             ping = json.dumps(
                 {"jsonrpc": "2.0", "id": 1, "method": "ping"}
