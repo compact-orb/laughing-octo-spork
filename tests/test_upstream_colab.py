@@ -72,6 +72,33 @@ def _probe_test_json_recursion_limit(ceiling: int = 250000) -> int:
     return hi
 
 
+def _probe_test_json_loads_recursion_limit(ceiling: int = 250000) -> int:
+    """Find smallest JSON array depth raising RecursionError in json.loads."""
+    def _exceeds(depth: int) -> bool:
+        try:
+            json.loads("[" * depth + "1" + "]" * depth)
+        except RecursionError:
+            return True
+        return False
+
+    lo = 0
+    hi = 1
+    while hi < ceiling and not _exceeds(hi):
+        lo = hi
+        hi = min(ceiling, hi * 2)
+    if not _exceeds(hi):
+        raise AssertionError(
+            f"json.loads did not raise RecursionError up to {ceiling}"
+        )
+    while lo + 1 < hi:
+        mid = (lo + hi) // 2
+        if _exceeds(mid):
+            hi = mid
+        else:
+            lo = mid
+    return hi
+
+
 class TestUpstreamColab(unittest.TestCase):
     def test_chunked_decoder_edge_cases(self) -> None:
         dec = ChunkedDecoder()
@@ -1901,9 +1928,11 @@ class TestUpstreamColab(unittest.TestCase):
         self.assertEqual(scrubber.scrub_text(tok), "[REDACTED]")
 
     def test_overdeep_json_buffered_response_and_runtime_info(self) -> None:
-        rec_limit = _probe_test_json_recursion_limit()
+        rec_limit = _probe_test_json_loads_recursion_limit()
         over_depth = rec_limit + 200
         over_json = "[" * over_depth + "1" + "]" * over_depth
+        with self.assertRaises(RecursionError):
+            json.loads(over_json)
 
         # _extract_runtime_info skips over-deep content text and continues.
         info = _extract_runtime_info(
