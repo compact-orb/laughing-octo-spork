@@ -110,7 +110,7 @@ def _extract_runtime_info(res: dict[str, Any]) -> dict[str, Any] | None:
                 parsed = json.loads(str(item.get("text", "")))
                 if isinstance(parsed, dict):
                     return parsed
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, RecursionError):
                 continue
     return None
 
@@ -564,7 +564,7 @@ class UpstreamColabClient:
             text = raw.decode("utf-8", errors="replace").strip()
             try:
                 parsed_obj = json.loads(text) if text else {}
-            except json.JSONDecodeError as exc:
+            except (json.JSONDecodeError, RecursionError) as exc:
                 raise BrokerError(
                     "upstream_error",
                     f"invalid Colab MCP JSON response: {exc}",

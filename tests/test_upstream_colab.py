@@ -22,6 +22,7 @@ from laughing_octo_spork.upstream_colab import (
     _JSON_RECURSION_DEPTH_CACHE,
     UPSTREAM_CONNECT_TIMEOUT_S,
     UpstreamColabClient,
+    _extract_runtime_info,
     _probe_json_recursion_depth,
     _redact_connection_tokens,
     _redact_json_text,
@@ -61,6 +62,33 @@ def _probe_test_json_recursion_limit(ceiling: int = 250000) -> int:
     if not _exceeds(hi):
         raise AssertionError(
             f"json round-trip did not raise RecursionError up to {ceiling}"
+        )
+    while lo + 1 < hi:
+        mid = (lo + hi) // 2
+        if _exceeds(mid):
+            hi = mid
+        else:
+            lo = mid
+    return hi
+
+
+def _probe_test_json_loads_recursion_limit(ceiling: int = 250000) -> int:
+    """Find smallest JSON array depth raising RecursionError in json.loads."""
+    def _exceeds(depth: int) -> bool:
+        try:
+            json.loads("[" * depth + "1" + "]" * depth)
+        except RecursionError:
+            return True
+        return False
+
+    lo = 0
+    hi = 1
+    while hi < ceiling and not _exceeds(hi):
+        lo = hi
+        hi = min(ceiling, hi * 2)
+    if not _exceeds(hi):
+        raise AssertionError(
+            f"json.loads did not raise RecursionError up to {ceiling}"
         )
     while lo + 1 < hi:
         mid = (lo + hi) // 2
@@ -1898,3 +1926,76 @@ class TestUpstreamColab(unittest.TestCase):
         self.assertNotIn(tok, out)
         self.assertIn("[REDACTED]", out)
         self.assertEqual(scrubber.scrub_text(tok), "[REDACTED]")
+
+    def test_overdeep_json_buffered_response_and_runtime_info(self) -> None:
+        rec_limit = _probe_test_json_loads_recursion_limit()
+        over_depth = rec_limit + 200
+        over_json = "[" * over_depth + "1" + "]" * over_depth
+        with self.assertRaises(RecursionError):
+            json.loads(over_json)
+
+        # _extract_runtime_info skips over-deep content text and continues.
+        info = _extract_runtime_info(
+            {
+                "content": [
+                    {"type": "text", "text": over_json},
+                    {
+                        "type": "text",
+                        "text": json.dumps(
+                            {
+                                "connectionInfo": {
+                                    "url": "https://rt.example",
+                                    "token": "rt-ok-1",
+                                }
+                            }
+                        ),
+                    },
+                ]
+            }
+        )
+        self.assertIsNotNone(info)
+        assert info is not None
+        self.assertEqual(info["connectionInfo"]["token"], "rt-ok-1")
+        self.assertIsNone(
+            _extract_runtime_info(
+                {"content": [{"type": "text", "text": over_json}]}
+            )
+        )
+
+        # Buffered upstream JSON exceeding json.loads recursion limit maps
+        # to BrokerError("upstream_error", ...).
+        scrubber = SecretScrubber()
+        with FakeUpstreamServer() as srv:
+            srv.add_json_route(
+                "POST", "/token", 200, {"access_token": "ya29.deep"}
+            )
+            over_bytes = over_json.encode("utf-8")
+
+            def _deep_json(
+                req: http.server.BaseHTTPRequestHandler, _raw: bytes
+            ) -> None:
+                req.send_response(200)
+                req.send_header("Content-Type", "application/json")
+                req.send_header("Content-Length", str(len(over_bytes)))
+                req.end_headers()
+                req.wfile.write(over_bytes)
+
+            srv.add_route("POST", "/mcp", _deep_json)
+            client = UpstreamColabClient(
+                _adc(),
+                scrubber,
+                mcp_url=f"{srv.url}/mcp",
+                token_url=f"{srv.url}/token",
+            )
+            try:
+                with self.assertRaises(BrokerError) as ctx:
+                    client.forward_jsonrpc(
+                        {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                        request_id="req-overdeep",
+                    )
+                self.assertEqual(ctx.exception.error_class, "upstream_error")
+                self.assertIn(
+                    "invalid Colab MCP JSON response", ctx.exception.message
+                )
+            finally:
+                client.close()

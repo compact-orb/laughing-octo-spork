@@ -11,6 +11,7 @@ import os
 import selectors
 import socket
 import ssl
+import sys
 import tempfile
 import threading
 import time
@@ -1330,3 +1331,90 @@ class TestSseRelay(unittest.TestCase):
                 self.assertGreaterEqual(len(eof_events), 1)
                 with self.assertRaises(http.client.RemoteDisconnected):
                     getresponse_with_prefix(conn2, prefetched2)
+
+    def test_sse_deep_nesting_scrub_and_overdeep_fallbacks(self) -> None:
+        def _exceeds_loads(depth: int) -> bool:
+            try:
+                json.loads("[" * depth + "1" + "]" * depth)
+            except RecursionError:
+                return True
+            return False
+
+        lo = 0
+        hi = 1
+        while hi < 250000 and not _exceeds_loads(hi):
+            lo = hi
+            hi = min(250000, hi * 2)
+        self.assertTrue(_exceeds_loads(hi))
+        while lo + 1 < hi:
+            mid = (lo + hi) // 2
+            if _exceeds_loads(mid):
+                hi = mid
+            else:
+                lo = mid
+        over_depth = hi + 200
+
+        # Deep dict SSE frame above sys.getrecursionlimit() // 2 (which
+        # previously crashed mutual recursion in scrub_obj) scrubs cleanly.
+        safe_dict_depth = max(
+            10, min(hi - 40, sys.getrecursionlimit() // 2 + 50)
+        )
+        secret = "sse-deep-secret-998877"
+        scrubber = SecretScrubber()
+        scrubber.register_secret(secret)
+
+        clean_payload = (
+            '{"a":' * safe_dict_depth + '"ok"' + "}" * safe_dict_depth
+        )
+        clean_frame = f"data: {clean_payload}".encode("utf-8")
+        out_clean, parsed_clean, trunc_clean = process_sse_frame(
+            clean_frame, is_execute_code=False, scrubber=scrubber
+        )
+        self.assertIs(out_clean, clean_frame)
+        self.assertIsInstance(parsed_clean, dict)
+        self.assertFalse(trunc_clean)
+
+        dirty_payload = (
+            '{"a":' * safe_dict_depth
+            + json.dumps(f"tok={secret}")
+            + "}" * safe_dict_depth
+        )
+        dirty_frame = f"data: {dirty_payload}".encode("utf-8")
+        out_dirty, parsed_dirty, _ = process_sse_frame(
+            dirty_frame, is_execute_code=False, scrubber=scrubber
+        )
+        self.assertNotIn(secret.encode("utf-8"), out_dirty)
+        self.assertIn(b"[REDACTED]", out_dirty)
+        self.assertIsInstance(parsed_dirty, dict)
+
+        # Over-deep JSON SSE frame falls back to raw text scrubbing.
+        over_json = (
+            "[" * over_depth + json.dumps(f"leak={secret}") + "]" * over_depth
+        )
+        over_frame = f"data: {over_json}".encode("utf-8")
+        out_over, parsed_over, trunc_over = process_sse_frame(
+            over_frame, is_execute_code=False, scrubber=scrubber
+        )
+        self.assertIsNone(parsed_over)
+        self.assertFalse(trunc_over)
+        self.assertNotIn(secret.encode("utf-8"), out_over)
+        self.assertIn(b"[REDACTED]", out_over)
+        self.assertEqual(parse_sse_events(over_frame + b"\n\n"), [])
+
+        # Over-deep JSON in execute_code content[].text falls back to
+        # truncate_text without raising RecursionError.
+        over_big = (
+            "[" * over_depth
+            + json.dumps("Z" * (OUTPUT_CAP_BYTES + 1024))
+            + "]" * over_depth
+        )
+        msg = {
+            "jsonrpc": "2.0",
+            "id": 9,
+            "result": {"content": [{"type": "text", "text": over_big}]},
+        }
+        trunc_msg, did_trunc = truncate_execute_code_message(msg)
+        self.assertTrue(did_trunc)
+        out_txt = trunc_msg["result"]["content"][0]["text"]
+        self.assertLessEqual(len(out_txt.encode("utf-8")), OUTPUT_CAP_BYTES)
+        self.assertIn("...[truncated ", out_txt)
