@@ -87,8 +87,15 @@ def _read_json(path: str) -> dict[str, Any]:
     try:
         with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ConfigError(f"failed reading {os.path.basename(path)}: {exc}")
+    except (
+        OSError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        RecursionError,
+    ) as exc:
+        raise ConfigError(
+            f"failed reading {os.path.basename(path)}: {exc}"
+        ) from exc
     if not isinstance(data, dict):
         raise ConfigError(f"{os.path.basename(path)} must be a JSON object")
     return data
@@ -202,8 +209,10 @@ def _load_github_app(json_path: str, pem_path: str) -> GitHubAppConfig | None:
     try:
         with open(pem_path, encoding="utf-8") as fh:
             pem = fh.read()
-    except OSError as exc:
-        raise ConfigError(f"failed reading github_app.pem: {exc}")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ConfigError(
+            f"failed reading {os.path.basename(pem_path)}: {exc}"
+        ) from exc
     private_key = _validate_rsa_pem(pem, "github_app.pem")
     return GitHubAppConfig(
         app_id=_req_digits(data, "app_id", fname),

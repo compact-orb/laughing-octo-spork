@@ -123,7 +123,12 @@ def _decode_cursor_json(raw: str) -> list[Any]:
     try:
         decoded = base64.urlsafe_b64decode(raw.encode("ascii"))
         data = json.loads(decoded.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (
+        ValueError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        RecursionError,
+    ) as exc:
         raise InvalidCursorError(
             "invalid cursor encoding; pass next_cursor from a previous "
             "read_audit_log response"
@@ -229,7 +234,7 @@ def _parse_query_params(
 def _decode_entry(raw_line: bytes) -> tuple[dict[str, Any], _EntryKey] | None:
     try:
         entry = json.loads(raw_line.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
         return None
     if not isinstance(entry, dict):
         return None

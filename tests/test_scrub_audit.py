@@ -36,6 +36,7 @@ from laughing_octo_spork.config import (
 from laughing_octo_spork.dispatch import BrokerApp
 from laughing_octo_spork.scrub import _CI_CUE_CHUNK_CHARS, SecretScrubber
 from laughing_octo_spork.sse import process_sse_frame
+from tests.helpers import overdeep_json_bytes
 
 
 class TestScrubAndAudit(unittest.TestCase):
@@ -179,6 +180,67 @@ class TestScrubAndAudit(unittest.TestCase):
             self.assertEqual(len(res["entries"]), 1)
         finally:
             audit.close()
+
+    def test_overdeep_cursor_and_audit_line_degraded(self) -> None:
+        over_body = overdeep_json_bytes()
+        self.assertLess(len(over_body), audit_reader.READ_CHUNK_BYTES)
+        over_cursor = base64.urlsafe_b64encode(over_body).decode("ascii")
+
+        audit = AuditLogger(self._tmp.name, self.scrubber)
+        try:
+            with self.assertRaises(InvalidCursorError) as c_ctx:
+                audit.query(cursor=over_cursor)
+            self.assertIn("next_cursor", str(c_ctx.exception))
+
+            audit.write_event(
+                {
+                    "request_id": "ok-1",
+                    "tool": "s3_list",
+                    "phase": "completed",
+                    "status": "ok",
+                }
+            )
+            log_path = os.path.join(self._tmp.name, "audit.jsonl")
+            with open(log_path, "ab") as fh:
+                fh.write(over_body + b"\n")
+
+            res = audit.query(limit=10)
+            self.assertTrue(res["audit_degraded"])
+            self.assertEqual(
+                [e["request_id"] for e in res["entries"]], ["ok-1"]
+            )
+
+            bounded = audit.query(
+                since="2000-01-01T00:00:00Z",
+                until="2099-01-01T00:00:00Z",
+                limit=10,
+            )
+            self.assertTrue(bounded["audit_degraded"])
+            self.assertEqual(
+                [e["request_id"] for e in bounded["entries"]], ["ok-1"]
+            )
+        finally:
+            audit.close()
+
+        # Verify _seed_last_ts_locked tolerates an over-deep tail line on
+        # restart and preserves monotonicity for subsequent writes.
+        restarted = AuditLogger(self._tmp.name, self.scrubber)
+        try:
+            restarted.write_event(
+                {
+                    "request_id": "ok-2",
+                    "tool": "s3_list",
+                    "phase": "completed",
+                    "status": "ok",
+                }
+            )
+            res2 = restarted.query(limit=10)
+            self.assertTrue(res2["audit_degraded"])
+            self.assertEqual(
+                [e["request_id"] for e in res2["entries"]], ["ok-2", "ok-1"]
+            )
+        finally:
+            restarted.close()
 
     def test_concurrent_write_rotate_safety(self) -> None:  # noqa: C901
         audit = AuditLogger(
