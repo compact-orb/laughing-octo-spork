@@ -28,6 +28,7 @@ from .http_transport import (
     is_reusable_response,
     map_http_error,
     open_connection,
+    parse_http_url,
     parse_pool_target,
     read_bounded,
     scrub_transport_error,
@@ -819,4 +820,12 @@ class UpstreamColabClient:
         info = _extract_runtime_info(res)
         url, token = _parse_connection_info(info, runtime_id)
         self._scrubber.register_secret(token)
+        try:
+            parse_http_url(url, scheme_label="runtime scheme")
+        except BrokerError as exc:
+            raise BrokerError(
+                exc.error_class,
+                self._scrubber.scrub_text(exc.message),
+                exc.http_status,
+            ) from exc
         return url, token

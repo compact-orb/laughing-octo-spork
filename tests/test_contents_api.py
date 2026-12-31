@@ -800,3 +800,57 @@ class TestContentsApi(unittest.TestCase):
                     sc,
                 )
         self.assertEqual(released, [old_conn])
+
+    def test_malformed_and_hostless_urls_fail_closed_without_dialing(
+        self,
+    ) -> None:
+        bad_urls = (
+            "https://[::1/path",
+            "https://rt.example:99999",
+            "https://rt.example:notaport",
+            "https://",
+            "https:///path",
+        )
+        for bad_url in bad_urls:
+            sc = SecretScrubber()
+            proxy_tok = f"proxy-secret-{bad_url}"
+            with (
+                mock.patch(
+                    "laughing_octo_spork.contents_api.open_host_connection"
+                ) as open_mock,
+                mock.patch("socket.create_connection") as dial_mock,
+            ):
+                with self.assertRaises(BrokerError) as d_ctx:
+                    contents_api.ensure_dir(
+                        bad_url,
+                        proxy_tok,
+                        "content/.laughing-octo-spork",
+                        sc,
+                    )
+                self.assertEqual(d_ctx.exception.error_class, "upstream_error")
+                with self.assertRaises(BrokerError) as p_ctx:
+                    contents_api.put_file(
+                        bad_url,
+                        proxy_tok,
+                        "content/.laughing-octo-spork/gcp-token",
+                        "ya29.tok-value",
+                        sc,
+                    )
+                self.assertEqual(p_ctx.exception.error_class, "upstream_error")
+                with self.assertRaises(BrokerError) as e_ctx:
+                    contents_api.ensure_dir_and_put_file(
+                        bad_url,
+                        proxy_tok,
+                        "content/.laughing-octo-spork",
+                        "content/.laughing-octo-spork/gcp-token",
+                        "ya29.tok-value",
+                        sc,
+                    )
+                self.assertEqual(e_ctx.exception.error_class, "upstream_error")
+                if bad_url in ("https://", "https:///path"):
+                    self.assertEqual(
+                        e_ctx.exception.message, "invalid URL: missing host"
+                    )
+                open_mock.assert_not_called()
+                dial_mock.assert_not_called()
+            self.assertNotIn(proxy_tok, sc.scrub_text(proxy_tok))

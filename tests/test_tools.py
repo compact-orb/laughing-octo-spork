@@ -271,6 +271,54 @@ class TestConcurrentTokenInjection(unittest.TestCase):
             self.scrubber.scrub_text("err rt-proxy-MUST-SCRUB"),
         )
 
+    def test_malformed_runtime_url_preserves_audit_summary_and_no_dial(
+        self,
+    ) -> None:
+        bad_urls = (
+            "https://[::1/path",
+            "https://rt.example:99999",
+            "https://rt.example:notaport",
+            "https://",
+            "https:///path",
+        )
+        for bad_url in bad_urls:
+            upstream = mock.MagicMock()
+            proxy_tok = f"proxy-tok-{bad_url}"
+            upstream.get_runtime_connection_info.return_value = (
+                bad_url,
+                proxy_tok,
+            )
+            ctx = self._ctx(
+                upstream,
+                ProviderAdapters(
+                    mint_gcp_token=mock.MagicMock(
+                        return_value=_fake_gcp_minted()
+                    ),
+                    mint_github_token=mock.MagicMock(
+                        return_value=_fake_gh_minted()
+                    ),
+                ),
+            )
+            with mock.patch("socket.create_connection") as dial_mock:
+                for runner, exp_fp in (
+                    (_run_inject_gcp_token, "sha256:gcp123456789"),
+                    (_run_inject_github_token, "sha256:gh1234567890"),
+                ):
+                    with self.assertRaises(BrokerError) as err_ctx:
+                        runner(ctx, {"runtime_id": "runtimes/1"}, "req-badurl")
+                    self.assertEqual(
+                        err_ctx.exception.error_class, "upstream_error"
+                    )
+                    self.assertEqual(
+                        err_ctx.exception.audit_summary,
+                        {
+                            "token_fingerprint": exp_fp,
+                            "expires_at": "2026-12-29T11:00:00Z",
+                        },
+                    )
+                dial_mock.assert_not_called()
+            self.assertNotIn(proxy_tok, self.scrubber.scrub_text(proxy_tok))
+
     def test_peak_threads_stay_below_tasks_max_under_control_concurrency(
         self,
     ) -> None:

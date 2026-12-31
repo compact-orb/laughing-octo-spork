@@ -2112,3 +2112,101 @@ class TestUpstreamColab(unittest.TestCase):
                 )
             finally:
                 client.close()
+
+    def test_get_runtime_connection_info_rejects_malformed_urls_and_scrubs(
+        self,
+    ) -> None:
+        bad_urls = (
+            "https://[::1/path",
+            "https://rt.example:99999",
+            "https://rt.example:notaport",
+            "https://",
+            "https:///path",
+            "ftp://rt.example",
+        )
+        with FakeUpstreamServer() as srv:
+            srv.add_json_route(
+                "POST", "/token", 200, {"access_token": "ya29.badurl"}
+            )
+            for idx, bad_url in enumerate(bad_urls):
+                scrubber = SecretScrubber()
+                proxy_tok = f"proxy-tok-malformed-{idx}"
+                srv.add_json_route(
+                    "POST",
+                    "/mcp",
+                    200,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": {
+                            "structuredContent": {
+                                "connectionInfo": {
+                                    "url": bad_url,
+                                    "token": proxy_tok,
+                                }
+                            }
+                        },
+                    },
+                )
+                client = UpstreamColabClient(
+                    _adc(),
+                    scrubber,
+                    mcp_url=f"{srv.url}/mcp",
+                    token_url=f"{srv.url}/token",
+                )
+                try:
+                    with self.assertRaises(BrokerError) as ctx:
+                        client.get_runtime_connection_info(
+                            f"rt-bad-{idx}", f"req-bad-{idx}"
+                        )
+                    self.assertEqual(
+                        ctx.exception.error_class, "upstream_error"
+                    )
+                    self.assertNotIn(proxy_tok, ctx.exception.message)
+                    if bad_url in ("https://", "https:///path"):
+                        self.assertEqual(
+                            ctx.exception.message, "invalid URL: missing host"
+                        )
+                    self.assertNotIn(proxy_tok, scrubber.scrub_text(proxy_tok))
+                finally:
+                    client.close()
+
+            # Even if connectionInfo.url embeds the proxy token in a malformed
+            # port, register_secret runs first and the error message scrubs it.
+            scrubber_leak = SecretScrubber()
+            leaked_tok = "proxy-tok-embedded-in-port"
+            srv.add_json_route(
+                "POST",
+                "/mcp",
+                200,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {
+                        "structuredContent": {
+                            "connectionInfo": {
+                                "url": f"https://rt.example:{leaked_tok}",
+                                "token": leaked_tok,
+                            }
+                        }
+                    },
+                },
+            )
+            client_leak = UpstreamColabClient(
+                _adc(),
+                scrubber_leak,
+                mcp_url=f"{srv.url}/mcp",
+                token_url=f"{srv.url}/token",
+            )
+            try:
+                with self.assertRaises(BrokerError) as l_ctx:
+                    client_leak.get_runtime_connection_info(
+                        "rt-leak", "req-leak"
+                    )
+                self.assertEqual(l_ctx.exception.error_class, "upstream_error")
+                self.assertNotIn(leaked_tok, l_ctx.exception.message)
+                self.assertNotIn(
+                    leaked_tok, scrubber_leak.scrub_text(leaked_tok)
+                )
+            finally:
+                client_leak.close()
