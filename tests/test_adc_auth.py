@@ -7,12 +7,12 @@ import http.server
 import json
 import sys
 import threading
-import time
 import unittest
 import warnings
 from typing import Any
 from unittest import mock
 
+from laughing_octo_spork import adc_auth
 from laughing_octo_spork.adc_auth import MAX_TOKEN_RESPONSE_BYTES, AdcTokenCache
 from laughing_octo_spork.config import BrokerError, ColabAdcConfig
 from laughing_octo_spork.scrub import SecretScrubber
@@ -126,20 +126,43 @@ class TestAdcAuth(unittest.TestCase):
                 except BrokerError as exc:
                     fail_errors.append(exc)
 
-            with warnings.catch_warnings(record=True) as caught:
+            orig_await = adc_auth._await_refresh_flight
+            waiters_lock = threading.Lock()
+            waiters_count = 0
+            waiters_joined = threading.Event()
+
+            def _tracked_await(flight: adc_auth._RefreshFlight) -> str:
+                nonlocal waiters_count
+                with waiters_lock:
+                    waiters_count += 1
+                    if waiters_count == 2:
+                        waiters_joined.set()
+                return orig_await(flight)
+
+            with (
+                warnings.catch_warnings(record=True) as caught,
+                mock.patch.object(
+                    adc_auth,
+                    "_await_refresh_flight",
+                    side_effect=_tracked_await,
+                ),
+            ):
                 warnings.simplefilter("always", ResourceWarning)
                 fail_threads = [
                     threading.Thread(target=_fail_worker) for _ in range(3)
                 ]
-                for t in fail_threads:
-                    t.start()
-                self.assertTrue(fail_started.wait(timeout=2.0))
-                # Give sibling threads time to join the in-flight refresh.
-                time.sleep(0.05)
-                fail_release.set()
-                for t in fail_threads:
-                    t.join(timeout=3.0)
-                    self.assertFalse(t.is_alive())
+                started: list[threading.Thread] = []
+                try:
+                    for t in fail_threads:
+                        t.start()
+                        started.append(t)
+                    self.assertTrue(fail_started.wait(timeout=2.0))
+                    self.assertTrue(waiters_joined.wait(timeout=2.0))
+                finally:
+                    fail_release.set()
+                    for t in started:
+                        t.join(timeout=3.0)
+                self.assertFalse(any(t.is_alive() for t in fail_threads))
             res_warnings = [
                 w for w in caught if issubclass(w.category, ResourceWarning)
             ]
