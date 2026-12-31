@@ -416,3 +416,47 @@ class TestHttpTransport(unittest.TestCase):
             sel.close()
             s1.close()
             s2.close()
+
+    def test_malformed_urls_in_parse_pool_target_and_open_connection(
+        self,
+    ) -> None:
+        from laughing_octo_spork.providers import _common
+        from laughing_octo_spork.scrub import SecretScrubber
+
+        for bad_url in (
+            "https://[::1/path",
+            "https://example.invalid:99999/path",
+            "https://example.invalid:notaport/path",
+        ):
+            self.assertEqual(
+                http_transport.parse_pool_target(bad_url), (None, "/")
+            )
+
+        self.assertEqual(
+            http_transport.parse_pool_target("https:///path"), (None, "/path")
+        )
+
+        scrubber = SecretScrubber()
+        for bad_url in (
+            "https://[::1/path",
+            "https://example.invalid:99999/path",
+            "https://example.invalid:notaport/path",
+            "https://",
+            "https:///path",
+            "http:///path",
+        ):
+            with self.assertRaises(BrokerError) as o_ctx:
+                http_transport.open_connection(
+                    bad_url, 5.0, scheme_error_class="auth_error"
+                )
+            self.assertEqual(o_ctx.exception.error_class, "auth_error")
+
+            with self.assertRaises(BrokerError) as r_ctx:
+                _common.http_request(
+                    "GET",
+                    bad_url,
+                    headers={},
+                    scrubber=scrubber,
+                    scheme_error_class="auth_error",
+                )
+            self.assertEqual(r_ctx.exception.error_class, "auth_error")

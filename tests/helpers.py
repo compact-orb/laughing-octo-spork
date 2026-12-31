@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import functools
 import http.server
 import json
@@ -37,6 +38,17 @@ def make_rsa_keypair_pem() -> tuple[str, str]:
 def cached_rsa_keypair_pem() -> tuple[str, str]:
     """Return a process-cached 2048-bit RSA keypair for fast offline tests."""
     return make_rsa_keypair_pem()
+
+
+def unsupported_oid_pkcs8_pem() -> str:
+    """Return a PKCS#8 PEM with unsupported algorithm OID 1.2.3.4.5.6.7."""
+    der = bytes.fromhex("3010020100300806062a0304050607040100")
+    b64 = base64.b64encode(der).decode("ascii")
+    return (
+        "-----BEGIN PRIVATE KEY-----\n"
+        f"{b64}\n"
+        "-----END PRIVATE KEY-----\n"
+    )
 
 
 class FakeUpstreamServer:

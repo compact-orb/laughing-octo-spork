@@ -11,6 +11,7 @@ import json
 import socket
 from typing import Any, Mapping
 
+from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
@@ -71,7 +72,7 @@ def load_rsa_private_key(
         raise BrokerError(
             "auth_error", f"{key_label} private key must be RSA"
         ) from exc
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, UnsupportedAlgorithm) as exc:
         raise BrokerError(
             "auth_error", f"{key_label} invalid private key PEM: {exc}"
         ) from exc
