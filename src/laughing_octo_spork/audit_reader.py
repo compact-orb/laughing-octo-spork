@@ -292,7 +292,7 @@ def _build_next_cursor(state: _ScanState) -> str | None:
         return None
     return _encode_cursor(
         str(anchor.entry["ts"]),
-        str(anchor.entry["request_id"]),
+        str(anchor.entry.get("request_id", "")),
         str(anchor.entry["phase"]),
         file_id=anchor.file_id,
         byte_offset=anchor.byte_offset,

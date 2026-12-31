@@ -25,6 +25,7 @@ from .audit_reader import (
     _encode_cursor,
     _parse_query_params,
     _parse_rfc3339,
+    _shift_utc_clamped,
     iter_lines_reverse,
     query_snapshots,
 )
@@ -273,7 +274,9 @@ class AuditLogger:
     def _next_monotonic_ts_locked(self) -> tuple[dt.datetime, str]:
         now = dt.datetime.now(dt.timezone.utc)
         if self._last_ts is not None and now <= self._last_ts:
-            now = self._last_ts + dt.timedelta(microseconds=1)
+            now = _shift_utc_clamped(
+                self._last_ts, dt.timedelta(microseconds=1)
+            )
         return now, now.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
     def _resolve_write_ts_locked(
@@ -291,31 +294,25 @@ class AuditLogger:
     def _emit_line_locked(
         self, line: str, candidate_ts: dt.datetime | None
     ) -> None:
-        try:
-            handler = self._ensure_handler_locked()
-            msg_rec = logging.LogRecord(
-                name="laughing_octo_spork.audit",
-                level=logging.INFO,
-                pathname="",
-                lineno=0,
-                msg=line,
-                args=(),
-                exc_info=None,
-            )
-            handler.emit(msg_rec)
-            handler.flush()
-            # Live write health recovers on success, while
-            # _ever_write_failed stays latched until process restart.
-            self._degraded = False
-            if candidate_ts is not None and (
-                self._last_ts is None or candidate_ts > self._last_ts
-            ):
-                self._last_ts = candidate_ts
-        except Exception as exc:
-            self._degraded = True
-            self._ever_write_failed = True
-            self._close_handler_locked()
-            raise AuditWriteError(f"audit write failed: {exc}") from exc
+        handler = self._ensure_handler_locked()
+        msg_rec = logging.LogRecord(
+            name="laughing_octo_spork.audit",
+            level=logging.INFO,
+            pathname="",
+            lineno=0,
+            msg=line,
+            args=(),
+            exc_info=None,
+        )
+        handler.emit(msg_rec)
+        handler.flush()
+        # Live write health recovers on success, while
+        # _ever_write_failed stays latched until process restart.
+        self._degraded = False
+        if candidate_ts is not None and (
+            self._last_ts is None or candidate_ts > self._last_ts
+        ):
+            self._last_ts = candidate_ts
 
     def write_event(self, record: dict[str, Any]) -> None:
         _validate_record(record)
@@ -328,13 +325,19 @@ class AuditLogger:
         with self._lock:
             if self._closed:
                 raise AuditWriteError("audit logger is closed")
-            if not self._last_ts_seeded:
-                self._seed_last_ts_locked()
-            candidate_ts = self._resolve_write_ts_locked(
-                scrubbed, has_explicit_ts
-            )
-            line = _serialize_bounded(scrubbed)
-            self._emit_line_locked(line, candidate_ts)
+            try:
+                if not self._last_ts_seeded:
+                    self._seed_last_ts_locked()
+                candidate_ts = self._resolve_write_ts_locked(
+                    scrubbed, has_explicit_ts
+                )
+                line = _serialize_bounded(scrubbed)
+                self._emit_line_locked(line, candidate_ts)
+            except Exception as exc:
+                self._degraded = True
+                self._ever_write_failed = True
+                self._close_handler_locked()
+                raise AuditWriteError(f"audit write failed: {exc}") from exc
 
     def _rotated_paths(self) -> list[str]:
         return [self._log_path] + [

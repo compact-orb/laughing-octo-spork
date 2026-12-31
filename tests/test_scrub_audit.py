@@ -2132,3 +2132,235 @@ class TestScrubAndAudit(unittest.TestCase):
             )
         finally:
             audit.close()
+
+    def test_pagination_and_budget_exhaustion_without_request_id(
+        self,
+    ) -> None:
+        audit = AuditLogger(
+            self._tmp.name,
+            self.scrubber,
+            scan_budget_bytes=400,
+        )
+        try:
+            same_ts = "2026-12-29T10:00:00.000001Z"
+            audit.write_event(
+                {
+                    "ts": same_ts,
+                    "tool": "target_tool",
+                    "phase": "completed",
+                    "status": "ok",
+                    "summary": {"seq": 1, "pad": "a" * 80},
+                }
+            )
+            audit.write_event(
+                {
+                    "ts": same_ts,
+                    "tool": "target_tool",
+                    "phase": "completed",
+                    "status": "ok",
+                    "summary": {"seq": 2, "pad": "b" * 80},
+                }
+            )
+            audit.write_event(
+                {
+                    "ts": "2026-12-29T10:00:01.000001Z",
+                    "request_id": None,
+                    "tool": "target_tool",
+                    "phase": "completed",
+                    "status": "ok",
+                    "summary": {"seq": 3, "pad": "c" * 80},
+                }
+            )
+            for idx in range(4):
+                audit.write_event(
+                    {
+                        "ts": f"2026-12-29T10:00:0{idx + 2}.000001Z",
+                        "tool": "noise_tool",
+                        "phase": "completed",
+                        "status": "ok",
+                        "summary": {"noise": idx, "pad": "n" * 120},
+                    }
+                )
+
+            # limit=1 pagination across records without request_id (and None).
+            seqs: list[int] = []
+            cur: str | None = None
+            pages = 0
+            while True:
+                pages += 1
+                self.assertLess(pages, 20)
+                page = audit.query(limit=1, cursor=cur)
+                self.assertFalse(page["audit_degraded"])
+                for entry in page["entries"]:
+                    if "seq" in entry["summary"]:
+                        seqs.append(entry["summary"]["seq"])
+                cur = page["next_cursor"]
+                if cur is None:
+                    break
+            self.assertEqual(seqs, [3, 2, 1])
+
+            # scan_budget_bytes exhaustion on noise records without request_id
+            # yields a valid cursor with empty request_id and resumes cleanly.
+            first = audit.query(tool="target_tool", limit=1)
+            self.assertFalse(first["audit_degraded"])
+            self.assertEqual(first["entries"], [])
+            self.assertIsNotNone(first["next_cursor"])
+            _, c_rid, c_phase, c_fid, c_off = _decode_cursor(
+                str(first["next_cursor"])
+            )
+            self.assertEqual(c_rid, "")
+            self.assertEqual(c_phase, "completed")
+            self.assertIsNotNone(c_fid)
+            self.assertIsNotNone(c_off)
+
+            resumed_seqs: list[int] = []
+            cur = first["next_cursor"]
+            pages = 0
+            while cur is not None:
+                pages += 1
+                self.assertLess(pages, 20)
+                nxt = audit.query(tool="target_tool", limit=1, cursor=cur)
+                self.assertFalse(nxt["audit_degraded"])
+                resumed_seqs.extend(e["summary"]["seq"] for e in nxt["entries"])
+                cur = nxt["next_cursor"]
+            self.assertEqual(resumed_seqs, [3, 2, 1])
+        finally:
+            audit.close()
+
+    def test_utc_max_timestamp_writes_restart_and_pagination(self) -> None:
+        max_ts = "9999-12-31T23:59:59.999999Z"
+        audit = AuditLogger(self._tmp.name, self.scrubber)
+        try:
+            audit.write_event(
+                {
+                    "ts": max_ts,
+                    "request_id": "max-0",
+                    "tool": "s3_list",
+                    "phase": "completed",
+                    "status": "ok",
+                }
+            )
+            audit.write_event(
+                {
+                    "request_id": "max-1",
+                    "tool": "s3_list",
+                    "phase": "completed",
+                    "status": "ok",
+                }
+            )
+            self.assertFalse(audit.degraded)
+            self.assertTrue(audit.is_writable())
+        finally:
+            audit.close()
+
+        # Logger restart seeds _last_ts from UTC max tail entry and clamps.
+        restarted = AuditLogger(self._tmp.name, self.scrubber)
+        try:
+            restarted.write_event(
+                {
+                    "request_id": "max-2",
+                    "tool": "s3_list",
+                    "phase": "completed",
+                    "status": "ok",
+                }
+            )
+            self.assertFalse(restarted.degraded)
+            self.assertTrue(restarted.is_writable())
+
+            seen: list[tuple[str, str]] = []
+            cur: str | None = None
+            pages = 0
+            while True:
+                pages += 1
+                self.assertLess(pages, 10)
+                page = restarted.query(limit=1, cursor=cur)
+                self.assertFalse(page["audit_degraded"])
+                for entry in page["entries"]:
+                    seen.append((entry["request_id"], entry["ts"]))
+                cur = page["next_cursor"]
+                if cur is None:
+                    break
+            self.assertEqual(
+                seen,
+                [
+                    ("max-2", max_ts),
+                    ("max-1", max_ts),
+                    ("max-0", max_ts),
+                ],
+            )
+        finally:
+            restarted.close()
+
+    def test_write_preparation_errors_degrade_and_preserve_validation(
+        self,
+    ) -> None:
+        audit = AuditLogger(self._tmp.name, self.scrubber)
+        try:
+            # Validation errors remain ValueError without degrading the logger.
+            with self.assertRaises(ValueError):
+                audit.write_event({"phase": "invalid", "status": "ok"})
+            with self.assertRaises(ValueError):
+                audit.write_event({"phase": "completed", "status": "bad"})
+            self.assertFalse(audit.degraded)
+            self.assertTrue(audit.is_writable())
+
+            # Unexpected timestamp resolution error degrades the logger.
+            with mock.patch.object(
+                audit,
+                "_resolve_write_ts_locked",
+                side_effect=OverflowError("ts boom"),
+            ):
+                with self.assertRaises(AuditWriteError):
+                    audit.write_event(
+                        {
+                            "request_id": "ts-err",
+                            "tool": "s3_list",
+                            "phase": "completed",
+                            "status": "ok",
+                        }
+                    )
+            self.assertTrue(audit.degraded)
+            self.assertFalse(audit.is_writable())
+
+            # Subsequent valid write recovers live health; query stays sticky.
+            audit.write_event(
+                {
+                    "request_id": "rec-1",
+                    "tool": "s3_list",
+                    "phase": "completed",
+                    "status": "ok",
+                }
+            )
+            self.assertFalse(audit.degraded)
+            self.assertTrue(audit.is_writable())
+            self.assertTrue(audit.query(limit=5)["audit_degraded"])
+
+            # Serialization failure degrades the logger and raises
+            # AuditWriteError.
+            with self.assertRaises(AuditWriteError):
+                audit.write_event(
+                    {
+                        "request_id": "ser-err",
+                        "tool": "s3_list",
+                        "phase": "completed",
+                        "status": "ok",
+                        "summary": {"bad": object()},
+                    }
+                )
+            self.assertTrue(audit.degraded)
+            self.assertFalse(audit.is_writable())
+
+            # Closed logger still raises AuditWriteError cleanly.
+            audit.close()
+            with self.assertRaises(AuditWriteError) as closed_ctx:
+                audit.write_event(
+                    {
+                        "request_id": "after-close",
+                        "tool": "s3_list",
+                        "phase": "completed",
+                        "status": "ok",
+                    }
+                )
+            self.assertIn("closed", str(closed_ctx.exception))
+        finally:
+            audit.close()
