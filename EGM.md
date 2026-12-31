@@ -97,7 +97,7 @@ return `auth_error` when called.
   `s3_presign` and `s3_list` (`ListObjectsV2`) SigV4 signatures — with each
   ring's 64-entry cap shared by raw and URL-encoded forms (up to 32 distinct
   secrets per ring when both forms differ), alongside linear-pass PEM scrubbing
-  (`_scrub_pem()`), string dict-key scrubbing (`_scrub_dict_with_snapshot()`),
+  (`_scrub_pem()`), string dict-key scrubbing (`_scrub_obj_with_snapshot()`),
   and regex backstops for Google/GitHub/Bearer/SigV4/Colab tokens and AWS query
   params. On scrubbed 2xx responses, `upstream_colab.py` structurally registers
   and redacts `connectionInfo.token` values across nested, embedded, and

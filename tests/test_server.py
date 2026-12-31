@@ -3065,3 +3065,43 @@ class TestServer(unittest.TestCase):
         self.assertIn("text/event-stream", hdrs.get("content-type", ""))
         self.assertIn(": keepalive\n\n", raw)
         self.assertIn(f"data: {json.dumps(resp_obj)}\n\n", raw)
+
+    def test_post_mcp_overdeep_json_returns_400_parse_error(self) -> None:
+        def _exceeds_loads(depth: int) -> bool:
+            try:
+                json.loads("[" * depth + "1" + "]" * depth)
+            except RecursionError:
+                return True
+            return False
+
+        lo = 0
+        hi = 1
+        while hi < 250000 and not _exceeds_loads(hi):
+            lo = hi
+            hi = min(250000, hi * 2)
+        self.assertTrue(_exceeds_loads(hi))
+        while lo + 1 < hi:
+            mid = (lo + hi) // 2
+            if _exceeds_loads(mid):
+                hi = mid
+            else:
+                lo = mid
+        over_depth = hi + 200
+        over_body = ("[" * over_depth + "1" + "]" * over_depth).encode("utf-8")
+        self.assertLess(len(over_body), MAX_POST_BODY_BYTES)
+
+        cfg = _cfg(self._tmp.name)
+        app = BrokerApp(cfg)
+        srv, th, port = self._start_server(app)
+        try:
+            st, _, raw = _http_req(port, "POST", "/mcp", over_body)
+            self.assertEqual(st, 400)
+            body = json.loads(raw)
+            self.assertEqual(body["error"]["code"], -32700)
+            self.assertIn("invalid JSON", body["error"]["message"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=5)
+            app.upstream.close()
+            app.audit.close()

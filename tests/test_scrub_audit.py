@@ -6,6 +6,7 @@ import base64
 import datetime as dt
 import json
 import os
+import sys
 import tempfile
 import threading
 import time
@@ -1860,3 +1861,111 @@ class TestScrubAndAudit(unittest.TestCase):
             self.assertIsNone(p2["next_cursor"])
         finally:
             audit.close()
+
+    def test_scrub_obj_deep_nesting_above_recursion_limit(self) -> None:
+        sc = SecretScrubber()
+        secret = "deep-secret-token-987654"
+        sc.register_secret(secret)
+        depth = sys.getrecursionlimit() + 250
+
+        # Build deep nested dicts iteratively (clean and dirty).
+        clean_dict: dict[str, Any] = {"leaf": "clean-value"}
+        dirty_dict: dict[str, Any] = {f"k-{secret}": f"v-{secret}"}
+        for _ in range(depth):
+            clean_dict = {"n": clean_dict}
+            dirty_dict = {"n": dirty_dict}
+
+        with mock.patch.object(
+            sc, "_snapshot_secrets", wraps=sc._snapshot_secrets
+        ) as snap_spy:
+            out_clean_d = sc.scrub_obj(clean_dict)
+            self.assertEqual(snap_spy.call_count, 1)
+            out_dirty_d = sc.scrub_obj(dirty_dict)
+            self.assertEqual(snap_spy.call_count, 2)
+
+        # Clean deep dict preserves exact object identity.
+        self.assertIs(out_clean_d, clean_dict)
+        self.assertIsNot(out_dirty_d, dirty_dict)
+
+        cur_out: Any = out_dirty_d
+        cur_orig: Any = dirty_dict
+        for _ in range(depth):
+            self.assertIsNot(cur_out, cur_orig)
+            cur_out = cur_out["n"]
+            cur_orig = cur_orig["n"]
+        self.assertEqual(cur_out, {"k-[REDACTED]": "v-[REDACTED]"})
+        self.assertEqual(cur_orig, {f"k-{secret}": f"v-{secret}"})
+
+        # Build deep nested lists iteratively (clean and dirty).
+        clean_list: list[Any] = ["clean-item"]
+        dirty_list: list[Any] = [f"item-{secret}"]
+        for _ in range(depth):
+            clean_list = [clean_list]
+            dirty_list = [dirty_list]
+
+        out_clean_l = sc.scrub_obj(clean_list)
+        out_dirty_l = sc.scrub_obj(dirty_list)
+        self.assertIs(out_clean_l, clean_list)
+        self.assertIsNot(out_dirty_l, dirty_list)
+
+        cur_l_out: Any = out_dirty_l
+        cur_l_orig: Any = dirty_list
+        for _ in range(depth):
+            self.assertIsNot(cur_l_out, cur_l_orig)
+            cur_l_out = cur_l_out[0]
+            cur_l_orig = cur_l_orig[0]
+        self.assertEqual(cur_l_out, ["item-[REDACTED]"])
+        self.assertEqual(cur_l_orig, [f"item-{secret}"])
+
+    def test_scrub_obj_cow_identity_tuples_and_colliding_keys(self) -> None:
+        sc = SecretScrubber()
+        secret = "collide-secret-123456"
+        sc.register_secret(secret)
+
+        # Copy-on-write preserves identity of clean primitives & subtrees.
+        clean_sub_dict = {"ok": "hello", "num": 42}
+        clean_sub_list = ["a", 1, None]
+        clean_root = {"d": clean_sub_dict, "l": clean_sub_list, "s": "plain"}
+        self.assertIs(sc.scrub_obj(clean_root), clean_root)
+        self.assertIs(sc.scrub_obj("plain"), "plain")
+        self.assertEqual(sc.scrub_obj(123), 123)
+
+        mixed_root = {"clean": clean_sub_dict, "dirty": secret}
+        scrubbed_mixed = sc.scrub_obj(mixed_root)
+        self.assertIsNot(scrubbed_mixed, mixed_root)
+        self.assertIs(scrubbed_mixed["clean"], clean_sub_dict)
+        self.assertEqual(scrubbed_mixed["dirty"], "[REDACTED]")
+
+        # Tuples convert to lists recursively (including empty tuples).
+        self.assertEqual(sc.scrub_obj(()), [])
+        tup_input: dict[str, Any] = {
+            "t": ("ok", (secret, 1)),
+            "clean": clean_sub_list,
+        }
+        tup_out = sc.scrub_obj(tup_input)
+        self.assertEqual(
+            tup_out,
+            {"t": ["ok", ["[REDACTED]", 1]], "clean": clean_sub_list},
+        )
+        self.assertIsInstance(tup_out["t"], list)
+        self.assertIsInstance(tup_out["t"][1], list)
+        self.assertIs(tup_out["clean"], clean_sub_list)
+
+        # Colliding scrubbed dict keys preserve insertion order & overwrite.
+        colliding: dict[Any, Any] = {
+            "[REDACTED]": "first",
+            "keep": "mid",
+            secret: {"nested": secret},
+            10: f"int-key-{secret}",
+            "tail": "end",
+        }
+        col_out = sc.scrub_obj(colliding)
+        self.assertIsNot(col_out, colliding)
+        self.assertEqual(
+            list(col_out.keys()), ["[REDACTED]", "keep", 10, "tail"]
+        )
+        self.assertEqual(col_out["[REDACTED]"], {"nested": "[REDACTED]"})
+        self.assertEqual(col_out["keep"], "mid")
+        self.assertEqual(col_out[10], "int-key-[REDACTED]")
+        self.assertEqual(col_out["tail"], "end")
+        self.assertEqual(colliding["[REDACTED]"], "first")

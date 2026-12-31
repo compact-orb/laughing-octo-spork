@@ -17,7 +17,7 @@ JSONL audit logs.
   64-entry 90m TTL rings (`register_secret()` and
   `register_ephemeral_secret()`, each capping raw + URL-encoded forms),
   linear-pass `_scrub_pem()`, regex backstops, and string dict-key scrubbing
-  (`_scrub_dict_with_snapshot()`).
+  (`_scrub_obj_with_snapshot()`).
 - `src/laughing_octo_spork/audit.py`: `RotatingFileHandler` (`5x10 MiB`, bare
   `%(message)s`), `schema_version: 1`, 8 KiB cap, monotonic UTC timestamps,
   write-health tracking, and descriptor snapshot delegation.
