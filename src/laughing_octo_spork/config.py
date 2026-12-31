@@ -181,8 +181,7 @@ def _load_gcp_sa(path: str) -> GcpSaConfig | None:
     if data.get("type") != "service_account":
         raise ConfigError(f"{fname}: 'type' must be 'service_account'")
     token_uri = _req_str(data, "token_uri", fname)
-    if not token_uri.startswith("https://"):
-        raise ConfigError(f"{fname}: 'token_uri' must use https://")
+    _parse_https_url(token_uri, "token_uri", fname)
     pem = _req_str(data, "private_key", fname)
     private_key = _validate_rsa_pem(pem, fname)
     return GcpSaConfig(
@@ -246,23 +245,26 @@ def _resolve_cred_path(
     return os.path.join(creds_dir, filename)
 
 
-def _validate_s3_endpoint(raw: str, fname: str) -> str:
-    url = raw.rstrip("/")
-    parsed = urllib.parse.urlparse(url)
+def _parse_https_url(
+    url: str, key: str, fname: str
+) -> urllib.parse.ParseResult:
     try:
+        parsed = urllib.parse.urlparse(url)
         _ = parsed.port
     except ValueError as exc:
         raise ConfigError(
-            f"{fname}: 'endpoint_url' has an invalid port"
+            f"{fname}: '{key}' is not a valid URL: {exc}"
         ) from exc
     if parsed.scheme != "https" or not parsed.hostname:
-        raise ConfigError(
-            f"{fname}: 'endpoint_url' must be an https:// URL"
-        )
+        raise ConfigError(f"{fname}: '{key}' must be an https:// URL")
     if parsed.username is not None or parsed.password is not None:
-        raise ConfigError(
-            f"{fname}: 'endpoint_url' must not include credentials"
-        )
+        raise ConfigError(f"{fname}: '{key}' must not include credentials")
+    return parsed
+
+
+def _validate_s3_endpoint(raw: str, fname: str) -> str:
+    url = raw.rstrip("/")
+    parsed = _parse_https_url(url, "endpoint_url", fname)
     if parsed.params or parsed.query or parsed.fragment:
         raise ConfigError(
             f"{fname}: 'endpoint_url' must not include params, query, "

@@ -32,6 +32,7 @@ from tests.helpers import (
     FakeUpstreamServer,
     cached_rsa_keypair_pem,
     overdeep_json_bytes,
+    unsupported_oid_pkcs8_pem,
 )
 
 
@@ -619,10 +620,17 @@ class TestProviders(unittest.TestCase):
             )
             .decode("ascii")
         )
-        for bad_pem in ("not-a-pem", enc_pem, ec_pem):
+        unsupported_pem = unsupported_oid_pkcs8_pem()
+        for bad_pem in ("not-a-pem", enc_pem, ec_pem, unsupported_pem):
+            with self.assertRaises(BrokerError) as ctx:
+                _common.load_rsa_private_key(bad_pem, key_label="test")
+            self.assertEqual(ctx.exception.error_class, "auth_error")
             with self.assertRaises(BrokerError) as ctx:
                 _common.sign_rs256_jwt({"sub": "x"}, bad_pem, key_label="test")
             self.assertEqual(ctx.exception.error_class, "auth_error")
+        with self.assertRaises(BrokerError) as u_ctx:
+            _common.load_rsa_private_key(unsupported_pem, key_label="test")
+        self.assertIn("invalid private key PEM", u_ctx.exception.message)
 
     def test_s3_namespaced_xml_oversized_and_status_fallbacks(self) -> None:
         sc = self.scrubber

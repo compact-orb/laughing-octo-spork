@@ -18,6 +18,7 @@ from laughing_octo_spork.config import (
 from tests.helpers import (
     cached_rsa_keypair_pem,
     overdeep_json_bytes,
+    unsupported_oid_pkcs8_pem,
     write_json,
 )
 
@@ -290,10 +291,14 @@ class TestConfig(unittest.TestCase):
         for bad_endpoint in (
             "",
             "http://s3.example.com",
+            "https://",
+            "https:///path",
+            "https://[::1",
             "https://user:pass@s3.example.com",
             "https://s3.example.com?foo=bar",
             "https://s3.example.com#frag",
             "https://s3.example.com:notaport",
+            "https://s3.example.com:99999",
         ):
             write_json(
                 s3_path,
@@ -423,3 +428,80 @@ class TestConfig(unittest.TestCase):
                 }
             )
         self.assertIn(f"{prefix}github_app.pem", str(s_ctx.exception))
+
+    def test_unsupported_algorithm_pem_raises_config_error(self) -> None:
+        bad_pem = unsupported_oid_pkcs8_pem()
+        write_json(os.path.join(self.creds, "colab_adc.json"), _valid_adc())
+
+        # 1) gcp_sa.json with unsupported-OID PKCS#8 PEM -> ConfigError.
+        gcp_path = os.path.join(self.creds, "gcp_sa.json")
+        write_json(
+            gcp_path,
+            {
+                "type": "service_account",
+                "project_id": "p",
+                "client_email": "a@b.iam.gserviceaccount.com",
+                "private_key": bad_pem,
+                "token_uri": "https://oauth2.googleapis.com/token",
+            },
+        )
+        with self.assertRaises(ConfigError) as g_ctx:
+            load_config(self._env())
+        self.assertIn("invalid private key PEM", str(g_ctx.exception))
+        os.remove(gcp_path)
+
+        # 2) github_app.pem with unsupported-OID PKCS#8 PEM -> ConfigError.
+        write_json(
+            os.path.join(self.creds, "github_app.json"),
+            {"app_id": "11", "installation_id": "22"},
+        )
+        with open(
+            os.path.join(self.creds, "github_app.pem"), "w", encoding="utf-8"
+        ) as fh:
+            fh.write(bad_pem)
+        with self.assertRaises(ConfigError) as gh_ctx:
+            load_config(self._env())
+        self.assertIn("invalid private key PEM", str(gh_ctx.exception))
+
+    def test_gcp_sa_token_uri_validation_and_trailing_slash(self) -> None:
+        priv_pem, _ = cached_rsa_keypair_pem()
+        write_json(os.path.join(self.creds, "colab_adc.json"), _valid_adc())
+        gcp_path = os.path.join(self.creds, "gcp_sa.json")
+
+        for bad_uri in (
+            "http://oauth2.googleapis.com/token",
+            "https://",
+            "https:///token",
+            "https://[::1/token",
+            "https://oauth2.googleapis.com:notaport/token",
+            "https://oauth2.googleapis.com:99999/token",
+            "https://user:pass@oauth2.googleapis.com/token",
+        ):
+            write_json(
+                gcp_path,
+                {
+                    "type": "service_account",
+                    "project_id": "p",
+                    "client_email": "a@b.iam.gserviceaccount.com",
+                    "private_key": priv_pem,
+                    "token_uri": bad_uri,
+                },
+            )
+            with self.assertRaises(ConfigError):
+                load_config(self._env())
+
+        # Exact trailing slash is preserved for JWT aud signing.
+        trailing_uri = "https://oauth2.googleapis.com/token/"
+        write_json(
+            gcp_path,
+            {
+                "type": "service_account",
+                "project_id": "p",
+                "client_email": "a@b.iam.gserviceaccount.com",
+                "private_key": priv_pem,
+                "token_uri": trailing_uri,
+            },
+        )
+        cfg = load_config(self._env())
+        assert cfg.gcp_sa is not None
+        self.assertEqual(cfg.gcp_sa.token_uri, trailing_uri)

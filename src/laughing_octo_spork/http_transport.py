@@ -131,15 +131,29 @@ def open_connection(
     ssl_context: ssl.SSLContext | None = None,
 ) -> tuple[http.client.HTTPConnection, str]:
     """Parse URL and open an HTTP/HTTPS connection, returning (conn, path)."""
-    parsed = urllib.parse.urlparse(url)
+    try:
+        parsed = urllib.parse.urlparse(url)
+        port = parsed.port
+    except ValueError as exc:
+        raise BrokerError(
+            scheme_error_class, f"invalid URL: {exc}"
+        ) from exc
+    if parsed.scheme not in ("http", "https"):
+        raise BrokerError(
+            scheme_error_class, f"unsupported {scheme_label}: {parsed.scheme}"
+        )
     host = parsed.hostname or ""
+    if not host:
+        raise BrokerError(
+            scheme_error_class, "invalid URL: missing host"
+        )
     path = parsed.path or "/"
     if parsed.query:
         path = f"{path}?{parsed.query}"
     conn = open_host_connection(
         parsed.scheme,
         host,
-        parsed.port,
+        port,
         timeout,
         scheme_error_class=scheme_error_class,
         scheme_label=scheme_label,
@@ -227,16 +241,19 @@ def abort_http_conn(conn: http.client.HTTPConnection) -> None:
 
 def parse_pool_target(url: str) -> tuple[HostKey | None, str]:
     """Parse URL into a normalized (scheme, host, port) pool key and path."""
-    parsed = urllib.parse.urlparse(url)
-    scheme = parsed.scheme.lower()
-    host = (parsed.hostname or "").lower()
-    path = parsed.path or "/"
-    if parsed.query:
-        path = f"{path}?{parsed.query}"
-    if scheme in ("http", "https") and host:
-        port = parsed.port or (443 if scheme == "https" else 80)
-        return (scheme, host, port), path
-    return None, path
+    try:
+        parsed = urllib.parse.urlparse(url)
+        scheme = parsed.scheme.lower()
+        host = (parsed.hostname or "").lower()
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+        if scheme in ("http", "https") and host:
+            port = parsed.port or (443 if scheme == "https" else 80)
+            return (scheme, host, port), path
+        return None, path
+    except ValueError:
+        return None, "/"
 
 
 def is_reusable_response(
