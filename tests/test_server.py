@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import http.client
 import http.server
@@ -46,7 +47,11 @@ from laughing_octo_spork.server import (
     resolve_address_family,
 )
 from laughing_octo_spork.upstream_colab import UpstreamColabClient
-from tests.helpers import FakeUpstreamServer, cached_rsa_keypair_pem
+from tests.helpers import (
+    FakeUpstreamServer,
+    cached_rsa_keypair_pem,
+    overdeep_json_bytes,
+)
 
 
 def _cfg(
@@ -3099,6 +3104,43 @@ class TestServer(unittest.TestCase):
             body = json.loads(raw)
             self.assertEqual(body["error"]["code"], -32700)
             self.assertIn("invalid JSON", body["error"]["message"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=5)
+            app.upstream.close()
+            app.audit.close()
+
+    def test_read_audit_log_overdeep_cursor_returns_policy_rejected(
+        self,
+    ) -> None:
+        over_body = overdeep_json_bytes()
+        over_cursor = base64.urlsafe_b64encode(over_body).decode("ascii")
+        req_body = json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 42,
+                "method": "tools/call",
+                "params": {
+                    "name": "read_audit_log",
+                    "arguments": {"cursor": over_cursor},
+                },
+            }
+        ).encode("utf-8")
+        self.assertLess(len(req_body), MAX_POST_BODY_BYTES)
+
+        cfg = _cfg(self._tmp.name)
+        app = BrokerApp(cfg)
+        srv, th, port = self._start_server(app)
+        try:
+            st, _, raw = _http_req(port, "POST", "/mcp", req_body)
+            self.assertEqual(st, 200)
+            body = json.loads(raw)
+            res = body["result"]
+            self.assertTrue(res["isError"])
+            sc = res["structuredContent"]
+            self.assertEqual(sc["error_class"], "policy_rejected")
+            self.assertIn("next_cursor", sc["message"])
         finally:
             srv.shutdown()
             srv.server_close()

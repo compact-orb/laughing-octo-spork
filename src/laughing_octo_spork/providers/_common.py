@@ -215,7 +215,7 @@ def parse_json_object(raw: bytes, label: str) -> dict[str, Any]:
     """Decode UTF-8 JSON bytes and require a top-level JSON object."""
     try:
         data = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
         raise BrokerError("upstream_error", f"bad {label} JSON: {exc}") from exc
     if not isinstance(data, dict):
         raise BrokerError(

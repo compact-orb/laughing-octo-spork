@@ -17,7 +17,7 @@ from laughing_octo_spork.adc_auth import MAX_TOKEN_RESPONSE_BYTES, AdcTokenCache
 from laughing_octo_spork.config import BrokerError, ColabAdcConfig
 from laughing_octo_spork.scrub import SecretScrubber
 from laughing_octo_spork.upstream_colab import UpstreamColabClient
-from tests.helpers import FakeUpstreamServer
+from tests.helpers import FakeUpstreamServer, overdeep_json_bytes
 
 
 def _adc() -> ColabAdcConfig:
@@ -313,6 +313,77 @@ class TestAdcAuth(unittest.TestCase):
                     exp_ctx.exception.error_class, "auth_error"
                 )
                 self.assertIn("expires_in", exp_ctx.exception.message)
+
+    def test_overdeep_oauth2_response_fails_leader_and_waiter(self) -> None:
+        over_body = overdeep_json_bytes()
+        # Python 3.14 C-stack recursion limit requires >64 KiB JSON nesting.
+        response_cap = max(MAX_TOKEN_RESPONSE_BYTES, len(over_body) + 1024)
+        scrubber = SecretScrubber()
+        entered = threading.Event()
+        release = threading.Event()
+
+        def _slow_overdeep(
+            req: http.server.BaseHTTPRequestHandler, _raw: bytes
+        ) -> None:
+            entered.set()
+            release.wait(timeout=5)
+            req.send_response(200)
+            req.send_header("Content-Type", "application/json")
+            req.send_header("Content-Length", str(len(over_body)))
+            req.send_header("Connection", "close")
+            req.end_headers()
+            req.wfile.write(over_body)
+
+        with FakeUpstreamServer() as srv:
+            srv.add_route("POST", "/token", _slow_overdeep)
+            cache = AdcTokenCache(
+                _adc(),
+                scrubber,
+                token_url=f"{srv.url}/token",
+            )
+            errors: list[Exception] = []
+
+            def _call() -> None:
+                try:
+                    cache.get_access_token()
+                except Exception as exc:
+                    errors.append(exc)
+
+            waiter_joined = threading.Event()
+            from laughing_octo_spork import adc_auth as adc_mod
+
+            orig_await = adc_mod._await_refresh_flight
+
+            def _tracked_await(flight: Any) -> str:
+                waiter_joined.set()
+                return orig_await(flight)
+
+            leader = threading.Thread(target=_call)
+            waiter = threading.Thread(target=_call)
+            with (
+                mock.patch(
+                    "laughing_octo_spork.adc_auth.MAX_TOKEN_RESPONSE_BYTES",
+                    response_cap,
+                ),
+                mock.patch(
+                    "laughing_octo_spork.adc_auth._await_refresh_flight",
+                    side_effect=_tracked_await,
+                ),
+            ):
+                leader.start()
+                self.assertTrue(entered.wait(timeout=5))
+                waiter.start()
+                self.assertTrue(waiter_joined.wait(timeout=5))
+                release.set()
+                leader.join(timeout=5)
+                waiter.join(timeout=5)
+            self.assertEqual(len(srv.requests), 1)
+            self.assertEqual(len(errors), 2)
+            for err in errors:
+                self.assertIsInstance(err, BrokerError)
+                assert isinstance(err, BrokerError)
+                self.assertEqual(err.error_class, "auth_error")
+                self.assertIn("bad ADC token JSON", err.message)
 
     def test_adc_error_wording_by_status_and_transport(self) -> None:
         scrubber = SecretScrubber()

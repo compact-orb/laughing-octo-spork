@@ -15,7 +15,11 @@ from laughing_octo_spork.config import (
     load_config,
     parse_ascii_uint,
 )
-from tests.helpers import cached_rsa_keypair_pem, write_json
+from tests.helpers import (
+    cached_rsa_keypair_pem,
+    overdeep_json_bytes,
+    write_json,
+)
 
 
 def _valid_adc() -> dict[str, str]:
@@ -339,3 +343,72 @@ class TestConfig(unittest.TestCase):
             if bad_bucket in (".", ".."):
                 self.assertIn("'.'", str(ctx.exception))
                 self.assertIn("'..'", str(ctx.exception))
+
+    def test_non_utf8_and_overdeep_credential_files_raise_config_error(
+        self,
+    ) -> None:
+        sentinel = "TOP_SECRET_CREDENTIAL_VALUE_999"
+        adc_path = os.path.join(self.creds, "colab_adc.json")
+
+        # 1) Non-UTF-8 colab_adc.json -> ConfigError naming file, no leak.
+        with open(adc_path, "wb") as fh:
+            fh.write(b"\xff\xfe" + sentinel.encode("ascii"))
+        with self.assertRaises(ConfigError) as u_ctx:
+            load_config(self._env())
+        self.assertIn("colab_adc.json", str(u_ctx.exception))
+        self.assertNotIn(sentinel, str(u_ctx.exception))
+
+        # 2) Over-deep JSON nesting in colab_adc.json -> ConfigError.
+        over_body = overdeep_json_bytes()
+        with open(adc_path, "wb") as fh:
+            fh.write(over_body)
+        with self.assertRaises(ConfigError) as r_ctx:
+            load_config(self._env())
+        self.assertIn("colab_adc.json", str(r_ctx.exception))
+
+        # 3) Binary DER github_app.pem -> ConfigError naming file, no leak.
+        write_json(adc_path, _valid_adc())
+        write_json(
+            os.path.join(self.creds, "github_app.json"),
+            {"app_id": "11", "installation_id": "22"},
+        )
+        priv_key = rsa.generate_private_key(
+            public_exponent=65537, key_size=2048
+        )
+        der_bytes = priv_key.private_bytes(
+            encoding=serialization.Encoding.DER,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
+        pem_path = os.path.join(self.creds, "github_app.pem")
+        with open(pem_path, "wb") as fh:
+            fh.write(der_bytes + sentinel.encode("ascii"))
+        with self.assertRaises(ConfigError) as d_ctx:
+            load_config(self._env())
+        self.assertIn("github_app.pem", str(d_ctx.exception))
+        self.assertNotIn(sentinel, str(d_ctx.exception))
+
+        # 4) Systemd LoadCredential-prefixed binary DER github_app.pem.
+        prefixed_dir = os.path.join(self._tmp.name, "sys_der")
+        os.makedirs(prefixed_dir)
+        prefix = "laughing-octo-spork_"
+        write_json(
+            os.path.join(prefixed_dir, f"{prefix}colab_adc.json"),
+            _valid_adc(),
+        )
+        write_json(
+            os.path.join(prefixed_dir, f"{prefix}github_app.json"),
+            {"app_id": "11", "installation_id": "22"},
+        )
+        with open(
+            os.path.join(prefixed_dir, f"{prefix}github_app.pem"), "wb"
+        ) as fh:
+            fh.write(der_bytes)
+        with self.assertRaises(ConfigError) as s_ctx:
+            load_config(
+                {
+                    "CREDENTIALS_DIRECTORY": prefixed_dir,
+                    "STATE_DIRECTORY": self.state,
+                }
+            )
+        self.assertIn(f"{prefix}github_app.pem", str(s_ctx.exception))

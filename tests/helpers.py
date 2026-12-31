@@ -216,3 +216,37 @@ class FakeUpstreamServer:
 def write_json(path: str, payload: dict[str, Any]) -> None:
     with open(path, "w", encoding="utf-8") as fh:
         json.dump(payload, fh)
+
+
+@functools.lru_cache(maxsize=4)
+def _probe_overdeep_depth(rec_limit: int) -> int:
+    """Find a JSON array depth that exceeds json.loads recursion limit."""
+    del rec_limit
+
+    def _exceeds_loads(depth: int) -> bool:
+        try:
+            json.loads("[" * depth + "1" + "]" * depth)
+        except RecursionError:
+            return True
+        return False
+
+    lo = 0
+    hi = 1
+    while hi < 250000 and not _exceeds_loads(hi):
+        lo = hi
+        hi = min(250000, hi * 2)
+    if not _exceeds_loads(hi):
+        raise AssertionError("could not trigger json.loads RecursionError")
+    while lo + 1 < hi:
+        mid = (lo + hi) // 2
+        if _exceeds_loads(mid):
+            hi = mid
+        else:
+            lo = mid
+    return hi + 200
+
+
+def overdeep_json_bytes() -> bytes:
+    """Return UTF-8 JSON bytes deep enough to trigger RecursionError."""
+    depth = _probe_overdeep_depth(sys.getrecursionlimit())
+    return ("[" * depth + "1" + "]" * depth).encode("utf-8")

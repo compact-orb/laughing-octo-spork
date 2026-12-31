@@ -28,7 +28,11 @@ from laughing_octo_spork.config import (
 from laughing_octo_spork.http_transport import HttpConnectionPool
 from laughing_octo_spork.providers import _common, gcp, github, s3
 from laughing_octo_spork.scrub import SecretScrubber
-from tests.helpers import FakeUpstreamServer, cached_rsa_keypair_pem
+from tests.helpers import (
+    FakeUpstreamServer,
+    cached_rsa_keypair_pem,
+    overdeep_json_bytes,
+)
 
 
 def _decode_jwt_claims(token: str) -> dict[str, object]:
@@ -310,6 +314,35 @@ class TestProviders(unittest.TestCase):
                 with self.assertRaises(BrokerError) as b_ctx:
                     github.mint_token(cfg, self.scrubber, api_base=srv.url)
                 self.assertEqual(b_ctx.exception.error_class, "upstream_error")
+
+    def test_overdeep_provider_json_raises_upstream_error(self) -> None:
+        over_body = overdeep_json_bytes()
+        self.assertLess(len(over_body), _common.MAX_PROVIDER_RESPONSE_BYTES)
+
+        with self.assertRaises(BrokerError) as p_ctx:
+            _common.parse_json_object(over_body, "test provider")
+        self.assertEqual(p_ctx.exception.error_class, "upstream_error")
+        self.assertIn("bad test provider JSON", p_ctx.exception.message)
+
+        gcp_cfg = self._gcp_cfg()
+        gh_cfg = self._github_cfg()
+        gh_path = "/app/installations/67890/access_tokens"
+        with FakeUpstreamServer() as srv:
+            srv.add_raw_route("POST", "/token", 200, over_body)
+            with self.assertRaises(BrokerError) as g_ctx:
+                gcp.mint_token(
+                    gcp_cfg,
+                    self.scrubber,
+                    token_uri_override=f"{srv.url}/token",
+                )
+            self.assertEqual(g_ctx.exception.error_class, "upstream_error")
+            self.assertIn("bad GCP token JSON", g_ctx.exception.message)
+
+            srv.add_raw_route("POST", gh_path, 201, over_body)
+            with self.assertRaises(BrokerError) as h_ctx:
+                github.mint_token(gh_cfg, self.scrubber, api_base=srv.url)
+            self.assertEqual(h_ctx.exception.error_class, "upstream_error")
+            self.assertIn("bad GitHub token JSON", h_ctx.exception.message)
 
     def test_s3_sigv4_deterministic_and_bounds(self) -> None:
         cfg = S3Config(
