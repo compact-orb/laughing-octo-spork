@@ -14,6 +14,8 @@ MAX_QUERY_LIMIT = 200
 VALID_PHASES = ("started", "completed")
 # Tolerate minor clock skew and out-of-order entries during pruning/bsearch.
 _SEEK_SAFETY_MARGIN = dt.timedelta(seconds=5)
+_UTC_MIN = dt.datetime.min.replace(tzinfo=dt.timezone.utc)
+_UTC_MAX = dt.datetime.max.replace(tzinfo=dt.timezone.utc)
 _MAX_BSEARCH_ITERS = 64
 _POS_CURSOR_TAG = "pos"
 
@@ -88,7 +90,20 @@ def _parse_rfc3339(raw: str, label: str) -> dt.datetime:
             f"{label} timestamp must include timezone "
             "(e.g. 2026-12-29T00:00:00Z)"
         )
-    return parsed.astimezone(dt.timezone.utc)
+    try:
+        return parsed.astimezone(dt.timezone.utc)
+    except OverflowError as exc:
+        raise InvalidCursorError(
+            f"invalid {label} timestamp: expected RFC 3339 format "
+            "(e.g. 2026-12-29T00:00:00Z)"
+        ) from exc
+
+
+def _shift_utc_clamped(ts: dt.datetime, delta: dt.timedelta) -> dt.datetime:
+    try:
+        return ts + delta
+    except OverflowError:
+        return _UTC_MAX if delta >= dt.timedelta(0) else _UTC_MIN
 
 
 def _encode_cursor(
@@ -489,7 +504,7 @@ def _scan_file(
     filter_cursor_key: bool = True,
 ) -> None:
     since_cutoff = (
-        params.since_dt - _SEEK_SAFETY_MARGIN
+        _shift_utc_clamped(params.since_dt, -_SEEK_SAFETY_MARGIN)
         if params.since_dt is not None
         else None
     )
@@ -555,9 +570,15 @@ def _bounds_overlap(
     upper_dt: dt.datetime | None,
     lower_dt: dt.datetime | None,
 ) -> bool:
-    if upper_dt is not None and first_ts > upper_dt + _SEEK_SAFETY_MARGIN:
+    if (
+        upper_dt is not None
+        and first_ts > _shift_utc_clamped(upper_dt, _SEEK_SAFETY_MARGIN)
+    ):
         return False
-    if lower_dt is not None and last_ts < lower_dt - _SEEK_SAFETY_MARGIN:
+    if (
+        lower_dt is not None
+        and last_ts < _shift_utc_clamped(lower_dt, -_SEEK_SAFETY_MARGIN)
+    ):
         return False
     return True
 
@@ -586,7 +607,10 @@ def _resolve_fallback_start(
     first_ts, last_ts = bounds
     if not _bounds_overlap(first_ts, last_ts, upper_dt, lower_dt):
         return None
-    if upper_dt is None or last_ts <= upper_dt + _SEEK_SAFETY_MARGIN:
+    if upper_dt is None:
+        return max_end
+    upper_target = _shift_utc_clamped(upper_dt, _SEEK_SAFETY_MARGIN)
+    if last_ts <= upper_target:
         return max_end
     try:
         return _bsearch_upper_offset(
@@ -594,7 +618,7 @@ def _resolve_fallback_start(
             max_end,
             first_ts,
             last_ts,
-            upper_dt + _SEEK_SAFETY_MARGIN,
+            upper_target,
             state,
         )
     except OSError:
