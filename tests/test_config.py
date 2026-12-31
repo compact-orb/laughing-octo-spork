@@ -360,6 +360,15 @@ class TestConfig(unittest.TestCase):
                 self.assertIn("'.'", str(ctx.exception))
                 self.assertIn("'..'", str(ctx.exception))
 
+    def test_oversized_int_credential_file_raises_config_error(self) -> None:
+        adc_path = os.path.join(self.creds, "colab_adc.json")
+        oversized = ('{"big": ' + ("9" * 4301) + "}").encode("utf-8")
+        with open(adc_path, "wb") as fh:
+            fh.write(oversized)
+        with self.assertRaises(ConfigError) as ctx:
+            load_config(self._env())
+        self.assertIn("colab_adc.json", str(ctx.exception))
+
     def test_non_utf8_and_overdeep_credential_files_raise_config_error(
         self,
     ) -> None:

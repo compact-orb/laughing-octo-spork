@@ -345,6 +345,34 @@ class TestProviders(unittest.TestCase):
             self.assertEqual(h_ctx.exception.error_class, "upstream_error")
             self.assertIn("bad GitHub token JSON", h_ctx.exception.message)
 
+    def test_oversized_int_provider_json_raises_upstream_error(self) -> None:
+        oversized = ('{"big": ' + ("9" * 4301) + "}").encode("utf-8")
+
+        with self.assertRaises(BrokerError) as p_ctx:
+            _common.parse_json_object(oversized, "test provider")
+        self.assertEqual(p_ctx.exception.error_class, "upstream_error")
+        self.assertIn("bad test provider JSON", p_ctx.exception.message)
+
+        gcp_cfg = self._gcp_cfg()
+        gh_cfg = self._github_cfg()
+        gh_path = "/app/installations/67890/access_tokens"
+        with FakeUpstreamServer() as srv:
+            srv.add_raw_route("POST", "/token", 200, oversized)
+            with self.assertRaises(BrokerError) as g_ctx:
+                gcp.mint_token(
+                    gcp_cfg,
+                    self.scrubber,
+                    token_uri_override=f"{srv.url}/token",
+                )
+            self.assertEqual(g_ctx.exception.error_class, "upstream_error")
+            self.assertIn("bad GCP token JSON", g_ctx.exception.message)
+
+            srv.add_raw_route("POST", gh_path, 201, oversized)
+            with self.assertRaises(BrokerError) as h_ctx:
+                github.mint_token(gh_cfg, self.scrubber, api_base=srv.url)
+            self.assertEqual(h_ctx.exception.error_class, "upstream_error")
+            self.assertIn("bad GitHub token JSON", h_ctx.exception.message)
+
     def test_s3_sigv4_deterministic_and_bounds(self) -> None:
         cfg = S3Config(
             endpoint_url="https://s3.example.com",

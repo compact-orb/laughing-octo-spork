@@ -110,7 +110,7 @@ def _extract_runtime_info(res: dict[str, Any]) -> dict[str, Any] | None:
                 parsed = json.loads(str(item.get("text", "")))
                 if isinstance(parsed, dict):
                     return parsed
-            except (json.JSONDecodeError, RecursionError):
+            except (json.JSONDecodeError, ValueError, RecursionError):
                 continue
     return None
 
@@ -290,7 +290,7 @@ def _redact_embedded_text(
         return None, max(vstart + 1, vend - 1)
     try:
         decoded = json.loads(raw_str)
-    except (json.JSONDecodeError, RecursionError):
+    except (json.JSONDecodeError, ValueError, RecursionError):
         return None, vstart + 1
     if isinstance(decoded, str):
         redacted = _redact_json_text(decoded, scrubber)
@@ -355,6 +355,9 @@ def _redact_embedded_json(val: str, scrubber: SecretScrubber) -> str | None:
             fail_pos = max(fail_pos, vstart + exc.pos)
             scan_pos = vstart + 1
             continue
+        except ValueError:
+            scan_pos = vstart + 1
+            continue
         except RecursionError:
             if recursion_fail_depth is None:
                 recursion_fail_depth = _probe_json_recursion_depth(depth)
@@ -382,7 +385,7 @@ def _redact_json_text(val: str, scrubber: SecretScrubber) -> str | None:
     if val.lstrip().startswith(("{", "[")):
         try:
             nested = json.loads(val)
-        except (json.JSONDecodeError, RecursionError):
+        except (json.JSONDecodeError, ValueError, RecursionError):
             pass
         else:
             if _redact_connection_tokens(nested, scrubber):
@@ -564,7 +567,7 @@ class UpstreamColabClient:
             text = raw.decode("utf-8", errors="replace").strip()
             try:
                 parsed_obj = json.loads(text) if text else {}
-            except (json.JSONDecodeError, RecursionError) as exc:
+            except (json.JSONDecodeError, ValueError, RecursionError) as exc:
                 raise BrokerError(
                     "upstream_error",
                     f"invalid Colab MCP JSON response: {exc}",

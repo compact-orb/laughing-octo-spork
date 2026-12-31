@@ -80,7 +80,7 @@ def _truncate_content_item(
     new_item = dict(item)
     try:
         parsed = json.loads(txt)
-    except (json.JSONDecodeError, RecursionError):
+    except (json.JSONDecodeError, ValueError, RecursionError):
         trunc, did = truncate_text(txt, cap)
         if did:
             new_item["text"] = trunc
@@ -216,7 +216,7 @@ def _parse_sse_frame_bytes(
         return other_spans, True, None
     try:
         parsed = json.loads(payload_str)
-    except (json.JSONDecodeError, RecursionError):
+    except (json.JSONDecodeError, ValueError, RecursionError):
         return other_spans, True, None
     # Return list and str alongside dict so _scrub_sse_payload decodes and
     # scrubs \uXXXX-escaped secrets in non-object JSON SSE data frames.

@@ -451,3 +451,16 @@ class TestAdcAuth(unittest.TestCase):
                 cache.get_access_token()
             self.assertNotIn("adc-boundary-secret", ctx.exception.message)
             self.assertIn("[REDACTED]", ctx.exception.message)
+
+    def test_oversized_int_oauth2_response_raises_auth_error(self) -> None:
+        oversized = ('{"expires_in": ' + ("9" * 4301) + "}").encode("utf-8")
+        scrubber = SecretScrubber()
+        with FakeUpstreamServer() as srv:
+            srv.add_raw_route("POST", "/token", 200, oversized)
+            cache = AdcTokenCache(
+                _adc(), scrubber, token_url=f"{srv.url}/token"
+            )
+            with self.assertRaises(BrokerError) as ctx:
+                cache.get_access_token()
+            self.assertEqual(ctx.exception.error_class, "auth_error")
+            self.assertIn("bad ADC token JSON", ctx.exception.message)

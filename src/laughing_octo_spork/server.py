@@ -491,7 +491,12 @@ class McpRequestHandler(http.server.BaseHTTPRequestHandler):
             return
         try:
             msg = json.loads(raw_body.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+        except (
+            UnicodeDecodeError,
+            json.JSONDecodeError,
+            ValueError,
+            RecursionError,
+        ):
             self._send_json(
                 400,
                 _jsonrpc_error(
