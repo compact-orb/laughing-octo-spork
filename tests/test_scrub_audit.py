@@ -2044,3 +2044,91 @@ class TestScrubAndAudit(unittest.TestCase):
         self.assertEqual(col_out[10], "int-key-[REDACTED]")
         self.assertEqual(col_out["tail"], "end")
         self.assertEqual(colliding["[REDACTED]"], "first")
+
+    def test_boundary_timestamp_overflow_and_clamped_seek_margins(
+        self,
+    ) -> None:
+        overflow_ts = (
+            "0001-01-01T00:00:00+01:00",
+            "9999-12-31T23:59:59-01:00",
+        )
+        for bad_ts in overflow_ts:
+            with self.assertRaises(InvalidCursorError) as ctx:
+                audit_reader._parse_rfc3339(bad_ts, "since")
+            self.assertIn("2026-12-29T00:00:00Z", str(ctx.exception))
+
+        audit = AuditLogger(self._tmp.name, self.scrubber)
+        try:
+            for bad_ts in overflow_ts:
+                with self.assertRaises(InvalidCursorError):
+                    audit.query(since=bad_ts)
+                with self.assertRaises(InvalidCursorError):
+                    audit.query(until=bad_ts)
+                bad_cur = _encode_cursor(bad_ts, "r-bad", "completed")
+                with self.assertRaises(InvalidCursorError):
+                    audit.query(cursor=bad_cur)
+
+            audit.write_event(
+                {
+                    "ts": "2026-12-29T10:00:00.000001Z",
+                    "request_id": "ok-1",
+                    "tool": "s3_list",
+                    "phase": "completed",
+                    "status": "ok",
+                }
+            )
+
+            # Valid UTC min/max query bounds clamp seek margins without crash.
+            min_ts = "0001-01-01T00:00:00Z"
+            max_ts = "9999-12-31T23:59:59Z"
+            for kwargs in (
+                {"since": min_ts},
+                {"until": max_ts},
+                {"since": min_ts, "until": max_ts},
+            ):
+                res = audit.query(limit=10, **kwargs)
+                self.assertFalse(res["audit_degraded"])
+                self.assertEqual(
+                    [e["request_id"] for e in res["entries"]], ["ok-1"]
+                )
+
+            # Legacy cursor at UTC max also clamps seek margin cleanly.
+            max_cur = _encode_cursor(max_ts, "r-max", "completed")
+            res_cur = audit.query(limit=10, cursor=max_cur)
+            self.assertFalse(res_cur["audit_degraded"])
+            self.assertEqual(
+                [e["request_id"] for e in res_cur["entries"]], ["ok-1"]
+            )
+
+            # Corrupt audit lines with overflowing offset timestamps are
+            # skipped safely and set audit_degraded.
+            log_path = os.path.join(self._tmp.name, "audit.jsonl")
+            with open(log_path, "a", encoding="utf-8") as fh:
+                for idx, bad_ts in enumerate(overflow_ts):
+                    fh.write(
+                        json.dumps(
+                            {
+                                "schema_version": SCHEMA_VERSION,
+                                "ts": bad_ts,
+                                "request_id": f"overflow-{idx}",
+                                "tool": "s3_list",
+                                "phase": "completed",
+                                "status": "ok",
+                            }
+                        )
+                        + "\n"
+                    )
+
+            unbounded = audit.query(limit=10)
+            self.assertTrue(unbounded["audit_degraded"])
+            self.assertEqual(
+                [e["request_id"] for e in unbounded["entries"]], ["ok-1"]
+            )
+
+            bounded = audit.query(since=min_ts, until=max_ts, limit=10)
+            self.assertTrue(bounded["audit_degraded"])
+            self.assertEqual(
+                [e["request_id"] for e in bounded["entries"]], ["ok-1"]
+            )
+        finally:
+            audit.close()
