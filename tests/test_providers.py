@@ -317,7 +317,7 @@ class TestProviders(unittest.TestCase):
 
     def test_overdeep_provider_json_raises_upstream_error(self) -> None:
         over_body = overdeep_json_bytes()
-        self.assertLess(len(over_body), 65536)
+        self.assertLess(len(over_body), _common.MAX_PROVIDER_RESPONSE_BYTES)
 
         with self.assertRaises(BrokerError) as p_ctx:
             _common.parse_json_object(over_body, "test provider")
@@ -336,11 +336,13 @@ class TestProviders(unittest.TestCase):
                     token_uri_override=f"{srv.url}/token",
                 )
             self.assertEqual(g_ctx.exception.error_class, "upstream_error")
+            self.assertIn("bad GCP token JSON", g_ctx.exception.message)
 
             srv.add_raw_route("POST", gh_path, 201, over_body)
             with self.assertRaises(BrokerError) as h_ctx:
                 github.mint_token(gh_cfg, self.scrubber, api_base=srv.url)
             self.assertEqual(h_ctx.exception.error_class, "upstream_error")
+            self.assertIn("bad GitHub token JSON", h_ctx.exception.message)
 
     def test_s3_sigv4_deterministic_and_bounds(self) -> None:
         cfg = S3Config(

@@ -183,64 +183,77 @@ class TestScrubAndAudit(unittest.TestCase):
 
     def test_overdeep_cursor_and_audit_line_degraded(self) -> None:
         over_body = overdeep_json_bytes()
-        self.assertLess(len(over_body), audit_reader.READ_CHUNK_BYTES)
+        self.assertLess(len(over_body), audit_reader.SCAN_BUDGET_BYTES)
+        # Python 3.14 C-stack recursion limit requires >64 KiB JSON nesting.
+        chunk_cap = max(audit_reader.READ_CHUNK_BYTES, len(over_body) + 1024)
         over_cursor = base64.urlsafe_b64encode(over_body).decode("ascii")
 
-        audit = AuditLogger(self._tmp.name, self.scrubber)
-        try:
-            with self.assertRaises(InvalidCursorError) as c_ctx:
-                audit.query(cursor=over_cursor)
-            self.assertIn("next_cursor", str(c_ctx.exception))
+        with (
+            mock.patch(
+                "laughing_octo_spork.audit_reader.READ_CHUNK_BYTES",
+                chunk_cap,
+            ),
+            mock.patch(
+                "laughing_octo_spork.audit.READ_CHUNK_BYTES",
+                chunk_cap,
+            ),
+        ):
+            audit = AuditLogger(self._tmp.name, self.scrubber)
+            try:
+                with self.assertRaises(InvalidCursorError) as c_ctx:
+                    audit.query(cursor=over_cursor)
+                self.assertIn("next_cursor", str(c_ctx.exception))
 
-            audit.write_event(
-                {
-                    "request_id": "ok-1",
-                    "tool": "s3_list",
-                    "phase": "completed",
-                    "status": "ok",
-                }
-            )
-            log_path = os.path.join(self._tmp.name, "audit.jsonl")
-            with open(log_path, "ab") as fh:
-                fh.write(over_body + b"\n")
+                audit.write_event(
+                    {
+                        "request_id": "ok-1",
+                        "tool": "s3_list",
+                        "phase": "completed",
+                        "status": "ok",
+                    }
+                )
+                log_path = os.path.join(self._tmp.name, "audit.jsonl")
+                with open(log_path, "ab") as fh:
+                    fh.write(over_body + b"\n")
 
-            res = audit.query(limit=10)
-            self.assertTrue(res["audit_degraded"])
-            self.assertEqual(
-                [e["request_id"] for e in res["entries"]], ["ok-1"]
-            )
+                res = audit.query(limit=10)
+                self.assertTrue(res["audit_degraded"])
+                self.assertEqual(
+                    [e["request_id"] for e in res["entries"]], ["ok-1"]
+                )
 
-            bounded = audit.query(
-                since="2000-01-01T00:00:00Z",
-                until="2099-01-01T00:00:00Z",
-                limit=10,
-            )
-            self.assertTrue(bounded["audit_degraded"])
-            self.assertEqual(
-                [e["request_id"] for e in bounded["entries"]], ["ok-1"]
-            )
-        finally:
-            audit.close()
+                bounded = audit.query(
+                    since="2000-01-01T00:00:00Z",
+                    until="2099-01-01T00:00:00Z",
+                    limit=10,
+                )
+                self.assertTrue(bounded["audit_degraded"])
+                self.assertEqual(
+                    [e["request_id"] for e in bounded["entries"]], ["ok-1"]
+                )
+            finally:
+                audit.close()
 
-        # Verify _seed_last_ts_locked tolerates an over-deep tail line on
-        # restart and preserves monotonicity for subsequent writes.
-        restarted = AuditLogger(self._tmp.name, self.scrubber)
-        try:
-            restarted.write_event(
-                {
-                    "request_id": "ok-2",
-                    "tool": "s3_list",
-                    "phase": "completed",
-                    "status": "ok",
-                }
-            )
-            res2 = restarted.query(limit=10)
-            self.assertTrue(res2["audit_degraded"])
-            self.assertEqual(
-                [e["request_id"] for e in res2["entries"]], ["ok-2", "ok-1"]
-            )
-        finally:
-            restarted.close()
+            # Verify _seed_last_ts_locked tolerates an over-deep tail line on
+            # restart and preserves monotonicity for subsequent writes.
+            restarted = AuditLogger(self._tmp.name, self.scrubber)
+            try:
+                restarted.write_event(
+                    {
+                        "request_id": "ok-2",
+                        "tool": "s3_list",
+                        "phase": "completed",
+                        "status": "ok",
+                    }
+                )
+                res2 = restarted.query(limit=10)
+                self.assertTrue(res2["audit_degraded"])
+                self.assertEqual(
+                    [e["request_id"] for e in res2["entries"]],
+                    ["ok-2", "ok-1"],
+                )
+            finally:
+                restarted.close()
 
     def test_concurrent_write_rotate_safety(self) -> None:  # noqa: C901
         audit = AuditLogger(

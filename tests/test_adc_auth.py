@@ -316,7 +316,8 @@ class TestAdcAuth(unittest.TestCase):
 
     def test_overdeep_oauth2_response_fails_leader_and_waiter(self) -> None:
         over_body = overdeep_json_bytes()
-        self.assertLess(len(over_body), MAX_TOKEN_RESPONSE_BYTES)
+        # Python 3.14 C-stack recursion limit requires >64 KiB JSON nesting.
+        response_cap = max(MAX_TOKEN_RESPONSE_BYTES, len(over_body) + 1024)
         scrubber = SecretScrubber()
         entered = threading.Event()
         release = threading.Event()
@@ -359,9 +360,15 @@ class TestAdcAuth(unittest.TestCase):
 
             leader = threading.Thread(target=_call)
             waiter = threading.Thread(target=_call)
-            with mock.patch(
-                "laughing_octo_spork.adc_auth._await_refresh_flight",
-                side_effect=_tracked_await,
+            with (
+                mock.patch(
+                    "laughing_octo_spork.adc_auth.MAX_TOKEN_RESPONSE_BYTES",
+                    response_cap,
+                ),
+                mock.patch(
+                    "laughing_octo_spork.adc_auth._await_refresh_flight",
+                    side_effect=_tracked_await,
+                ),
             ):
                 leader.start()
                 self.assertTrue(entered.wait(timeout=5))
