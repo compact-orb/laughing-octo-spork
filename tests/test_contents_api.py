@@ -6,6 +6,7 @@ import http.client
 import http.server
 import json
 import socket
+import ssl
 import threading
 import time
 import unittest
@@ -25,23 +26,55 @@ class TestContentsApi(unittest.TestCase):
 
     def test_ensure_dir_tolerates_409_and_201(self) -> None:
         sc = SecretScrubber()
-        with FakeUpstreamServer() as srv:
-            srv.add_json_route(
-                "PUT", "/api/contents/content/.laughing-octo-spork", 201, {}
-            )
-            contents_api.ensure_dir(
-                srv.url, "ptok-1", "content/.laughing-octo-spork", sc
-            )
-            srv.add_json_route(
-                "PUT", "/api/contents/content/.laughing-octo-spork", 409, {}
-            )
-            contents_api.ensure_dir(
-                srv.url, "ptok-1", "content/.laughing-octo-spork", sc
-            )
-            hdrs = srv.requests[0][2]
-            body = json.loads(srv.requests[0][3].decode("utf-8"))
-            self.assertEqual(hdrs["x-colab-runtime-proxy-token"], "ptok-1")
-            self.assertEqual(body, {"type": "directory"})
+        dir_route = "/api/contents/content/.laughing-octo-spork"
+        file_route = f"{dir_route}/gcp-token"
+        for mkdir_status in (201, 409):
+            with FakeUpstreamServer() as srv:
+                file_calls = [0]
+
+                def _put_file(
+                    req: http.server.BaseHTTPRequestHandler,
+                    _raw: bytes,
+                    calls: list[int] = file_calls,
+                ) -> None:
+                    calls[0] += 1
+                    status = 404 if calls[0] == 1 else 201
+                    req.send_response(status)
+                    req.send_header("Content-Type", "application/json")
+                    req.send_header("Content-Length", "2")
+                    req.end_headers()
+                    req.wfile.write(b"{}")
+
+                srv.add_route("PUT", file_route, _put_file)
+                srv.add_json_route("PUT", dir_route, mkdir_status, {})
+                verified = contents_api.ensure_dir_and_put_file(
+                    srv.url,
+                    "ptok-1",
+                    "content/.laughing-octo-spork",
+                    "content/.laughing-octo-spork/gcp-token",
+                    "ya29.dir-tok",
+                    sc,
+                )
+                self.assertFalse(verified)
+                self.assertEqual(len(srv.requests), 3)
+                self.assertEqual(srv.requests[1][1], dir_route)
+                hdrs = srv.requests[1][2]
+                body = json.loads(srv.requests[1][3].decode("utf-8"))
+                self.assertEqual(hdrs["x-colab-runtime-proxy-token"], "ptok-1")
+                self.assertEqual(body, {"type": "directory"})
+                file_hdrs = srv.requests[2][2]
+                file_body = json.loads(srv.requests[2][3].decode("utf-8"))
+                self.assertEqual(
+                    file_hdrs["x-colab-runtime-proxy-token"], "ptok-1"
+                )
+                self.assertEqual(
+                    file_body,
+                    {
+                        "type": "file",
+                        "format": "text",
+                        "content": "ya29.dir-tok",
+                    },
+                )
 
     def test_put_file_raw_token_and_mode_verified_false(self) -> None:
         sc = SecretScrubber()
@@ -52,14 +85,19 @@ class TestContentsApi(unittest.TestCase):
                 201,
                 {},
             )
-            verified = contents_api.put_file(
+            verified = contents_api.ensure_dir_and_put_file(
                 srv.url,
                 "proxy-secret-xyz",
+                "content/.laughing-octo-spork",
                 "content/.laughing-octo-spork/gcp-token",
                 "ya29.raw-token-value",
                 sc,
             )
             self.assertFalse(verified)
+            hdrs = srv.requests[0][2]
+            self.assertEqual(
+                hdrs["x-colab-runtime-proxy-token"], "proxy-secret-xyz"
+            )
             body = json.loads(srv.requests[0][3].decode("utf-8"))
             self.assertEqual(body["type"], "file")
             self.assertEqual(body["format"], "text")
@@ -80,10 +118,17 @@ class TestContentsApi(unittest.TestCase):
                     code,
                     {"secret": "ghs_leakme"},
                 )
+                srv.add_json_route(
+                    "PUT",
+                    "/api/contents/content/.laughing-octo-spork",
+                    code,
+                    {"secret": "ghs_leakme"},
+                )
                 with self.assertRaises(BrokerError) as ctx:
-                    contents_api.put_file(
+                    contents_api.ensure_dir_and_put_file(
                         srv.url,
                         "proxy-secret-xyz",
+                        "content/.laughing-octo-spork",
                         "content/.laughing-octo-spork/github-token",
                         "ghs_leakme",
                         sc,
@@ -100,10 +145,12 @@ class TestContentsApi(unittest.TestCase):
         sc = SecretScrubber()
         sc.register_secret("super-secret-proxy-tok")
         with self.assertRaises(BrokerError) as s_ctx:
-            contents_api.ensure_dir(
+            contents_api.ensure_dir_and_put_file(
                 "ftp://example.invalid",
                 "ptok",
                 "content/.laughing-octo-spork",
+                "content/.laughing-octo-spork/gcp-token",
+                "ya29.tok",
                 sc,
             )
         self.assertEqual(s_ctx.exception.error_class, "upstream_error")
@@ -118,10 +165,12 @@ class TestContentsApi(unittest.TestCase):
             return_value=fake_conn,
         ):
             with self.assertRaises(BrokerError) as t_ctx:
-                contents_api.ensure_dir(
+                contents_api.ensure_dir_and_put_file(
                     "http://127.0.0.1:9999",
                     "super-secret-proxy-tok",
                     "content/.laughing-octo-spork",
+                    "content/.laughing-octo-spork/gcp-token",
+                    "ya29.tok",
                     sc,
                 )
         self.assertEqual(t_ctx.exception.error_class, "upstream_timeout")
@@ -556,9 +605,10 @@ class TestContentsApi(unittest.TestCase):
             "laughing_octo_spork.contents_api.open_host_connection",
             return_value=fresh_conn,
         ) as open_spy:
-            contents_api.put_file(
+            contents_api.ensure_dir_and_put_file(
                 "http://127.0.0.1:9999",
                 "ptok-bsl",
+                "content/.laughing-octo-spork",
                 "content/.laughing-octo-spork/gcp-token",
                 "ya29.bsl",
                 sc,
@@ -578,9 +628,10 @@ class TestContentsApi(unittest.TestCase):
             return_value=err_conn,
         ):
             with self.assertRaises(BrokerError) as ctx:
-                contents_api.put_file(
+                contents_api.ensure_dir_and_put_file(
                     "http://127.0.0.1:9999",
                     "ptok-err",
+                    "content/.laughing-octo-spork",
                     "content/.laughing-octo-spork/gcp-token",
                     "ya29.err",
                     sc,
@@ -588,6 +639,85 @@ class TestContentsApi(unittest.TestCase):
         self.assertEqual(ctx.exception.error_class, "upstream_error")
         err_resp.close.assert_called_once()
         err_conn.close.assert_called_once()
+
+    def test_ssl_eof_error_stale_retry_and_boundaries(self) -> None:
+        sc = SecretScrubber()
+        key = ("https", "rt.example", 443)
+
+        # Reused pooled socket raising ssl.SSLEOFError retries once.
+        stale_conn = mock.MagicMock()
+        stale_conn.sock = mock.MagicMock()
+        stale_conn.getresponse.side_effect = ssl.SSLEOFError("EOF occurred")
+        fresh_conn = mock.MagicMock()
+        fresh_conn.sock = mock.MagicMock()
+        fresh_resp = mock.MagicMock(status=201, will_close=True)
+        fresh_resp.read.return_value = b"{}"
+        fresh_resp.getheader.return_value = "close"
+        fresh_conn.getresponse.return_value = fresh_resp
+        contents_api._CONTENTS_POOL.release(key, stale_conn, True)
+        with mock.patch(
+            "laughing_octo_spork.contents_api.open_host_connection",
+            return_value=fresh_conn,
+        ) as open_spy:
+            verified = contents_api.ensure_dir_and_put_file(
+                "https://rt.example",
+                "ptok-eof",
+                "content/.laughing-octo-spork",
+                "content/.laughing-octo-spork/gcp-token",
+                "ya29.eof",
+                sc,
+            )
+        self.assertFalse(verified)
+        open_spy.assert_called_once()
+        stale_conn.close.assert_called_once()
+        fresh_resp.close.assert_called_once()
+
+        # Fresh socket raising ssl.SSLEOFError must NOT retry.
+        fresh_fail = mock.MagicMock()
+        fresh_fail.sock = mock.MagicMock()
+        fresh_fail.getresponse.side_effect = ssl.SSLEOFError("fresh EOF")
+        with mock.patch(
+            "laughing_octo_spork.contents_api.open_host_connection",
+            return_value=fresh_fail,
+        ) as open_fresh:
+            with self.assertRaises(BrokerError) as fresh_ctx:
+                contents_api.ensure_dir_and_put_file(
+                    "https://rt.example",
+                    "ptok-eof-fresh",
+                    "content/.laughing-octo-spork",
+                    "content/.laughing-octo-spork/gcp-token",
+                    "ya29.eof-fresh",
+                    sc,
+                )
+        self.assertEqual(fresh_ctx.exception.error_class, "upstream_error")
+        open_fresh.assert_called_once()
+        fresh_fail.close.assert_called_once()
+
+        # Aborted pool must NOT retry ssl.SSLEOFError on a reused socket.
+        aborted_conn = mock.MagicMock()
+        aborted_conn.sock = mock.MagicMock()
+
+        def _abort_then_eof() -> None:
+            contents_api.abort_contents_connections()
+            raise ssl.SSLEOFError("aborted EOF")
+
+        aborted_conn.getresponse.side_effect = _abort_then_eof
+        contents_api._CONTENTS_POOL.release(key, aborted_conn, True)
+        with mock.patch(
+            "laughing_octo_spork.contents_api.open_host_connection"
+        ) as open_aborted:
+            with self.assertRaises(BrokerError) as abort_ctx:
+                contents_api.ensure_dir_and_put_file(
+                    "https://rt.example",
+                    "ptok-eof-abort",
+                    "content/.laughing-octo-spork",
+                    "content/.laughing-octo-spork/gcp-token",
+                    "ya29.eof-abort",
+                    sc,
+                )
+        self.assertEqual(abort_ctx.exception.error_class, "upstream_error")
+        open_aborted.assert_not_called()
+        aborted_conn.close.assert_called_once()
 
     def test_abort_contents_connections_unblocks_and_suppresses_retry(
         self,
@@ -820,23 +950,6 @@ class TestContentsApi(unittest.TestCase):
                 ) as open_mock,
                 mock.patch("socket.create_connection") as dial_mock,
             ):
-                with self.assertRaises(BrokerError) as d_ctx:
-                    contents_api.ensure_dir(
-                        bad_url,
-                        proxy_tok,
-                        "content/.laughing-octo-spork",
-                        sc,
-                    )
-                self.assertEqual(d_ctx.exception.error_class, "upstream_error")
-                with self.assertRaises(BrokerError) as p_ctx:
-                    contents_api.put_file(
-                        bad_url,
-                        proxy_tok,
-                        "content/.laughing-octo-spork/gcp-token",
-                        "ya29.tok-value",
-                        sc,
-                    )
-                self.assertEqual(p_ctx.exception.error_class, "upstream_error")
                 with self.assertRaises(BrokerError) as e_ctx:
                     contents_api.ensure_dir_and_put_file(
                         bad_url,

@@ -8,6 +8,7 @@ import http.client
 import http.server
 import json
 import socket
+import ssl
 import threading
 import time
 import unittest
@@ -936,6 +937,94 @@ class TestProviders(unittest.TestCase):
         self.assertEqual(err_ctx.exception.error_class, "upstream_error")
         open_spy3.assert_not_called()
         stale_post.close.assert_called_once()
+
+    def test_provider_pool_ssl_eof_error_retry_and_boundaries(self) -> None:
+        key = ("https", "stale.invalid", 443)
+        fresh_conn = mock.MagicMock()
+        fresh_conn.sock = mock.MagicMock()
+        fresh_resp = mock.MagicMock(status=200, will_close=True)
+        fresh_resp.length = 2
+        fresh_resp.read.return_value = b"ok"
+        fresh_resp.getheader.return_value = "close"
+        fresh_conn.getresponse.return_value = fresh_resp
+
+        # Reused socket ssl.SSLEOFError retries once for GET.
+        stale_get = mock.MagicMock()
+        stale_get.sock = mock.MagicMock()
+        stale_get.getresponse.side_effect = ssl.SSLEOFError("get EOF")
+        _common._PROVIDER_POOL.release(key, stale_get, True)
+        with mock.patch(
+            "laughing_octo_spork.providers._common.open_connection",
+            return_value=(fresh_conn, "/p"),
+        ) as open_get:
+            st, data = _common.http_request(
+                "GET",
+                "https://stale.invalid/p",
+                headers={},
+                scrubber=self.scrubber,
+            )
+        self.assertEqual((st, data), (200, b"ok"))
+        open_get.assert_called_once()
+        stale_get.close.assert_called_once()
+
+        # Pre-write ssl.SSLEOFError on reused socket retries POST once.
+        stale_pre = mock.MagicMock()
+        stale_pre.sock = mock.MagicMock()
+        stale_pre.request.side_effect = ssl.SSLEOFError("pre-write EOF")
+        _common._PROVIDER_POOL.release(key, stale_pre, True)
+        with mock.patch(
+            "laughing_octo_spork.providers._common.open_connection",
+            return_value=(fresh_conn, "/p"),
+        ) as open_pre:
+            st, data = _common.http_request(
+                "POST",
+                "https://stale.invalid/p",
+                headers={},
+                body=b"{}",
+                scrubber=self.scrubber,
+            )
+        self.assertEqual((st, data), (200, b"ok"))
+        open_pre.assert_called_once()
+        stale_pre.close.assert_called_once()
+
+        # Post-write ssl.SSLEOFError on POST must NOT retry.
+        stale_post = mock.MagicMock()
+        stale_post.sock = mock.MagicMock()
+        stale_post.getresponse.side_effect = ssl.SSLEOFError("post-write EOF")
+        _common._PROVIDER_POOL.release(key, stale_post, True)
+        with mock.patch(
+            "laughing_octo_spork.providers._common.open_connection"
+        ) as open_post:
+            with self.assertRaises(BrokerError) as post_ctx:
+                _common.http_request(
+                    "POST",
+                    "https://stale.invalid/p",
+                    headers={},
+                    body=b"{}",
+                    scrubber=self.scrubber,
+                )
+        self.assertEqual(post_ctx.exception.error_class, "upstream_error")
+        open_post.assert_not_called()
+        stale_post.close.assert_called_once()
+
+        # Fresh socket ssl.SSLEOFError must NOT retry even for GET.
+        fresh_fail = mock.MagicMock()
+        fresh_fail.sock = mock.MagicMock()
+        fresh_fail.getresponse.side_effect = ssl.SSLEOFError("fresh EOF")
+        with mock.patch(
+            "laughing_octo_spork.providers._common.open_connection",
+            return_value=(fresh_fail, "/p"),
+        ) as open_fresh:
+            with self.assertRaises(BrokerError) as fresh_ctx:
+                _common.http_request(
+                    "GET",
+                    "https://stale.invalid/p",
+                    headers={},
+                    scrubber=self.scrubber,
+                )
+        self.assertEqual(fresh_ctx.exception.error_class, "upstream_error")
+        open_fresh.assert_called_once()
+        fresh_fail.close.assert_called_once()
 
     def test_s3_list_objects_reuses_keep_alive_connection(self) -> None:
         cfg = self._s3_cfg()
