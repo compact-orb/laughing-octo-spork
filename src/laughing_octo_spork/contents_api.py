@@ -200,54 +200,6 @@ def _put_on_conn(
         raise
 
 
-def _put_json(
-    base_url: str,
-    proxy_token: str,
-    rel_path: str,
-    payload: dict[str, str],
-    scrubber: SecretScrubber,
-) -> int:
-    scrubber.register_secret(proxy_token)
-    scheme, host, port, path = parse_http_url(
-        base_url, scheme_label="runtime scheme"
-    )
-    target = _encode_target(path.split("?", 1)[0].rstrip("/"), rel_path)
-    pool_key: HostKey = (scheme, host, port)
-    abort_gen = _CONTENTS_POOL.abort_generation
-
-    conn: http.client.HTTPConnection | None = None
-    reusable = False
-    try:
-        conn, reused = _acquire_conn(scheme, host, port, pool_key)
-        try:
-            status, reusable = _send_put(conn, target, proxy_token, payload)
-        except STALE_SOCKET_ERRORS:
-            # Contents PUT is idempotent; retry once on reused sockets only
-            # when no shutdown abort occurred.
-            if not reused or _CONTENTS_POOL.was_aborted(abort_gen):
-                raise
-            old_conn = conn
-            conn = None
-            _release_conn(pool_key, old_conn, False)
-            conn, status, reusable = _reconnect_and_put(
-                scheme, host, port, pool_key, target, proxy_token, payload
-            )
-        return status
-    except (
-        socket.timeout,
-        TimeoutError,
-        OSError,
-        http.client.HTTPException,
-    ) as exc:
-        raise scrub_transport_error(
-            exc, scrubber, "Contents API "
-        ) from exc
-    finally:
-        if conn is not None:
-            can_pool = reusable and not _CONTENTS_POOL.was_aborted(abort_gen)
-            _release_conn(pool_key, conn, can_pool)
-
-
 def _check_status(status: int, ok_statuses: tuple[int, ...], op: str) -> None:
     if status in ok_statuses:
         return
@@ -272,42 +224,6 @@ def _check_status(status: int, ok_statuses: tuple[int, ...], op: str) -> None:
             "unexpected Jupyter Contents API response"
         )
     raise map_http_error(status, msg)
-
-
-def ensure_dir(
-    base_url: str,
-    proxy_token: str,
-    rel_path: str,
-    scrubber: SecretScrubber,
-) -> None:
-    """Create a directory via Contents API PUT, tolerating 409 existing."""
-    status = _put_json(
-        base_url, proxy_token, rel_path, {"type": "directory"}, scrubber
-    )
-    _check_status(status, (200, 201, 409), "mkdir")
-
-
-def put_file(
-    base_url: str,
-    proxy_token: str,
-    rel_path: str,
-    content: str,
-    scrubber: SecretScrubber,
-) -> bool:
-    """Write a plain-text file via Contents API PUT.
-
-    Returns mode_verified (False while SUPPORTS_POSIX_MODE is False).
-    """
-    scrubber.register_secret(content)
-    status = _put_json(
-        base_url,
-        proxy_token,
-        rel_path,
-        {"type": "file", "format": "text", "content": content},
-        scrubber,
-    )
-    _check_status(status, (200, 201), "put")
-    return SUPPORTS_POSIX_MODE
 
 
 def ensure_dir_and_put_file(

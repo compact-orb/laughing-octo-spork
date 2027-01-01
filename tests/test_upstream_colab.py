@@ -6,6 +6,7 @@ import http.client
 import http.server
 import json
 import socket
+import ssl
 import sys
 import threading
 import time
@@ -741,6 +742,130 @@ class TestUpstreamColab(unittest.TestCase):
         self.assertEqual(ctx.exception.error_class, "upstream_error")
         open_mock.assert_not_called()
         client.close()
+
+    def test_ssl_eof_error_stale_socket_retry_and_boundaries(self) -> None:
+        scrubber = SecretScrubber()
+        client = UpstreamColabClient(
+            _adc(),
+            scrubber,
+            mcp_url="https://colab.example/mcp",
+            token_url="https://colab.example/token",
+        )
+        client._auth._access_token = "ya29.cached"
+        client._auth._expires_at = time.monotonic() + 3600.0
+        try:
+            ok_resp = mock.MagicMock()
+            ok_resp.status = 200
+            ok_resp.will_close = True
+            ok_resp.length = 2
+            ok_resp.getheaders.return_value = [
+                ("Content-Type", "application/json")
+            ]
+            ok_resp.read.return_value = b"{}"
+            ok_conn = mock.MagicMock()
+            ok_conn.getresponse.return_value = ok_resp
+
+            # Pre-write ssl.SSLEOFError on reused socket retries create_runtime.
+            stale_pre = mock.MagicMock()
+            stale_pre.request.side_effect = ssl.SSLEOFError("pre-write EOF")
+            client._release_conn(stale_pre, reusable=True)
+            with mock.patch(
+                "laughing_octo_spork.upstream_colab.open_connection",
+                return_value=(ok_conn, "/mcp"),
+            ) as open_pre:
+                st, _, _, _, _ = client.forward_jsonrpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {"name": "create_runtime", "arguments": {}},
+                    },
+                    request_id="req-eof-pre",
+                )
+            self.assertEqual(st, 200)
+            open_pre.assert_called_once()
+            stale_pre.close.assert_called_once()
+
+            # Post-write ssl.SSLEOFError on reused socket retries tools/list.
+            stale_ro = mock.MagicMock()
+            stale_ro.getresponse.side_effect = ssl.SSLEOFError("ro EOF")
+            client._release_conn(stale_ro, reusable=True)
+            with mock.patch(
+                "laughing_octo_spork.upstream_colab.open_connection",
+                return_value=(ok_conn, "/mcp"),
+            ) as open_ro:
+                st2, _, _, _, _ = client.forward_jsonrpc(
+                    {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+                    request_id="req-eof-ro",
+                )
+            self.assertEqual(st2, 200)
+            open_ro.assert_called_once()
+            stale_ro.close.assert_called_once()
+
+            # Post-write ssl.SSLEOFError does NOT retry mutating create_runtime.
+            stale_mut = mock.MagicMock()
+            stale_mut.getresponse.side_effect = ssl.SSLEOFError("mut EOF")
+            client._release_conn(stale_mut, reusable=True)
+            with mock.patch(
+                "laughing_octo_spork.upstream_colab.open_connection",
+                return_value=(ok_conn, "/mcp"),
+            ) as open_mut:
+                with self.assertRaises(BrokerError) as mut_ctx:
+                    client.forward_jsonrpc(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 3,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "create_runtime",
+                                "arguments": {},
+                            },
+                        },
+                        request_id="req-eof-mut",
+                    )
+            self.assertEqual(mut_ctx.exception.error_class, "upstream_error")
+            open_mut.assert_not_called()
+            stale_mut.close.assert_called_once()
+
+            # Fresh socket ssl.SSLEOFError must NOT retry even for tools/list.
+            fresh_fail = mock.MagicMock()
+            fresh_fail.getresponse.side_effect = ssl.SSLEOFError("fresh EOF")
+            with mock.patch(
+                "laughing_octo_spork.upstream_colab.open_connection",
+                return_value=(fresh_fail, "/mcp"),
+            ) as open_fresh:
+                with self.assertRaises(BrokerError) as fresh_ctx:
+                    client.forward_jsonrpc(
+                        {"jsonrpc": "2.0", "id": 4, "method": "tools/list"},
+                        request_id="req-eof-fresh",
+                    )
+            self.assertEqual(fresh_ctx.exception.error_class, "upstream_error")
+            open_fresh.assert_called_once()
+            fresh_fail.close.assert_called_once()
+
+            # Aborted pool must NOT retry ssl.SSLEOFError on reused socket.
+            aborted_conn = mock.MagicMock()
+
+            def _abort_then_eof() -> None:
+                client.abort_active()
+                raise ssl.SSLEOFError("aborted EOF")
+
+            aborted_conn.getresponse.side_effect = _abort_then_eof
+            client._release_conn(aborted_conn, reusable=True)
+            with mock.patch(
+                "laughing_octo_spork.upstream_colab.open_connection",
+                return_value=(ok_conn, "/mcp"),
+            ) as open_abort:
+                with self.assertRaises(BrokerError) as abort_ctx:
+                    client.forward_jsonrpc(
+                        {"jsonrpc": "2.0", "id": 5, "method": "tools/list"},
+                        request_id="req-eof-abort",
+                    )
+            self.assertEqual(abort_ctx.exception.error_class, "upstream_error")
+            open_abort.assert_not_called()
+            aborted_conn.close.assert_called_once()
+        finally:
+            client.close()
 
     def test_bounded_upstream_response_and_sse_frame_cap(self) -> None:
         scrubber = SecretScrubber()

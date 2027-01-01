@@ -29,6 +29,7 @@ STALE_SOCKET_ERRORS = (
     http.client.BadStatusLine,
     BrokenPipeError,
     ConnectionResetError,
+    ssl.SSLEOFError,
 )
 HostKey = tuple[str, str, int]
 
